@@ -1,0 +1,749 @@
+// A collection: documents with a vector, optional text and metadata, indexed
+// for vector search (HNSW), keyword search (BM25) and filtering, and written
+// to an append-only log so it survives restarts and crashes.
+#pragma once
+#include <chrono>
+#include <filesystem>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <shared_mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "filter.hpp"
+#include "hnsw.hpp"
+#include "text.hpp"
+#include "wal.hpp"
+
+namespace quarry {
+
+namespace fs = std::filesystem;
+
+struct Doc {
+  std::string id;
+  std::string text;
+  json meta;
+};
+
+struct Config {
+  std::string name;
+  uint32_t dim = 384;
+  Metric metric = Metric::Cosine;
+  std::string embedder = "hash";  // "hash" or "none"
+  int M = 16;
+  int efConstruction = 200;
+
+  json toJson() const {
+    return {{"name", name}, {"dim", dim}, {"metric", metricName(metric)}, {"embedder", embedder},
+            {"m", M}, {"ef_construction", efConstruction}};
+  }
+};
+
+class Collection {
+ public:
+  // An empty `dir` keeps everything in memory.
+  Collection(Config cfg, std::string dir)
+      : cfg_(std::move(cfg)), dir_(std::move(dir)),
+        hnsw_(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena_) {
+    if (!dir_.empty()) load();
+  }
+  Collection(const Collection&) = delete;
+  Collection& operator=(const Collection&) = delete;
+
+  const Config& config() const { return cfg_; }
+  uint64_t tornBytes() const { return tornBytes_; }
+  bool loadedFromSnapshot() const { return loadedSnapshot_; }
+
+  size_t count() const { std::shared_lock lk(mu_); return liveCount_; }
+
+  // Adds or replaces documents. The whole batch is validated before any of it
+  // is applied, and it is on disk when this returns.
+  size_t upsert(const json& docs) {
+    if (!docs.is_array()) throw std::invalid_argument("'docs' must be a list");
+    if (docs.size() > 10000) throw std::invalid_argument("at most 10000 documents per request");
+    std::vector<Prepared> batch;
+    batch.reserve(docs.size());
+    for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
+    std::unique_lock lk(mu_);
+    for (Prepared& p : batch) {
+      if (wal_.isOpen()) {
+        Writer w;
+        w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.doc.meta.dump());
+        w.floats(p.vec.data(), p.vec.size());
+        wal_.append(w.buf);
+      }
+      addDoc(std::move(p.doc), p.vec.data(), true);
+    }
+    wal_.sync();
+    ++version_;
+    return batch.size();
+  }
+
+  bool remove(const std::string& id) {
+    std::unique_lock lk(mu_);
+    if (!idmap_.count(id)) return false;
+    if (wal_.isOpen()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
+    removeDoc(id);
+    ++version_;
+    return true;
+  }
+
+  std::optional<json> get(const std::string& id) const {
+    std::shared_lock lk(mu_);
+    auto it = idmap_.find(id);
+    if (it == idmap_.end()) return std::nullopt;
+    const Doc& d = docs_[it->second];
+    return json{{"id", d.id}, {"text", d.text}, {"meta", d.meta}};
+  }
+
+  json search(const json& req) const {
+    auto t0 = std::chrono::steady_clock::now();
+    if (!req.is_object()) throw std::invalid_argument("search request must be an object");
+    std::string text;
+    if (req.contains("text") && !req["text"].is_null()) {
+      if (!req["text"].is_string()) throw std::invalid_argument("'text' must be a string");
+      text = req["text"].get<std::string>();
+    }
+    bool hasVec = req.contains("vector") && !req["vector"].is_null();
+    size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 200));
+    double alpha = 0.5;
+    if (req.contains("alpha")) {
+      if (!req["alpha"].is_number()) throw std::invalid_argument("'alpha' must be a number from 0 to 1");
+      alpha = std::clamp(req["alpha"].get<double>(), 0.0, 1.0);
+    }
+    Filter filter = Filter::parse(req.contains("filter") ? req["filter"] : json());
+    std::string mode = "auto";
+    if (req.contains("mode")) {
+      if (!req["mode"].is_string()) throw std::invalid_argument("'mode' must be a string");
+      mode = req["mode"].get<std::string>();
+    }
+    bool canVector = hasVec || (!text.empty() && cfg_.embedder == "hash");
+    bool canKeyword = !text.empty();
+    if (mode == "auto") {
+      if (canVector && canKeyword) mode = "hybrid";
+      else if (canVector) mode = "vector";
+      else if (canKeyword) mode = "keyword";
+      else throw std::invalid_argument("search needs 'text' or 'vector'");
+    } else if (mode == "vector") {
+      if (!canVector) throw std::invalid_argument(text.empty() ? "vector search needs 'vector' or 'text'"
+                                                               : "this collection has no embedder: send 'vector'");
+    } else if (mode == "keyword") {
+      if (!canKeyword) throw std::invalid_argument("keyword search needs 'text'");
+    } else if (mode == "hybrid") {
+      if (!canVector || !canKeyword) throw std::invalid_argument("hybrid search needs 'text', plus 'vector' when the collection has no embedder");
+    } else {
+      throw std::invalid_argument("'mode' must be vector, keyword, hybrid or auto");
+    }
+    bool useVector = mode != "keyword", useKeyword = mode != "vector";
+
+    std::vector<float> q;
+    if (useVector) {
+      if (hasVec) q = readVector(req["vector"], "vector");
+      else {
+        q.resize(cfg_.dim);
+        if (!hashEmbed(text, q.data(), cfg_.dim)) throw std::invalid_argument("'text' has no searchable words");
+      }
+    }
+
+    std::shared_lock lk(mu_);
+    const size_t n = docs_.size();
+    const std::vector<uint8_t>* allow = nullptr;
+    std::vector<uint8_t> bitmap;
+    size_t matched = liveCount_;
+    if (!filter.empty()) {
+      bitmap.assign(n, 0);
+      matched = 0;
+      for (size_t i = 0; i < n; ++i)
+        if (live_[i] && filter.matches(docs_[i].meta)) { bitmap[i] = 1; ++matched; }
+      allow = &bitmap;
+    } else if (dead_ > 0) {
+      allow = &live_;
+    }
+
+    const size_t fetch = mode == "hybrid" ? std::max<size_t>(k * 5, 50) : k;
+    size_t ef = size_t(std::clamp<long long>(intField(req, "ef", (long long)std::max<size_t>(64, fetch)), 1, 4000));
+    bool wantExact = req.contains("exact") && req["exact"].is_boolean() && req["exact"].get<bool>();
+    std::string plan = "none";
+    std::vector<Hnsw::Cand> vhits;
+    std::vector<Bm25::Hit> khits;
+    if (matched > 0) {
+      if (useVector) {
+        // A filter that keeps only a sliver of the collection is answered by
+        // scanning the survivors: that is both exact and cheaper than walking
+        // a graph where almost every node is rejected.
+        bool exact = wantExact || (!filter.empty() && matched <= std::max<size_t>(2000, n / 20));
+        if (exact) { vhits = exactScan(q.data(), fetch, allow); plan = "exact"; }
+        else { vhits = hnsw_.search(q.data(), fetch, ef, allow); plan = "graph"; }
+      }
+      if (useKeyword) khits = bm25_.search(tokenize(text), fetch, allow);
+      if (!useVector) plan = "keyword";
+    }
+
+    struct Row { uint32_t iid; double score; int vrank = 0; float vsim = 0; int krank = 0; float kscore = 0; };
+    std::unordered_map<uint32_t, Row> rows;
+    for (size_t i = 0; i < vhits.size(); ++i) {
+      Row& r = rows[vhits[i].second];
+      r.iid = vhits[i].second; r.vrank = int(i) + 1; r.vsim = similarity(cfg_.metric, vhits[i].first);
+    }
+    for (size_t i = 0; i < khits.size(); ++i) {
+      Row& r = rows[khits[i].second];
+      r.iid = khits[i].second; r.krank = int(i) + 1; r.kscore = khits[i].first;
+    }
+    std::vector<Row> ranked;
+    ranked.reserve(rows.size());
+    for (auto& [iid, r] : rows) {
+      if (mode == "vector") r.score = r.vsim;
+      else if (mode == "keyword") r.score = r.kscore;
+      else {
+        // Reciprocal rank fusion, scaled so first place in both lists scores 1.
+        double v = r.vrank ? 1.0 / (60.0 + r.vrank) : 0.0;
+        double kw = r.krank ? 1.0 / (60.0 + r.krank) : 0.0;
+        r.score = (alpha * v + (1.0 - alpha) * kw) * 61.0;
+      }
+      ranked.push_back(r);
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const Row& a, const Row& b) {
+      return a.score != b.score ? a.score > b.score : a.iid < b.iid;
+    });
+    if (ranked.size() > k) ranked.resize(k);
+
+    bool haveBasis;
+    { std::lock_guard bl(basisMu_); haveBasis = basis_.ok; }
+    json hits = json::array();
+    for (const Row& r : ranked) {
+      const Doc& d = docs_[r.iid];
+      json h = {{"id", d.id}, {"text", d.text}, {"meta", d.meta}, {"score", r.score}};
+      h["vector"] = r.vrank ? json{{"rank", r.vrank}, {"similarity", r.vsim}} : json();
+      h["keyword"] = r.krank ? json{{"rank", r.krank}, {"score", r.kscore}} : json();
+      if (haveBasis) { auto xy = project(vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
+      hits.push_back(std::move(h));
+    }
+    json out = {{"hits", std::move(hits)}, {"mode", mode}, {"plan", plan}, {"k", k},
+                {"matched", matched}, {"total", liveCount_}};
+    if (useVector) out["ef"] = ef;
+    if (haveBasis && useVector) { auto xy = project(q.data()); out["query_xy"] = {xy.first, xy.second}; }
+    out["took_us"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+  }
+
+  json stats() const {
+    std::shared_lock lk(mu_);
+    Hnsw::Stats hs = hnsw_.stats();
+    json levels = json::array();
+    for (size_t i = 0; i < hs.perLevel.size(); ++i) levels.push_back({{"level", i}, {"nodes", hs.perLevel[i]}});
+    size_t textBytes = 0;
+    for (const Doc& d : docs_) textBytes += d.text.size();
+    json out = cfg_.toJson();
+    out["count"] = liveCount_;
+    out["deleted"] = dead_;
+    out["levels"] = levels;
+    out["max_level"] = hs.maxLevel;
+    out["avg_degree"] = hs.avgDegree;
+    out["degree_hist"] = hs.degreeHist;
+    out["vector_bytes"] = arena_.size() * sizeof(float);
+    out["graph_bytes"] = hs.linkBytes;
+    out["text_bytes"] = textBytes;
+    out["terms"] = bm25_.terms();
+    out["log_bytes"] = wal_.size();
+    out["persistent"] = !dir_.empty();
+    out["recovered_from_snapshot"] = loadedSnapshot_;
+    out["torn_bytes_dropped"] = tornBytes_;
+    return out;
+  }
+
+  // Measures the graph against an exact scan on this collection's own data.
+  json bench(const json& req) const {
+    size_t queries = size_t(std::clamp<long long>(intField(req, "queries", 200), 10, 2000));
+    size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 100));
+    std::vector<size_t> efs = {8, 16, 32, 64, 128, 256};
+    if (req.is_object() && req.contains("efs")) {
+      if (!req["efs"].is_array() || req["efs"].empty() || req["efs"].size() > 12) throw std::invalid_argument("'efs' must be a list of 1 to 12 numbers");
+      efs.clear();
+      for (const json& e : req["efs"]) {
+        if (!e.is_number_integer()) throw std::invalid_argument("'efs' must be a list of whole numbers");
+        efs.push_back(size_t(std::clamp<long long>(e.get<long long>(), 1, 4000)));
+      }
+    }
+    std::shared_lock lk(mu_);
+    if (liveCount_ < k + 1) throw std::invalid_argument("the collection needs more than " + std::to_string(k) + " documents to benchmark");
+    std::vector<uint32_t> liveIds;
+    liveIds.reserve(liveCount_);
+    for (uint32_t i = 0; i < docs_.size(); ++i) if (live_[i]) liveIds.push_back(i);
+    const std::vector<uint8_t>* allow = dead_ > 0 ? &live_ : nullptr;
+
+    // Each query is a stored vector moved by noise half as long as the vector
+    // itself: near real data, as real queries are, but not on top of a document.
+    std::mt19937_64 rng(0xbe9c4);
+    float scale = 0;
+    for (size_t i = 0; i < 32; ++i) { const float* v = vec(liveIds[rng() % liveIds.size()]); scale += std::sqrt(dot(v, v, cfg_.dim)); }
+    scale /= 32.0f;
+    std::normal_distribution<float> noise(0.0f, 0.5f * scale / std::sqrt(float(cfg_.dim)));
+    std::vector<float> qs(queries * cfg_.dim);
+    for (size_t i = 0; i < queries; ++i) {
+      const float* src = vec(liveIds[rng() % liveIds.size()]);
+      float* dst = qs.data() + i * cfg_.dim;
+      for (size_t j = 0; j < cfg_.dim; ++j) dst[j] = src[j] + noise(rng);
+      if (cfg_.metric == Metric::Cosine) normalize(dst, cfg_.dim);
+    }
+    using clock = std::chrono::steady_clock;
+    auto micros = [](clock::time_point a, clock::time_point b) {
+      return double(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / 1000.0;
+    };
+    auto summarise = [](std::vector<double>& t) {
+      std::sort(t.begin(), t.end());
+      double sum = 0; for (double x : t) sum += x;
+      return json{{"p50_us", t[t.size() / 2]}, {"p95_us", t[std::min(t.size() - 1, t.size() * 95 / 100)]},
+                  {"mean_us", sum / double(t.size())}, {"qps", sum > 0 ? 1e6 * double(t.size()) / sum : 0.0}};
+    };
+    std::vector<std::vector<uint32_t>> truth(queries);
+    std::vector<double> times(queries);
+    for (size_t i = 0; i < queries; ++i) {
+      auto a = clock::now();
+      auto hits = exactScan(qs.data() + i * cfg_.dim, k, allow);
+      times[i] = micros(a, clock::now());
+      for (auto& h : hits) truth[i].push_back(h.second);
+      std::sort(truth[i].begin(), truth[i].end());
+    }
+    json out = {{"queries", queries}, {"k", k}, {"count", liveCount_}, {"dim", cfg_.dim}};
+    out["exact"] = summarise(times);
+    json runs = json::array();
+    for (size_t ef : efs) {
+      size_t found = 0, wanted = 0;
+      for (size_t i = 0; i < queries; ++i) {
+        auto a = clock::now();
+        auto hits = hnsw_.search(qs.data() + i * cfg_.dim, k, ef, allow);
+        times[i] = micros(a, clock::now());
+        for (auto& h : hits) found += std::binary_search(truth[i].begin(), truth[i].end(), h.second) ? 1 : 0;
+        wanted += truth[i].size();
+      }
+      json r = summarise(times);
+      r["ef"] = ef;
+      r["recall"] = wanted ? double(found) / double(wanted) : 0.0;
+      runs.push_back(std::move(r));
+    }
+    out["runs"] = std::move(runs);
+    return out;
+  }
+
+  // Values seen in metadata, for building filter controls.
+  json facets() const {
+    std::shared_lock lk(mu_);
+    struct Field { size_t strings = 0, numbers = 0, bools = 0; double lo = 0, hi = 0; std::unordered_map<std::string, size_t> values; bool overflow = false; };
+    std::map<std::string, Field> fields;
+    for (size_t i = 0; i < docs_.size(); ++i) {
+      if (!live_[i] || !docs_[i].meta.is_object()) continue;
+      for (auto it = docs_[i].meta.begin(); it != docs_[i].meta.end(); ++it) {
+        Field& f = fields[it.key()];
+        const json& v = it.value();
+        if (v.is_string()) {
+          ++f.strings;
+          if (f.values.size() < 500 || f.values.count(v.get_ref<const std::string&>())) ++f.values[v.get<std::string>()];
+          else f.overflow = true;
+        } else if (v.is_number()) {
+          double x = v.get<double>();
+          if (f.numbers == 0) f.lo = f.hi = x; else { f.lo = std::min(f.lo, x); f.hi = std::max(f.hi, x); }
+          ++f.numbers;
+        } else if (v.is_boolean()) {
+          ++f.bools;
+          ++f.values[v.get<bool>() ? "true" : "false"];
+        }
+      }
+    }
+    json out = json::object();
+    for (auto& [name, f] : fields) {
+      if (f.numbers >= f.strings && f.numbers >= f.bools && f.numbers > 0) {
+        out[name] = {{"type", "number"}, {"min", f.lo}, {"max", f.hi}};
+      } else if (f.strings > 0 || f.bools > 0) {
+        std::vector<std::pair<std::string, size_t>> vals(f.values.begin(), f.values.end());
+        std::sort(vals.begin(), vals.end(), [](auto& a, auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        json list = json::array();
+        for (size_t i = 0; i < vals.size() && i < 40; ++i) list.push_back({{"value", vals[i].first}, {"count", vals[i].second}});
+        out[name] = {{"type", f.bools > f.strings ? "boolean" : "string"}, {"distinct", vals.size()},
+                     {"more", f.overflow || vals.size() > 40}, {"values", list}};
+      }
+    }
+    return out;
+  }
+
+  // A two-dimensional picture of the collection: a sample of vectors projected
+  // onto their two directions of greatest spread (principal components).
+  json map(size_t limit) const {
+    std::shared_lock lk(mu_);
+    limit = std::clamp<size_t>(limit, 10, 5000);
+    json out = {{"points", json::array()}, {"group_field", nullptr}, {"groups", json::array()}};
+    if (liveCount_ < 3) return out;
+    ensureBasis();
+    std::vector<uint32_t> sample = sampleLive(limit);
+    // Colour by the text field with the fewest distinct values (between 2 and 16).
+    std::map<std::string, std::unordered_map<std::string, size_t>> seen;
+    for (uint32_t i : sample) {
+      if (!docs_[i].meta.is_object()) continue;
+      for (auto it = docs_[i].meta.begin(); it != docs_[i].meta.end(); ++it)
+        if (it.value().is_string()) { auto& m = seen[it.key()]; if (m.size() <= 16) ++m[it.value().get<std::string>()]; }
+    }
+    std::string field;
+    size_t best = 0;
+    for (auto& [name, vals] : seen)
+      if (vals.size() >= 2 && vals.size() <= 16 && (field.empty() || vals.size() < best)) { field = name; best = vals.size(); }
+    std::vector<std::string> groups;
+    if (!field.empty()) {
+      for (auto& [v, c] : seen[field]) groups.push_back(v);
+      std::sort(groups.begin(), groups.end());
+      out["group_field"] = field;
+      out["groups"] = groups;
+    }
+    for (uint32_t i : sample) {
+      auto xy = project(vec(i));
+      int g = -1;
+      if (!field.empty() && docs_[i].meta.is_object()) {
+        auto it = docs_[i].meta.find(field);
+        if (it != docs_[i].meta.end() && it->is_string()) {
+          auto pos = std::lower_bound(groups.begin(), groups.end(), it->get_ref<const std::string&>());
+          if (pos != groups.end() && *pos == it->get_ref<const std::string&>()) g = int(pos - groups.begin());
+        }
+      }
+      out["points"].push_back({{"id", docs_[i].id}, {"x", xy.first}, {"y", xy.second}, {"g", g}});
+    }
+    return out;
+  }
+
+  // Writes the graph beside the log so the next start can skip rebuilding it.
+  void snapshot() {
+    std::unique_lock lk(mu_);
+    snapshotLocked();
+  }
+
+  // Saves a snapshot only if something changed since the last one.
+  void flush() {
+    std::unique_lock lk(mu_);
+    if (version_ != snapshotVersion_) snapshotLocked();
+  }
+
+  // Rewrites the log and rebuilds the indexes without deleted documents.
+  // Returns how many were dropped.
+  size_t compact() {
+    std::unique_lock lk(mu_);
+    size_t dropped = dead_;
+    if (dropped == 0) return 0;
+    std::vector<Doc> docs;
+    std::vector<float> arena;
+    docs.reserve(liveCount_);
+    arena.reserve(liveCount_ * cfg_.dim);
+    for (size_t i = 0; i < docs_.size(); ++i) {
+      if (!live_[i]) continue;
+      arena.insert(arena.end(), vec(uint32_t(i)), vec(uint32_t(i)) + cfg_.dim);
+      docs.push_back(std::move(docs_[i]));
+    }
+    if (!dir_.empty()) {
+      std::string tmp = walPath() + ".compact";
+      fs::remove(tmp);
+      {
+        Wal fresh;
+        fresh.open(tmp, [](std::string_view, uint64_t) {});
+        for (size_t i = 0; i < docs.size(); ++i) {
+          Writer w;
+          w.u8(1); w.str(docs[i].id); w.str(docs[i].text); w.str(docs[i].meta.dump());
+          w.floats(arena.data() + i * cfg_.dim, cfg_.dim);
+          fresh.append(w.buf);
+          if ((i & 1023) == 1023) fresh.sync();
+        }
+        fresh.sync();
+      }
+      wal_.close();
+      fs::remove(snapshotPath());
+      fs::rename(tmp, walPath());
+      wal_.open(walPath(), [](std::string_view, uint64_t) {});
+    }
+    docs_ = std::move(docs);
+    arena_ = std::move(arena);
+    live_.assign(docs_.size(), 1);
+    idmap_.clear();
+    bm25_.clear();
+    hnsw_.clear();
+    liveCount_ = docs_.size();
+    dead_ = 0;
+    for (uint32_t i = 0; i < docs_.size(); ++i) {
+      idmap_[docs_[i].id] = i;
+      bm25_.add(i, tokenize(docs_[i].text));
+      hnsw_.insert(i);
+    }
+    { std::lock_guard bl(basisMu_); basis_.ok = false; }
+    ++version_;
+    snapshotLocked();
+    return dropped;
+  }
+
+ private:
+  struct Prepared { Doc doc; std::vector<float> vec; };
+  struct Basis { bool ok = false; size_t at = 0; std::vector<float> mean, c1, c2; };
+
+  static long long intField(const json& req, const char* name, long long fallback) {
+    if (!req.is_object() || !req.contains(name) || req[name].is_null()) return fallback;
+    if (!req[name].is_number_integer()) throw std::invalid_argument(std::string("'") + name + "' must be a whole number");
+    return req[name].get<long long>();
+  }
+
+  std::string walPath() const { return dir_ + "/docs.log"; }
+  std::string snapshotPath() const { return dir_ + "/graph.snap"; }
+  const float* vec(uint32_t i) const { return arena_.data() + size_t(i) * cfg_.dim; }
+
+  std::vector<float> readVector(const json& v, const std::string& where) const {
+    if (!v.is_array() || v.size() != cfg_.dim)
+      throw std::invalid_argument(where + " must be a list of " + std::to_string(cfg_.dim) + " numbers");
+    std::vector<float> out(cfg_.dim);
+    for (size_t i = 0; i < cfg_.dim; ++i) {
+      if (!v[i].is_number()) throw std::invalid_argument(where + " must contain only numbers");
+      out[i] = v[i].get<float>();
+      if (!std::isfinite(out[i])) throw std::invalid_argument(where + " contains a value that is not finite");
+    }
+    if (cfg_.metric == Metric::Cosine && !normalize(out.data(), cfg_.dim))
+      throw std::invalid_argument(where + " is all zeros, which has no direction for cosine similarity");
+    return out;
+  }
+
+  Prepared prepare(const json& d, size_t index) const {
+    std::string where = "docs[" + std::to_string(index) + "]";
+    if (!d.is_object()) throw std::invalid_argument(where + " must be an object");
+    Prepared p;
+    if (!d.contains("id")) throw std::invalid_argument(where + " has no 'id'");
+    if (d["id"].is_string()) p.doc.id = d["id"].get<std::string>();
+    else if (d["id"].is_number_integer()) p.doc.id = std::to_string(d["id"].get<long long>());
+    else throw std::invalid_argument(where + ".id must be a string or a whole number");
+    if (p.doc.id.empty() || p.doc.id.size() > 256) throw std::invalid_argument(where + ".id must be 1 to 256 characters");
+    if (d.contains("text") && !d["text"].is_null()) {
+      if (!d["text"].is_string()) throw std::invalid_argument(where + ".text must be a string");
+      p.doc.text = d["text"].get<std::string>();
+      if (p.doc.text.size() > (1u << 20)) throw std::invalid_argument(where + ".text is longer than 1 MB");
+    }
+    p.doc.meta = json::object();
+    if (d.contains("meta") && !d["meta"].is_null()) {
+      if (!d["meta"].is_object()) throw std::invalid_argument(where + ".meta must be an object");
+      p.doc.meta = d["meta"];
+    }
+    if (d.contains("vector") && !d["vector"].is_null()) {
+      p.vec = readVector(d["vector"], where + ".vector");
+    } else if (cfg_.embedder == "hash") {
+      p.vec.resize(cfg_.dim);
+      if (!hashEmbed(p.doc.text, p.vec.data(), cfg_.dim))
+        throw std::invalid_argument(where + " needs 'vector' or 'text' with at least one word");
+    } else {
+      throw std::invalid_argument(where + " has no 'vector' and this collection has no embedder");
+    }
+    return p;
+  }
+
+  uint32_t addDoc(Doc&& d, const float* v, bool indexNow) {
+    auto it = idmap_.find(d.id);
+    if (it != idmap_.end()) { live_[it->second] = 0; --liveCount_; ++dead_; }
+    uint32_t iid = uint32_t(docs_.size());
+    arena_.insert(arena_.end(), v, v + cfg_.dim);
+    bm25_.add(iid, tokenize(d.text));
+    idmap_[d.id] = iid;
+    docs_.push_back(std::move(d));
+    live_.push_back(1);
+    ++liveCount_;
+    if (indexNow) hnsw_.insert(iid);
+    return iid;
+  }
+
+  void removeDoc(const std::string& id) {
+    auto it = idmap_.find(id);
+    if (it == idmap_.end()) return;
+    live_[it->second] = 0;
+    idmap_.erase(it);
+    --liveCount_;
+    ++dead_;
+  }
+
+  void applyRecord(std::string_view payload, bool indexNow) {
+    Reader r{payload};
+    uint8_t op = r.u8();
+    if (op == 1) {
+      Doc d;
+      d.id = std::string(r.str());
+      d.text = std::string(r.str());
+      std::string_view meta = r.str();
+      const char* raw = r.raw(size_t(cfg_.dim) * sizeof(float));
+      if (!r.ok || !raw) return;
+      d.meta = json::parse(meta.begin(), meta.end(), nullptr, false);
+      if (!d.meta.is_object()) d.meta = json::object();
+      std::vector<float> v(cfg_.dim);
+      std::memcpy(v.data(), raw, size_t(cfg_.dim) * sizeof(float));
+      addDoc(std::move(d), v.data(), indexNow);
+    } else if (op == 2) {
+      std::string id(r.str());
+      if (r.ok) removeDoc(id);
+    }
+  }
+
+  void load() {
+    fs::create_directories(dir_);
+    uint64_t snapOffset = 0;
+    uint32_t snapCount = 0;
+    std::string graph;
+    bool pending = false;
+    {
+      std::ifstream f(snapshotPath(), std::ios::binary);
+      char magic[8];
+      uint32_t crc = 0;
+      if (f && f.read(magic, 8) && std::memcmp(magic, "QRYSNAP1", 8) == 0 &&
+          f.read(reinterpret_cast<char*>(&snapOffset), 8) && f.read(reinterpret_cast<char*>(&snapCount), 4) &&
+          f.read(reinterpret_cast<char*>(&crc), 4)) {
+        std::ostringstream rest;
+        rest << f.rdbuf();
+        graph = rest.str();
+        pending = crc32(graph.data(), graph.size()) == crc;
+      }
+    }
+    auto finish = [&] {
+      if (!pending) return;
+      pending = false;
+      std::istringstream is(graph);
+      if (docs_.size() == snapCount && hnsw_.load(is) && hnsw_.size() == snapCount) { loadedSnapshot_ = true; return; }
+      hnsw_.clear();
+      for (uint32_t i = 0; i < docs_.size(); ++i) hnsw_.insert(i);
+    };
+    tornBytes_ = wal_.open(walPath(), [&](std::string_view payload, uint64_t end) {
+      if (pending && end > snapOffset) finish();
+      applyRecord(payload, !pending);
+    });
+    finish();
+    // A snapshot that claims more log than exists belongs to a different log.
+    if (loadedSnapshot_ && snapOffset > wal_.size()) {
+      loadedSnapshot_ = false;
+      hnsw_.clear();
+      for (uint32_t i = 0; i < docs_.size(); ++i) hnsw_.insert(i);
+    }
+    // A graph that had to be rebuilt is worth saving at the next flush.
+    if (!loadedSnapshot_ && !docs_.empty()) ++version_;
+  }
+
+  void snapshotLocked() {
+    snapshotVersion_ = version_;
+    if (dir_.empty()) return;
+    std::ostringstream os;
+    hnsw_.save(os);
+    std::string graph = os.str();
+    uint64_t offset = wal_.size();
+    uint32_t count = hnsw_.size(), crc = crc32(graph.data(), graph.size());
+    std::string tmp = snapshotPath() + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      f.write("QRYSNAP1", 8);
+      f.write(reinterpret_cast<const char*>(&offset), 8);
+      f.write(reinterpret_cast<const char*>(&count), 4);
+      f.write(reinterpret_cast<const char*>(&crc), 4);
+      f.write(graph.data(), std::streamsize(graph.size()));
+      if (!f) { fs::remove(tmp); return; }
+    }
+    std::error_code ec;
+    fs::rename(tmp, snapshotPath(), ec);
+  }
+
+  std::vector<Hnsw::Cand> exactScan(const float* q, size_t k, const std::vector<uint8_t>* allow) const {
+    std::vector<Hnsw::Cand> all;
+    const uint32_t n = uint32_t(docs_.size());
+    for (uint32_t i = 0; i < n; ++i)
+      if (!allow || (*allow)[i]) all.push_back({distance(cfg_.metric, q, vec(i), cfg_.dim), i});
+    if (all.size() > k) {
+      std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(k), all.end());
+      all.resize(k);
+    } else {
+      std::sort(all.begin(), all.end());
+    }
+    return all;
+  }
+
+  // Up to `limit` live documents spread evenly over the collection. It walks
+  // the ids with a stride that shares no factor with their count, so it visits
+  // each id once and does not fall into step with any pattern in the data.
+  std::vector<uint32_t> sampleLive(size_t limit) const {
+    std::vector<uint32_t> out;
+    const size_t n = docs_.size();
+    if (n == 0) return out;
+    size_t step = std::max<size_t>(1, size_t(double(n) * 0.6180339887));
+    while (std::gcd(step, n) != 1) ++step;
+    size_t i = 0;
+    for (size_t seen = 0; seen < n && out.size() < limit; ++seen, i = (i + step) % n)
+      if (live_[i]) out.push_back(uint32_t(i));
+    return out;
+  }
+
+  std::pair<float, float> project(const float* v) const {
+    std::lock_guard bl(basisMu_);
+    float x = 0, y = 0;
+    for (size_t j = 0; j < cfg_.dim; ++j) {
+      float c = v[j] - basis_.mean[j];
+      x += c * basis_.c1[j];
+      y += c * basis_.c2[j];
+    }
+    return {x, y};
+  }
+
+  // Top two principal components of a sample, by power iteration.
+  void ensureBasis() const {
+    std::lock_guard bl(basisMu_);
+    size_t drift = basis_.at > liveCount_ ? basis_.at - liveCount_ : liveCount_ - basis_.at;
+    if (basis_.ok && drift * 4 <= basis_.at) return;
+    std::vector<uint32_t> s = sampleLive(2000);
+    const size_t d = cfg_.dim;
+    Basis b;
+    b.mean.assign(d, 0.0f);
+    for (uint32_t i : s) { const float* v = vec(i); for (size_t j = 0; j < d; ++j) b.mean[j] += v[j]; }
+    for (float& m : b.mean) m /= float(s.size());
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd;
+    auto component = [&](const std::vector<float>* against) {
+      std::vector<float> c(d), next(d), centred(d);
+      for (float& x : c) x = nd(rng);
+      normalize(c.data(), d);
+      for (int iter = 0; iter < 30; ++iter) {
+        std::fill(next.begin(), next.end(), 0.0f);
+        for (uint32_t i : s) {
+          const float* v = vec(i);
+          for (size_t j = 0; j < d; ++j) centred[j] = v[j] - b.mean[j];
+          float p = dot(centred.data(), c.data(), d);
+          for (size_t j = 0; j < d; ++j) next[j] += p * centred[j];
+        }
+        if (against) {
+          float p = dot(next.data(), against->data(), d);
+          for (size_t j = 0; j < d; ++j) next[j] -= p * (*against)[j];
+        }
+        if (!normalize(next.data(), d)) break;
+        c.swap(next);
+      }
+      return c;
+    };
+    b.c1 = component(nullptr);
+    b.c2 = component(&b.c1);
+    b.ok = true;
+    b.at = liveCount_;
+    basis_ = std::move(b);
+  }
+
+  Config cfg_;
+  std::string dir_;
+  mutable std::shared_mutex mu_;
+  std::vector<float> arena_;  // must be declared before hnsw_, which points at it
+  Hnsw hnsw_;
+  Bm25 bm25_;
+  std::vector<Doc> docs_;
+  std::vector<uint8_t> live_;
+  std::unordered_map<std::string, uint32_t> idmap_;
+  size_t liveCount_ = 0, dead_ = 0;
+  Wal wal_;
+  uint64_t tornBytes_ = 0;
+  bool loadedSnapshot_ = false;
+  uint64_t version_ = 0, snapshotVersion_ = 0;
+  mutable std::mutex basisMu_;
+  mutable Basis basis_;
+};
+
+}  // namespace quarry

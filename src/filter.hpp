@@ -1,0 +1,89 @@
+// Metadata filters: {"category":"audio","price":{"lt":50},"brand":{"in":["a","b"]}}.
+// Every condition must hold. A bare value means equality.
+#pragma once
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace quarry {
+
+using json = nlohmann::json;
+
+class Filter {
+ public:
+  enum class Op { Eq, Ne, Lt, Lte, Gt, Gte, In };
+  struct Cond { std::string field; Op op; json value; };
+
+  static Filter parse(const json& j) {
+    Filter f;
+    if (j.is_null()) return f;
+    if (!j.is_object()) throw std::invalid_argument("filter must be an object");
+    for (auto it = j.begin(); it != j.end(); ++it) {
+      const json& v = it.value();
+      if (!v.is_object()) {
+        if (v.is_array() || v.is_null()) throw std::invalid_argument("filter on '" + it.key() + "' must be a value or an object of operators");
+        f.conds_.push_back({it.key(), Op::Eq, v});
+        continue;
+      }
+      if (v.empty()) throw std::invalid_argument("filter on '" + it.key() + "' has no operator");
+      for (auto op = v.begin(); op != v.end(); ++op) {
+        Op o;
+        const std::string& name = op.key();
+        if (name == "eq") o = Op::Eq; else if (name == "ne") o = Op::Ne;
+        else if (name == "lt") o = Op::Lt; else if (name == "lte") o = Op::Lte;
+        else if (name == "gt") o = Op::Gt; else if (name == "gte") o = Op::Gte;
+        else if (name == "in") o = Op::In;
+        else throw std::invalid_argument("unknown filter operator '" + name + "' on '" + it.key() + "'");
+        if (o == Op::In && !op.value().is_array()) throw std::invalid_argument("'in' on '" + it.key() + "' needs a list");
+        if ((o == Op::Lt || o == Op::Lte || o == Op::Gt || o == Op::Gte) && !op.value().is_number() && !op.value().is_string())
+          throw std::invalid_argument("'" + name + "' on '" + it.key() + "' needs a number or a string");
+        f.conds_.push_back({it.key(), o, op.value()});
+      }
+    }
+    return f;
+  }
+
+  bool empty() const { return conds_.empty(); }
+
+  bool matches(const json& meta) const {
+    for (const Cond& c : conds_) {
+      auto it = meta.is_object() ? meta.find(c.field) : meta.end();
+      if (!meta.is_object() || it == meta.end()) {
+        if (c.op == Op::Ne) continue;
+        return false;
+      }
+      const json& v = *it;
+      bool ok = false;
+      switch (c.op) {
+        case Op::Eq: ok = (v == c.value); break;
+        case Op::Ne: ok = (v != c.value); break;
+        case Op::In:
+          for (const json& x : c.value) if (v == x) { ok = true; break; }
+          break;
+        default: {
+          int cmp = 0;
+          if (v.is_number() && c.value.is_number()) {
+            double a = v.get<double>(), b = c.value.get<double>();
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+          } else if (v.is_string() && c.value.is_string()) {
+            cmp = v.get_ref<const std::string&>().compare(c.value.get_ref<const std::string&>());
+            cmp = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+          } else {
+            return false;
+          }
+          ok = (c.op == Op::Lt && cmp < 0) || (c.op == Op::Lte && cmp <= 0) ||
+               (c.op == Op::Gt && cmp > 0) || (c.op == Op::Gte && cmp >= 0);
+        }
+      }
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+ private:
+  std::vector<Cond> conds_;
+};
+
+}  // namespace quarry

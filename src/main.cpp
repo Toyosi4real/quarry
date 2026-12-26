@@ -1,0 +1,211 @@
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <thread>
+
+#include "demo.hpp"
+#include "server.hpp"
+
+#ifndef QUARRY_VERSION
+#define QUARRY_VERSION "0.0.0"
+#endif
+
+using namespace quarry;
+
+namespace {
+
+std::atomic<bool> stopRequested{false};
+void onSignal(int) { stopRequested = true; }
+
+const char* kHelp =
+    "quarry " QUARRY_VERSION " - vector and keyword search engine\n"
+    "\n"
+    "Usage:\n"
+    "  quarry serve [options]     start the server and console\n"
+    "  quarry bench [options]     measure accuracy and speed on generated vectors\n"
+    "  quarry --version\n"
+    "\n"
+    "serve options:\n"
+    "  --port <n>       port to listen on (default 7700)\n"
+    "  --host <addr>    address to bind (default 127.0.0.1)\n"
+    "  --data <dir>     where collections are stored (default ./quarry-data)\n"
+    "  --memory         keep everything in memory, write nothing\n"
+    "  --key <secret>   require 'Authorization: Bearer <secret>' on the API\n"
+    "  --demo           load a sample product catalogue if none exists\n"
+    "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
+    "\n"
+    "bench options:\n"
+    "  --n <count>      vectors to index (default 50000)\n"
+    "  --dim <d>        dimensions (default 128)\n"
+    "  --k <k>          neighbours per query (default 10)\n";
+
+struct Args {
+  std::vector<std::string> v;
+  size_t i = 0;
+  bool more() const { return i < v.size(); }
+  std::string next() { return v[i++]; }
+  std::string value(const std::string& flag) {
+    if (!more()) { std::fprintf(stderr, "quarry: %s needs a value\n", flag.c_str()); std::exit(2); }
+    return next();
+  }
+  long number(const std::string& flag, long lo, long hi) {
+    std::string s = value(flag);
+    char* end = nullptr;
+    long n = std::strtol(s.c_str(), &end, 10);
+    if (s.empty() || *end != '\0' || n < lo || n > hi) {
+      std::fprintf(stderr, "quarry: %s must be a whole number from %ld to %ld, got '%s'\n", flag.c_str(), lo, hi, s.c_str());
+      std::exit(2);
+    }
+    return n;
+  }
+};
+
+int serve(Args& a) {
+  int port = 7700;
+  std::string host = "127.0.0.1", data = "quarry-data", key;
+  bool demoMode = false, memory = false;
+  size_t demoSize = 12000;
+  while (a.more()) {
+    std::string f = a.next();
+    if (f == "--port") port = int(a.number(f, 0, 65535));
+    else if (f == "--host") host = a.value(f);
+    else if (f == "--data") data = a.value(f);
+    else if (f == "--key") key = a.value(f);
+    else if (f == "--memory") memory = true;
+    else if (f == "--demo") demoMode = true;
+    else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
+    else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
+  }
+
+  std::unique_ptr<Database> db;
+  try {
+    db = std::make_unique<Database>(memory ? std::string() : data);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "quarry: cannot open %s: %s\n", data.c_str(), e.what());
+    return 1;
+  }
+  for (auto& c : db->list()) {
+    std::printf("loaded '%s': %zu documents%s", c->config().name.c_str(), c->count(),
+                c->loadedFromSnapshot() ? " (graph restored from snapshot)" : "");
+    if (c->tornBytes()) std::printf(", dropped %llu bytes of an unfinished write", static_cast<unsigned long long>(c->tornBytes()));
+    std::printf("\n");
+  }
+
+  std::atomic<size_t> demoTarget{0};
+  ServerOptions opt;
+  opt.key = key;
+  opt.demo = demoMode;
+  opt.demoTarget = &demoTarget;
+  opt.version = QUARRY_VERSION;
+  httplib::Server svr;
+  buildServer(svr, *db, opt);
+
+  int bound = port == 0 ? svr.bind_to_any_port(host) : (svr.bind_to_port(host, port) ? port : -1);
+  if (bound < 0) {
+    std::fprintf(stderr, "quarry: cannot listen on %s:%d (is something else using it?)\n", host.c_str(), port);
+    return 1;
+  }
+
+  std::thread loader;
+  if (demoMode) {
+    auto existing = db->find("catalogue");
+    if (!existing || existing->count() == 0) {
+      demoTarget = demoSize;
+      loader = std::thread([&] {
+        try {
+          auto c = db->find("catalogue");
+          if (!c) {
+            Config cfg;
+            cfg.name = "catalogue"; cfg.dim = 256;
+            c = db->create(cfg);
+          }
+          for (size_t done = 0; done < demoSize && !stopRequested;) {
+            json batch = json::array();
+            for (size_t j = 0; j < 200 && done < demoSize; ++j, ++done) batch.push_back(demo::product(done));
+            c->upsert(batch);
+          }
+          if (!stopRequested) c->snapshot();
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "quarry: sample catalogue failed to load: %s\n", e.what());
+        }
+      });
+    }
+  }
+
+  std::signal(SIGINT, onSignal);
+  std::signal(SIGTERM, onSignal);
+  std::thread watcher([&] {
+    while (!stopRequested) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    svr.stop();
+  });
+
+  std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, host.c_str(), bound,
+              memory ? "in memory" : ("data in " + data).c_str());
+  if (!key.empty()) std::printf("the API requires the key given with --key\n");
+  std::fflush(stdout);
+  svr.listen_after_bind();
+
+  stopRequested = true;
+  watcher.join();
+  if (loader.joinable()) loader.join();
+  db->flushAll();
+  std::printf("stopped cleanly\n");
+  return 0;
+}
+
+int bench(Args& a) {
+  size_t n = 50000, dim = 128, k = 10;
+  while (a.more()) {
+    std::string f = a.next();
+    if (f == "--n") n = size_t(a.number(f, 1000, 5000000));
+    else if (f == "--dim") dim = size_t(a.number(f, 2, 4096));
+    else if (f == "--k") k = size_t(a.number(f, 1, 100));
+    else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
+  }
+  Config cfg;
+  cfg.name = "bench"; cfg.dim = uint32_t(dim); cfg.embedder = "none";
+  Collection c(cfg, "");
+  // Clustered data: uniform random vectors in high dimensions are all nearly
+  // equidistant, which says little about real embeddings.
+  std::mt19937_64 rng(42);
+  std::normal_distribution<float> nd;
+  const size_t clusters = 256;
+  std::vector<float> centres(clusters * dim);
+  for (float& x : centres) x = nd(rng);
+  auto t0 = std::chrono::steady_clock::now();
+  for (size_t done = 0; done < n;) {
+    json batch = json::array();
+    for (size_t j = 0; j < 1000 && done < n; ++j, ++done) {
+      const float* centre = centres.data() + (rng() % clusters) * dim;
+      std::vector<float> v(dim);
+      for (size_t d = 0; d < dim; ++d) v[d] = centre[d] + 0.7f * nd(rng);
+      batch.push_back({{"id", done}, {"vector", v}});
+    }
+    c.upsert(batch);
+  }
+  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("indexed %zu vectors of %zu dimensions in %.1f s (%.0f per second)\n", n, dim, secs, double(n) / secs);
+  json r = c.bench({{"queries", 1000}, {"k", k}});
+  std::printf("exact scan:  p50 %.0f us, p95 %.0f us\n\n", r["exact"]["p50_us"].get<double>(), r["exact"]["p95_us"].get<double>());
+  std::printf("%6s  %9s  %9s  %9s  %9s\n", "ef", "recall", "p50 us", "p95 us", "per sec");
+  for (auto& run : r["runs"])
+    std::printf("%6d  %9.4f  %9.0f  %9.0f  %9.0f\n", run["ef"].get<int>(), run["recall"].get<double>(),
+                run["p50_us"].get<double>(), run["p95_us"].get<double>(), run["qps"].get<double>());
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Args a;
+  for (int i = 1; i < argc; ++i) a.v.emplace_back(argv[i]);
+  if (!a.more() || a.v[0] == "--help" || a.v[0] == "-h" || a.v[0] == "help") { std::fputs(kHelp, stdout); return a.more() ? 0 : 2; }
+  std::string cmd = a.next();
+  if (cmd == "--version" || cmd == "-V") { std::printf("quarry %s\n", QUARRY_VERSION); return 0; }
+  if (cmd == "serve") return serve(a);
+  if (cmd == "bench") return bench(a);
+  std::fprintf(stderr, "quarry: unknown command '%s' (see quarry --help)\n", cmd.c_str());
+  return 2;
+}

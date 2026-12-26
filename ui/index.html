@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quarry</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2b541'/%3E%3Cpath d='M9 21l7-11 7 11z' fill='none' stroke='%2314161b' stroke-width='2.6' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='18' r='2' fill='%2314161b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('quarry-theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch(e){document.documentElement.dataset.theme='dark'}</script>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <a class="brand" href="#/search" aria-label="Quarry">
+      <span class="mark"><svg viewBox="0 0 32 32" width="30" height="30"><rect width="32" height="32" rx="8" fill="var(--accent)"/><path d="M9 21l7-11 7 11z" fill="none" stroke="var(--on-accent)" stroke-width="2.6" stroke-linejoin="round"/><circle cx="16" cy="18" r="2" fill="var(--on-accent)"/></svg></span>
+      <span class="word">Quarry</span>
+    </a>
+    <nav id="nav"></nav>
+    <div class="rail-foot">
+      <div id="version" class="muted small"></div>
+      <button id="theme" class="ghost" type="button" aria-label="Switch between light and dark">Light</button>
+    </div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <div class="top-left">
+        <h1 id="title">Search</h1>
+        <span id="demo-pill" class="pill" hidden>Sample catalogue</span>
+      </div>
+      <div class="top-right">
+        <label class="muted small" for="collection">Collection</label>
+        <select id="collection" aria-label="Collection"></select>
+      </div>
+    </header>
+    <div id="banner" class="banner" hidden></div>
+    <main id="view" tabindex="-1"></main>
+  </div>
+</div>
+<div id="tip" class="tip" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

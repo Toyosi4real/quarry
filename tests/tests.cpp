@@ -1,0 +1,561 @@
+// Tests for every layer, from distance functions to the HTTP API.
+// No framework: each test is a function, CHECK records failures and carries on.
+#include <cstdio>
+#include <functional>
+#include <thread>
+
+#include "demo.hpp"
+#include "server.hpp"
+
+using namespace quarry;
+
+namespace {
+
+int failures = 0, checks = 0;
+#define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; std::printf("    FAILED %s:%d  %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define CHECK_THROWS(expr) do { ++checks; bool threw = false; try { (void)(expr); } catch (const std::exception&) { threw = true; } \
+  if (!threw) { ++failures; std::printf("    FAILED %s:%d  expected an error from %s\n", __FILE__, __LINE__, #expr); } } while (0)
+
+std::string tempDir(const std::string& tag) {
+  static int n = 0;
+  auto p = fs::temp_directory_path() / ("quarry-test-" + std::to_string(::getpid()) + "-" + tag + "-" + std::to_string(n++));
+  fs::remove_all(p);
+  return p.string();
+}
+
+std::vector<float> randomVectors(size_t n, size_t dim, uint64_t seed, bool unit) {
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<float> nd;
+  std::vector<float> v(n * dim);
+  for (float& x : v) x = nd(rng);
+  if (unit) for (size_t i = 0; i < n; ++i) normalize(v.data() + i * dim, dim);
+  return v;
+}
+
+std::vector<uint32_t> bruteForce(const std::vector<float>& arena, size_t dim, const float* q, size_t k,
+                                 const std::vector<uint8_t>* allow = nullptr) {
+  std::vector<std::pair<float, uint32_t>> all;
+  for (uint32_t i = 0; i < arena.size() / dim; ++i)
+    if (!allow || (*allow)[i]) all.push_back({distance(Metric::Cosine, q, arena.data() + i * dim, dim), i});
+  std::sort(all.begin(), all.end());
+  std::vector<uint32_t> out;
+  for (size_t i = 0; i < k && i < all.size(); ++i) out.push_back(all[i].second);
+  return out;
+}
+
+void testVecmath() {
+  float a[] = {1, 2, 3, 4, 5}, b[] = {5, 4, 3, 2, 1};
+  CHECK(dot(a, b, 5) == 35.0f);
+  CHECK(l2sq(a, b, 5) == 40.0f);
+  float v[] = {3, 4};
+  CHECK(normalize(v, 2));
+  CHECK(std::fabs(v[0] - 0.6f) < 1e-6f && std::fabs(v[1] - 0.8f) < 1e-6f);
+  float zero[] = {0, 0, 0};
+  CHECK(!normalize(zero, 3));
+  CHECK(std::fabs(distance(Metric::Cosine, v, v, 2)) < 1e-6f);
+  Metric m;
+  CHECK(parseMetric("l2", m) && m == Metric::L2);
+  CHECK(!parseMetric("manhattan", m));
+}
+
+void testHnswRecall() {
+  const size_t n = 4000, dim = 32, k = 10;
+  std::vector<float> arena = randomVectors(n, dim, 1, true);
+  Hnsw g(dim, Metric::Cosine, 16, 200, &arena);
+  for (uint32_t i = 0; i < n; ++i) g.insert(i);
+  CHECK(g.size() == n);
+  std::vector<float> qs = randomVectors(200, dim, 2, true);
+  size_t found = 0;
+  for (size_t i = 0; i < 200; ++i) {
+    auto truth = bruteForce(arena, dim, qs.data() + i * dim, k);
+    auto got = g.search(qs.data() + i * dim, k, 100, nullptr);
+    CHECK(got.size() == k);
+    for (size_t j = 1; j < got.size(); ++j) CHECK(got[j - 1].first <= got[j].first);
+    for (auto& h : got) found += std::count(truth.begin(), truth.end(), h.second);
+  }
+  double recall = double(found) / (200.0 * k);
+  std::printf("    recall@10 on 4,000 uniform random vectors, ef 100: %.4f\n", recall);
+  CHECK(recall > 0.95);
+  auto s = g.stats();
+  CHECK(s.nodes == n && s.avgDegree > 4 && s.maxLevel >= 1);
+}
+
+void testHnswFilterAndSave() {
+  const size_t n = 1500, dim = 16;
+  std::vector<float> arena = randomVectors(n, dim, 3, true);
+  Hnsw g(dim, Metric::Cosine, 12, 100, &arena);
+  for (uint32_t i = 0; i < n; ++i) g.insert(i);
+  std::vector<uint8_t> allow(n, 0);
+  for (size_t i = 0; i < n; i += 3) allow[i] = 1;
+  std::vector<float> q = randomVectors(1, dim, 4, true);
+  auto got = g.search(q.data(), 10, 200, &allow);
+  CHECK(got.size() == 10);
+  for (auto& h : got) CHECK(h.second % 3 == 0);
+  auto truth = bruteForce(arena, dim, q.data(), 10, &allow);
+  size_t same = 0;
+  for (auto& h : got) same += std::count(truth.begin(), truth.end(), h.second);
+  CHECK(same >= 9);
+
+  std::ostringstream os;
+  g.save(os);
+  std::string blob = os.str();
+  Hnsw g2(dim, Metric::Cosine, 12, 100, &arena);
+  std::istringstream is(blob);
+  CHECK(g2.load(is));
+  CHECK(g2.search(q.data(), 10, 200, nullptr) == g.search(q.data(), 10, 200, nullptr));
+
+  // A graph saved with other settings, a cut-off file and a link past the end are all refused.
+  Hnsw other(dim, Metric::Cosine, 8, 100, &arena);
+  std::istringstream is2(blob);
+  CHECK(!other.load(is2));
+  std::istringstream cut(blob.substr(0, blob.size() / 2));
+  CHECK(!g2.load(cut) && g2.size() == 0);
+  std::string bad = blob;
+  uint32_t huge = 0x7fffffff;
+  std::memcpy(bad.data() + 24 + n + 4, &huge, 4);  // first neighbour of node 0
+  std::istringstream is3(bad);
+  CHECK(!g2.load(is3));
+}
+
+void testText() {
+  auto t = tokenize("Hello, World! USB-C 4K caf\xc3\xa9");
+  CHECK((t == std::vector<std::string>{"hello", "world", "usb", "c", "4k", "caf\xc3\xa9"}));
+  CHECK(tokenize("  ...  ").empty());
+
+  Bm25 idx;
+  idx.add(0, tokenize("red apple pie"));
+  idx.add(1, tokenize("green apple"));
+  idx.add(2, tokenize("blue sky over the sea"));
+  idx.add(3, {});
+  auto hits = idx.search(tokenize("apple pie"), 10, nullptr);
+  CHECK(hits.size() == 2 && hits[0].second == 0 && hits[1].second == 1);
+  CHECK(idx.search(tokenize("zebra"), 10, nullptr).empty());
+  std::vector<uint8_t> allow = {0, 1, 1, 1};
+  hits = idx.search(tokenize("apple"), 10, &allow);
+  CHECK(hits.size() == 1 && hits[0].second == 1);
+  // Shorter documents score higher for the same term.
+  hits = idx.search(tokenize("apple"), 10, nullptr);
+  CHECK(hits.size() == 2 && hits[0].second == 1);
+
+  const size_t dim = 256;
+  std::vector<float> a(dim), b(dim), c(dim), d(dim);
+  CHECK(hashEmbed("wireless noise cancelling headphones", a.data(), dim));
+  CHECK(hashEmbed("wireless noise cancelling headphones", b.data(), dim));
+  CHECK(a == b);
+  CHECK(std::fabs(dot(a.data(), a.data(), dim) - 1.0f) < 1e-5f);
+  CHECK(hashEmbed("wireles noise canceling headphone", c.data(), dim));   // typos
+  CHECK(hashEmbed("standing desk with bamboo top", d.data(), dim));
+  std::printf("    similarity to the same phrase with three typos: %.3f, to an unrelated phrase: %.3f\n", dot(a.data(), c.data(), dim), dot(a.data(), d.data(), dim));
+  CHECK(dot(a.data(), c.data(), dim) > 0.5f);
+  CHECK(dot(a.data(), c.data(), dim) > dot(a.data(), d.data(), dim) + 0.3f);
+  CHECK(!hashEmbed("...", a.data(), dim));
+}
+
+void testFilter() {
+  json meta = {{"category", "audio"}, {"price", 49.5}, {"stock", true}, {"year", 2024}};
+  auto ok = [&](const json& f) { return Filter::parse(f).matches(meta); };
+  CHECK(ok(json::object()));
+  CHECK(Filter::parse(json()).empty());
+  CHECK(ok({{"category", "audio"}}));
+  CHECK(!ok({{"category", "video"}}));
+  CHECK(ok({{"stock", true}}));
+  CHECK(ok({{"year", 2024.0}}));
+  CHECK(ok({{"price", {{"lt", 50}, {"gte", 49.5}}}}));
+  CHECK(!ok({{"price", {{"gt", 49.5}}}}));
+  CHECK(ok({{"price", {{"lte", 49.5}}}}));
+  CHECK(ok({{"category", {{"in", {"video", "audio"}}}}}));
+  CHECK(!ok({{"category", {{"in", json::array()}}}}));
+  CHECK(ok({{"category", {{"ne", "video"}}}}));
+  CHECK(ok({{"missing", {{"ne", 1}}}}));
+  CHECK(!ok({{"missing", 1}}));
+  CHECK(!ok({{"category", {{"lt", 5}}}}));   // comparing text with a number never matches
+  CHECK(ok({{"category", {{"gte", "audio"}}}}));
+  CHECK(!ok({{"category", "audio"}, {"price", {{"gt", 100}}}}));
+  CHECK_THROWS(Filter::parse(json::array()));
+  CHECK_THROWS(Filter::parse({{"price", {{"near", 5}}}}));
+  CHECK_THROWS(Filter::parse({{"price", {{"in", 5}}}}));
+  CHECK_THROWS(Filter::parse({{"price", {{"lt", true}}}}));
+  CHECK_THROWS(Filter::parse({{"price", json::object()}}));
+  CHECK_THROWS(Filter::parse({{"price", json::array({1, 2})}}));
+}
+
+void testWal() {
+  std::string dir = tempDir("wal");
+  fs::create_directories(dir);
+  std::string path = dir + "/a.log";
+  {
+    Wal w;
+    CHECK(w.open(path, [](std::string_view, uint64_t) {}) == 0);
+    w.append("first"); w.append(""); w.append(std::string(5000, 'x'));
+    w.sync();
+    CHECK(w.size() == 8 + 5 + 8 + 8 + 5000);
+  }
+  std::vector<std::string> seen;
+  std::vector<uint64_t> ends;
+  auto collect = [&](std::string_view p, uint64_t end) { seen.emplace_back(p); ends.push_back(end); };
+  { Wal w; CHECK(w.open(path, collect) == 0); }
+  CHECK(seen.size() == 3 && seen[0] == "first" && seen[1].empty() && seen[2].size() == 5000);
+  CHECK(ends.size() == 3 && ends[0] == 13 && ends[2] == 5029);
+
+  // A write cut short: the last record loses its tail.
+  fs::resize_file(path, 5029 - 100);
+  seen.clear();
+  { Wal w; CHECK(w.open(path, collect) == 4908); w.append("after"); w.sync(); }
+  CHECK(seen.size() == 2);
+  CHECK(fs::file_size(path) == 21 + 13);
+  seen.clear();
+  { Wal w; CHECK(w.open(path, collect) == 0); }
+  CHECK(seen.size() == 3 && seen[2] == "after");
+
+  // A flipped byte fails the checksum; that record and everything after it go.
+  { std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary); f.seekp(10); f.put('X'); }
+  seen.clear();
+  { Wal w; CHECK(w.open(path, collect) == 34); }
+  CHECK(seen.empty());
+  fs::remove_all(dir);
+}
+
+json sampleDocs() {
+  return json::array({
+    {{"id", "a"}, {"text", "wireless noise cancelling headphones"}, {"meta", {{"category", "audio"}, {"price", 199}}}},
+    {{"id", "b"}, {"text", "wired studio headphones"}, {"meta", {{"category", "audio"}, {"price", 89}}}},
+    {{"id", "c"}, {"text", "mechanical keyboard with brown switches"}, {"meta", {{"category", "keyboards"}, {"price", 120}}}},
+    {{"id", "d"}, {"text", "standing desk with bamboo top"}, {"meta", {{"category", "furniture"}, {"price", 450}}}},
+    {{"id", "e"}, {"text", "portable bluetooth speaker"}, {"meta", {{"category", "audio"}, {"price", 59}}}},
+  });
+}
+
+std::vector<std::string> ids(const json& result) {
+  std::vector<std::string> out;
+  for (auto& h : result["hits"]) out.push_back(h["id"]);
+  return out;
+}
+
+void testCollectionSearch() {
+  Config cfg;
+  cfg.name = "t"; cfg.dim = 128;
+  Collection c(cfg, "");
+  CHECK(c.upsert(sampleDocs()) == 5);
+  CHECK(c.count() == 5);
+
+  json r = c.search({{"text", "noise cancelling headphones"}});
+  CHECK(r["mode"] == "hybrid" && r["total"] == 5);
+  CHECK(ids(r).front() == "a");
+  CHECK(r["hits"][0]["vector"]["rank"] == 1 && r["hits"][0]["keyword"]["rank"] == 1);
+  CHECK(std::fabs(r["hits"][0]["score"].get<double>() - 1.0) < 1e-9);
+
+  // Keyword search needs the exact word; vector search forgives the typo.
+  r = c.search({{"text", "keybord"}, {"mode", "keyword"}});
+  CHECK(r["hits"].empty() && r["plan"] == "keyword");
+  r = c.search({{"text", "keybord"}, {"mode", "vector"}, {"k", 1}});
+  CHECK(ids(r) == std::vector<std::string>{"c"} && r["plan"] == "graph");
+
+  r = c.search({{"text", "headphones"}, {"filter", {{"price", {{"lt", 100}}}}}});
+  CHECK(r["matched"] == 2 && r["plan"] == "exact");
+  CHECK(ids(r).front() == "b");
+  for (auto& h : r["hits"]) CHECK(h["meta"]["price"].get<double>() < 100);
+
+  r = c.search({{"text", "headphones"}, {"filter", {{"category", "garden"}}}});
+  CHECK(r["hits"].empty() && r["matched"] == 0);
+
+  CHECK(c.search({{"text", "speaker"}, {"k", 2}})["hits"].size() == 2);
+  CHECK_THROWS(c.search(json::object()));
+  CHECK_THROWS(c.search({{"text", "x"}, {"mode", "fuzzy"}}));
+  CHECK_THROWS(c.search({{"vector", {1, 2, 3}}}));
+  CHECK_THROWS(c.search({{"text", "x"}, {"k", "ten"}}));
+  CHECK_THROWS(c.search({{"text", "..."}, {"mode", "vector"}}));
+  CHECK_THROWS(c.search({{"text", "x"}, {"filter", {{"price", {{"about", 5}}}}}}));
+
+  // Replacing a document keeps one copy; deleting removes it from results.
+  c.upsert(json::array({{{"id", "a"}, {"text", "garden hose reel"}, {"meta", {{"category", "garden"}}}}}));
+  CHECK(c.count() == 5);
+  CHECK((*c.get("a"))["text"] == "garden hose reel");
+  r = c.search({{"text", "noise cancelling headphones"}, {"mode", "keyword"}});
+  CHECK(std::count_if(r["hits"].begin(), r["hits"].end(), [](const json& h) { return h["id"] == "a"; }) == 0);
+  CHECK(c.remove("b") && !c.remove("b") && c.count() == 4);
+  CHECK(!c.get("b"));
+  r = c.search({{"text", "headphones"}});
+  for (auto& id : ids(r)) CHECK(id != "b");
+
+  // A bad document anywhere in a batch means none of the batch is applied.
+  CHECK_THROWS(c.upsert(json::array({{{"id", "ok"}, {"text", "fine"}}, {{"id", "bad"}}})));
+  CHECK(c.count() == 4 && !c.get("ok"));
+  CHECK_THROWS(c.upsert(json::array({{{"text", "no id"}}})));
+  CHECK_THROWS(c.upsert(json::array({{{"id", ""}, {"text", "empty id"}}})));
+  CHECK_THROWS(c.upsert(json::array({{{"id", "v"}, {"vector", {1, 2}}}})));
+  CHECK_THROWS(c.upsert(json{{"id", "x"}}));
+
+  json f = c.facets();
+  CHECK(f["category"]["type"] == "string" && f["price"]["type"] == "number");
+  CHECK(f["price"]["min"] == 59 && f["price"]["max"] == 450);
+  json m = c.map(100);
+  CHECK(m["points"].size() == 4 && m["group_field"] == "category");
+  r = c.search({{"text", "speaker"}});
+  CHECK(r.contains("query_xy") && r["hits"][0].contains("xy"));
+  CHECK(c.stats()["deleted"] == 2);
+}
+
+void testCollectionVectorsOnly() {
+  Config cfg;
+  cfg.name = "v"; cfg.dim = 3; cfg.embedder = "none"; cfg.metric = Metric::L2;
+  Collection c(cfg, "");
+  c.upsert(json::array({{{"id", 1}, {"vector", {0, 0, 0}}}, {{"id", 2}, {"vector", {1, 0, 0}}},
+                        {{"id", 3}, {"vector", {5, 5, 5}}, {"text", "far away"}}}));
+  json r = c.search({{"vector", {0.9, 0, 0}}, {"k", 2}});
+  CHECK(r["mode"] == "vector");
+  CHECK((ids(r) == std::vector<std::string>{"2", "1"}));
+  CHECK(c.search({{"text", "far"}})["mode"] == "keyword");
+  CHECK_THROWS(c.search({{"text", "far"}, {"mode", "vector"}}));
+  CHECK_THROWS(c.upsert(json::array({{{"id", 4}, {"text", "no vector"}}})));
+  CHECK_THROWS(c.upsert(json::array({{{"id", 4}, {"vector", {1, "x", 3}}}})));
+
+  Config cos;
+  cos.name = "c"; cos.dim = 2; cos.embedder = "none";
+  Collection cc(cos, "");
+  CHECK_THROWS(cc.upsert(json::array({{{"id", 1}, {"vector", {0, 0}}}})));
+  cc.upsert(json::array({{{"id", "up"}, {"vector", {0, 10}}}, {{"id", "right"}, {"vector", {3, 0}}}}));
+  r = cc.search({{"vector", {0.1, 5}}, {"k", 1}});
+  CHECK(ids(r) == std::vector<std::string>{"up"});
+  CHECK(std::fabs(r["hits"][0]["vector"]["similarity"].get<double>() - 0.9998) < 1e-3);
+}
+
+void testPersistence() {
+  std::string dir = tempDir("col");
+  Config cfg;
+  cfg.name = "p"; cfg.dim = 64;
+  json before;
+  {
+    Collection c(cfg, dir);
+    json docs = json::array();
+    for (uint64_t i = 0; i < 600; ++i) docs.push_back(demo::product(i));
+    c.upsert(docs);
+    c.remove("sku-000010");
+    c.upsert(json::array({{{"id", "sku-000020"}, {"text", "replacement garden hose"}, {"meta", {{"category", "garden"}}}}}));
+    before = c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}});
+    c.snapshot();
+    c.upsert(json::array({demo::product(700), demo::product(701)}));   // written after the snapshot
+  }
+  {
+    Collection c(cfg, dir);
+    CHECK(c.loadedFromSnapshot());
+    CHECK(c.count() == 601);
+    CHECK(!c.get("sku-000010"));
+    CHECK((*c.get("sku-000020"))["text"] == "replacement garden hose");
+    CHECK(c.get("sku-000701").has_value());
+    json after = c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}});
+    CHECK(ids(after) == ids(before));
+    CHECK(c.search({{"text", (*c.get("sku-000702"))["text"]}, {"k", 1}})["hits"][0]["id"] == "sku-000702");
+  }
+  // Without the snapshot the graph is rebuilt from the log and answers the same.
+  fs::remove(dir + "/graph.snap");
+  {
+    Collection c(cfg, dir);
+    CHECK(!c.loadedFromSnapshot() && c.count() == 601);
+    CHECK(ids(c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}})) == ids(before));
+  }
+  // A crash mid-write: cut the log inside its last record.
+  auto size = fs::file_size(dir + "/docs.log");
+  fs::resize_file(dir + "/docs.log", size - 40);
+  {
+    Collection c(cfg, dir);
+    CHECK(c.tornBytes() > 0 && c.count() == 600);
+    CHECK(!c.get("sku-000702") && c.get("sku-000701").has_value());
+    c.upsert(json::array({demo::product(702)}));
+  }
+  {
+    Collection c(cfg, dir);
+    CHECK(c.tornBytes() == 0 && c.count() == 601);
+    // Compaction drops the two dead copies, shrinks the log and survives a restart.
+    auto logBefore = fs::file_size(dir + "/docs.log");
+    CHECK(c.stats()["deleted"] == 2);
+    CHECK(c.compact() == 2 && c.compact() == 0);
+    CHECK(c.stats()["deleted"] == 0 && c.count() == 601);
+    CHECK(fs::file_size(dir + "/docs.log") < logBefore);
+    CHECK(ids(c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}})) == ids(before));
+  }
+  {
+    Collection c(cfg, dir);
+    CHECK(c.loadedFromSnapshot() && c.count() == 601 && c.stats()["deleted"] == 0);
+    CHECK(ids(c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}})) == ids(before));
+  }
+  // A snapshot that does not match the log is ignored, not trusted.
+  { std::ofstream f(dir + "/graph.snap", std::ios::binary | std::ios::trunc); f << "QRYSNAP1 this is not a graph"; }
+  {
+    Collection c(cfg, dir);
+    CHECK(!c.loadedFromSnapshot() && c.count() == 601);
+    CHECK(ids(c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}})) == ids(before));
+  }
+  fs::remove_all(dir);
+}
+
+void testBenchAndRecallOnText() {
+  Config cfg;
+  cfg.name = "b"; cfg.dim = 128;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 3000; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  json r = c.bench({{"queries", 100}, {"k", 10}, {"efs", {16, 128}}});
+  CHECK(r["runs"].size() == 2);
+  double low = r["runs"][0]["recall"], high = r["runs"][1]["recall"];
+  std::printf("    recall@10 on 3,000 catalogue items: ef 16 = %.3f, ef 128 = %.3f\n", low, high);
+  CHECK(high >= low && high > 0.95);
+  CHECK(r["exact"]["p50_us"].get<double>() > 0);
+  CHECK_THROWS(c.bench({{"efs", "fast"}}));
+
+  // A broad filter still goes through the graph and returns only matching documents.
+  json s = c.search({{"text", "laptop with oled display"}, {"filter", {{"in_stock", true}}}, {"mode", "vector"}});
+  CHECK(s["plan"] == "graph" && s["hits"].size() == 10);
+  for (auto& h : s["hits"]) CHECK(h["meta"]["in_stock"] == true);
+  s = c.search({{"text", "laptop with oled display"}, {"filter", {{"category", "laptops"}, {"price", {{"lt", 600}}}}}});
+  CHECK(s["plan"] == "exact");
+  for (auto& h : s["hits"]) CHECK(h["meta"]["category"] == "laptops" && h["meta"]["price"].get<double>() < 600);
+  CHECK(demo::product(5) == demo::product(5));
+  CHECK(demo::product(5) != demo::product(6));
+}
+
+void testDatabase() {
+  std::string dir = tempDir("db");
+  {
+    Database db(dir);
+    CHECK(db.list().empty());
+    Config cfg = Database::parseConfig({{"name", "docs"}, {"dim", 32}, {"metric", "dot"}});
+    CHECK(cfg.dim == 32 && cfg.metric == Metric::Dot && cfg.embedder == "hash");
+    db.create(cfg)->upsert(sampleDocs());
+    CHECK_THROWS(db.create(cfg));
+    CHECK_THROWS(db.get("nope"));
+    CHECK(db.find("nope") == nullptr);
+    db.create(Database::parseConfig({{"name", "tmp"}}));
+    CHECK(db.drop("tmp") && !db.drop("tmp"));
+    db.flushAll();
+  }
+  {
+    Database db(dir);
+    CHECK(db.list().size() == 1);
+    auto c = db.get("docs");
+    CHECK(c->count() == 5 && c->config().dim == 32 && c->config().metric == Metric::Dot);
+    CHECK(c->loadedFromSnapshot());
+  }
+  CHECK_THROWS(Database::parseConfig({{"name", "Has Spaces"}}));
+  CHECK_THROWS(Database::parseConfig({{"name", "../escape"}}));
+  CHECK_THROWS(Database::parseConfig({{"name", "x"}, {"dim", 1}}));
+  CHECK_THROWS(Database::parseConfig({{"name", "x"}, {"metric", "hamming"}}));
+  CHECK_THROWS(Database::parseConfig({{"name", "x"}, {"embedder", "gpt"}}));
+  CHECK_THROWS(Database::parseConfig({{"dim", 8}}));
+  CHECK_THROWS(Database::parseConfig(json::array()));
+  fs::remove_all(dir);
+}
+
+void testHttp() {
+  std::string dir = tempDir("http");
+  Database db(dir);
+  ServerOptions opt;
+  opt.key = "s3cret";
+  opt.version = "test";
+  httplib::Server svr;
+  buildServer(svr, db, opt);
+  int port = svr.bind_to_any_port("127.0.0.1");
+  CHECK(port > 0);
+  std::thread t([&] { svr.listen_after_bind(); });
+  svr.wait_until_ready();
+  {
+    httplib::Client anon("127.0.0.1", port);
+    auto r = anon.Get("/");
+    CHECK(r && r->status == 200 && r->get_header_value("Content-Type").rfind("text/html", 0) == 0);
+    r = anon.Get("/api/meta");
+    CHECK(r && r->status == 200 && json::parse(r->body)["needs_key"] == true);
+    r = anon.Get("/api/collections");
+    CHECK(r && r->status == 401 && json::parse(r->body).contains("error"));
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_default_headers({{"Authorization", "Bearer s3cret"}});
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    r = post("/api/collections", {{"name", "shop"}, {"dim", 64}});
+    CHECK(r && r->status == 201 && json::parse(r->body)["count"] == 0);
+    r = post("/api/collections", {{"name", "shop"}});
+    CHECK(r && r->status == 409);
+    r = post("/api/collections", {{"name", "Bad Name"}});
+    CHECK(r && r->status == 400);
+    r = cli.Post("/api/collections", "{not json", "application/json");
+    CHECK(r && r->status == 400 && json::parse(r->body)["error"] == "the request body is not valid JSON");
+
+    r = post("/api/collections/shop/docs", {{"docs", sampleDocs()}});
+    CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 5);
+    // A large batch sent the way plain `curl -d` sends it, labelled as a form.
+    json many = json::array();
+    for (uint64_t i = 0; i < 300; ++i) many.push_back(demo::product(i));
+    r = cli.Post("/api/collections/shop/docs", json{{"docs", many}}.dump(), "application/x-www-form-urlencoded");
+    CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 305);
+    for (uint64_t i = 0; i < 300; ++i) db.get("shop")->remove(demo::product(i)["id"]);
+    db.get("shop")->compact();
+    r = post("/api/collections/shop/docs", {{"docs", json::array({{{"id", "x"}}})}});
+    CHECK(r && r->status == 400);
+    r = post("/api/collections/missing/docs", {{"docs", sampleDocs()}});
+    CHECK(r && r->status == 404);
+
+    r = post("/api/collections/shop/search", {{"text", "bluetooth speaker"}, {"k", 3}});
+    CHECK(r && r->status == 200);
+    json s = json::parse(r->body);
+    CHECK(s["hits"].size() == 3 && s["hits"][0]["id"] == "e" && s["took_us"].get<long>() >= 0);
+    r = post("/api/collections/shop/search", {{"text", "desk"}, {"filter", {{"price", {{"oops", 1}}}}}});
+    CHECK(r && r->status == 400);
+
+    r = cli.Get("/api/collections/shop/docs/c");
+    CHECK(r && r->status == 200 && json::parse(r->body)["meta"]["category"] == "keyboards");
+    r = cli.Delete("/api/collections/shop/docs/c");
+    CHECK(r && r->status == 200);
+    r = cli.Get("/api/collections/shop/docs/c");
+    CHECK(r && r->status == 404);
+    r = cli.Get("/api/collections/shop");
+    CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 4);
+    r = cli.Get("/api/collections/shop/facets");
+    CHECK(r && r->status == 200 && json::parse(r->body).contains("category"));
+    r = cli.Get("/api/collections/shop/map?n=50");
+    CHECK(r && r->status == 200 && json::parse(r->body)["points"].size() == 4);
+    r = cli.Get("/api/collections/shop/map?n=lots");
+    CHECK(r && r->status == 400);
+    r = post("/api/collections/shop/compact", json::object());
+    CHECK(r && r->status == 200 && json::parse(r->body)["dropped"] == 1);
+    r = post("/api/collections/shop/bench", {{"k", 50}});
+    CHECK(r && r->status == 400);
+    r = cli.Get("/api/collections");
+    CHECK(r && r->status == 200 && json::parse(r->body)["collections"].size() == 1);
+    r = cli.Get("/api/nothing-here");
+    CHECK(r && r->status == 404 && json::parse(r->body).contains("error"));
+    r = cli.Delete("/api/collections/shop");
+    CHECK(r && r->status == 200);
+    r = cli.Get("/api/collections/shop");
+    CHECK(r && r->status == 404);
+    CHECK(!fs::exists(dir + "/shop"));
+  }
+  svr.stop();
+  t.join();
+  fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+  std::vector<std::pair<const char*, std::function<void()>>> tests = {
+    {"distance functions", testVecmath},
+    {"graph index finds true neighbours", testHnswRecall},
+    {"graph index filters, saves and rejects bad files", testHnswFilterAndSave},
+    {"tokeniser, keyword index and hashing embedder", testText},
+    {"metadata filters", testFilter},
+    {"log survives torn and corrupt writes", testWal},
+    {"collection search, replace, delete and validation", testCollectionSearch},
+    {"collections with client vectors only", testCollectionVectorsOnly},
+    {"restart, snapshot, crash recovery and compaction", testPersistence},
+    {"benchmark and filtered search plans", testBenchAndRecallOnText},
+    {"database of collections", testDatabase},
+    {"HTTP API end to end", testHttp},
+  };
+  for (auto& [name, fn] : tests) {
+    int before = failures;
+    std::printf("%s\n", name);
+    try { fn(); } catch (const std::exception& e) { ++failures; std::printf("    FAILED with an unexpected error: %s\n", e.what()); }
+    std::printf("  %s\n", failures == before ? "ok" : "FAILED");
+  }
+  std::printf("\n%d checks, %d failed\n", checks, failures);
+  return failures ? 1 : 0;
+}

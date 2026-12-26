@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.16)
+project(quarry VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_package(Threads REQUIRED)
+
+# The console (ui/) is compiled into the binary so there is one file to ship.
+set(UI_FILES ${CMAKE_SOURCE_DIR}/ui/index.html ${CMAKE_SOURCE_DIR}/ui/app.js ${CMAKE_SOURCE_DIR}/ui/style.css)
+set(UI_CPP ${CMAKE_BINARY_DIR}/ui_assets.cpp)
+add_custom_command(
+  OUTPUT ${UI_CPP}
+  COMMAND ${CMAKE_COMMAND} -DOUT=${UI_CPP} -DUI=${CMAKE_SOURCE_DIR}/ui -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+  DEPENDS ${UI_FILES} ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+  COMMENT "Embedding the console")
+
+add_library(quarry_core STATIC ${UI_CPP})
+target_include_directories(quarry_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(quarry_core SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/third_party)
+target_compile_definitions(quarry_core PUBLIC QUARRY_VERSION="${PROJECT_VERSION}")
+# curl -d sends JSON labelled as a form unless told otherwise; the library caps
+# form bodies at 8 KB by default, which would reject any real batch.
+target_compile_definitions(quarry_core PUBLIC CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864)
+target_link_libraries(quarry_core PUBLIC Threads::Threads)
+if(NOT MSVC)
+  target_compile_options(quarry_core PUBLIC -Wall -Wextra)
+endif()
+
+add_executable(quarry src/main.cpp)
+target_link_libraries(quarry PRIVATE quarry_core)
+
+enable_testing()
+add_executable(quarry_tests tests/tests.cpp)
+target_link_libraries(quarry_tests PRIVATE quarry_core)
+add_test(NAME quarry_tests COMMAND quarry_tests)
