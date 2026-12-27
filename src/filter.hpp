@@ -1,5 +1,6 @@
 // Metadata filters: {"category":"audio","price":{"lt":50},"brand":{"in":["a","b"]}}.
-// Every condition must hold. A bare value means equality.
+// Every condition must hold. A bare value means equality. A field holding a
+// list (tags, say) equals a value when the list contains it.
 #pragma once
 #include <stdexcept>
 #include <string>
@@ -57,10 +58,10 @@ class Filter {
       const json& v = *it;
       bool ok = false;
       switch (c.op) {
-        case Op::Eq: ok = (v == c.value); break;
-        case Op::Ne: ok = (v != c.value); break;
+        case Op::Eq: ok = equals(v, c.value); break;
+        case Op::Ne: ok = !equals(v, c.value); break;
         case Op::In:
-          for (const json& x : c.value) if (v == x) { ok = true; break; }
+          for (const json& x : c.value) if (equals(v, x)) { ok = true; break; }
           break;
         default: {
           int cmp = 0;
@@ -83,6 +84,13 @@ class Filter {
   }
 
  private:
+  static bool equals(const json& field, const json& want) {
+    if (field == want) return true;
+    if (!field.is_array() || want.is_array()) return false;
+    for (const json& x : field) if (x == want) return true;
+    return false;
+  }
+
   std::vector<Cond> conds_;
 };
 

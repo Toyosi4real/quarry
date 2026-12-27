@@ -171,6 +171,17 @@ void testFilter() {
   CHECK(!ok({{"category", {{"lt", 5}}}}));   // comparing text with a number never matches
   CHECK(ok({{"category", {{"gte", "audio"}}}}));
   CHECK(!ok({{"category", "audio"}, {"price", {{"gt", 100}}}}));
+  // A field holding a list matches a value the list contains.
+  meta["tags"] = {"wireless", "sale"};
+  CHECK(ok({{"tags", "sale"}}));
+  CHECK(!ok({{"tags", "new"}}));
+  CHECK(ok({{"tags", {{"in", {"new", "wireless"}}}}}));
+  CHECK(!ok({{"tags", {{"in", {"new", "used"}}}}}));
+  CHECK(ok({{"tags", {{"ne", "new"}}}}));
+  CHECK(!ok({{"tags", {{"ne", "sale"}}}}));
+  CHECK(ok({{"tags", {{"eq", {"wireless", "sale"}}}}}));
+  CHECK(!ok({{"tags", {{"eq", {"sale"}}}}}));
+  CHECK(!ok({{"tags", {{"gt", "a"}}}}));
   CHECK_THROWS(Filter::parse(json::array()));
   CHECK_THROWS(Filter::parse({{"price", {{"near", 5}}}}));
   CHECK_THROWS(Filter::parse({{"price", {{"in", 5}}}}));

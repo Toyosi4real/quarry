@@ -15,7 +15,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Approximate nearest-neighbour search** with an HNSW graph index (cosine, dot product or Euclidean distance).
 - **Keyword search** with BM25.
 - **Hybrid search**: both result lists merged by reciprocal rank fusion, with a weight you can slide between them.
-- **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, combined with AND). A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
+- **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, combined with AND). A field that holds a list, such as tags, matches a value the list contains. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. The graph is saved as a snapshot so a restart does not rebuild it.
 - **Deletes and compaction**: deleted documents stop appearing immediately; compaction reclaims the space.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
@@ -120,7 +120,7 @@ src/
   server.hpp      HTTP API and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
-tests/tests.cpp   2,245 checks, including the HTTP API end to end
+tests/tests.cpp   2,254 checks, including the HTTP API end to end
 ```
 
 On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start).
