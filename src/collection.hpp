@@ -441,6 +441,40 @@ class Collection {
     std::unique_lock lk(mu_);
     size_t dropped = dead_;
     if (dropped == 0) return 0;
+    // The new log is written in full before anything in memory changes, so a
+    // failure part-way (a full disk, say) leaves the collection as it was.
+    if (!dir_.empty()) {
+      std::string tmp = walPath() + ".compact";
+      std::error_code ec;
+      fs::remove(tmp, ec);
+      try {
+        Wal fresh;
+        fresh.open(tmp, [](std::string_view, uint64_t) {});
+        size_t written = 0;
+        for (size_t i = 0; i < docs_.size(); ++i) {
+          if (!live_[i]) continue;
+          Writer w;
+          w.u8(1); w.str(docs_[i].id); w.str(docs_[i].text); w.str(docs_[i].meta.dump());
+          w.floats(vec(uint32_t(i)), cfg_.dim);
+          fresh.append(w.buf);
+          if ((++written & 1023) == 0) fresh.sync();
+        }
+        fresh.sync();
+      } catch (...) {
+        fs::remove(tmp, ec);
+        throw;
+      }
+      wal_.close();
+      fs::remove(snapshotPath(), ec);
+      ++version_;  // the snapshot is gone either way, so the next flush writes one
+      fs::rename(tmp, walPath(), ec);
+      const bool replaced = !ec;
+      wal_.open(walPath(), [](std::string_view, uint64_t) {});
+      if (!replaced) {
+        fs::remove(tmp, ec);
+        throw std::runtime_error("cannot replace " + walPath() + " with its compacted copy");
+      }
+    }
     std::vector<Doc> docs;
     std::vector<float> arena;
     docs.reserve(liveCount_);
@@ -449,26 +483,6 @@ class Collection {
       if (!live_[i]) continue;
       arena.insert(arena.end(), vec(uint32_t(i)), vec(uint32_t(i)) + cfg_.dim);
       docs.push_back(std::move(docs_[i]));
-    }
-    if (!dir_.empty()) {
-      std::string tmp = walPath() + ".compact";
-      fs::remove(tmp);
-      {
-        Wal fresh;
-        fresh.open(tmp, [](std::string_view, uint64_t) {});
-        for (size_t i = 0; i < docs.size(); ++i) {
-          Writer w;
-          w.u8(1); w.str(docs[i].id); w.str(docs[i].text); w.str(docs[i].meta.dump());
-          w.floats(arena.data() + i * cfg_.dim, cfg_.dim);
-          fresh.append(w.buf);
-          if ((i & 1023) == 1023) fresh.sync();
-        }
-        fresh.sync();
-      }
-      wal_.close();
-      fs::remove(snapshotPath());
-      fs::rename(tmp, walPath());
-      wal_.open(walPath(), [](std::string_view, uint64_t) {});
     }
     docs_ = std::move(docs);
     arena_ = std::move(arena);

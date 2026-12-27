@@ -392,6 +392,15 @@ void testPersistence() {
     // Compaction drops the two dead copies, shrinks the log and survives a restart.
     auto logBefore = fs::file_size(dir + "/docs.log");
     CHECK(c.stats()["deleted"] == 2);
+    // A compaction that cannot write its new log fails and changes nothing.
+    const json kept = *c.get("sku-000701");
+    fs::create_directory(dir + "/docs.log.compact");
+    { std::ofstream f(dir + "/docs.log.compact/in-the-way"); }
+    CHECK_THROWS(c.compact());
+    fs::remove_all(dir + "/docs.log.compact");
+    CHECK(c.count() == 601 && c.stats()["deleted"] == 2 && fs::file_size(dir + "/docs.log") == logBefore);
+    CHECK(*c.get("sku-000701") == kept && !kept["text"].get<std::string>().empty());
+    CHECK(ids(c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}})) == ids(before));
     CHECK(c.compact() == 2 && c.compact() == 0);
     CHECK(c.stats()["deleted"] == 0 && c.count() == 601);
     CHECK(fs::file_size(dir + "/docs.log") < logBefore);
