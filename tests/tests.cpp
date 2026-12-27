@@ -4,6 +4,9 @@
 #include <functional>
 #include <thread>
 
+#include <csignal>
+#include <sys/resource.h>
+
 #include "demo.hpp"
 #include "server.hpp"
 
@@ -240,6 +243,66 @@ std::vector<std::string> ids(const json& result) {
   std::vector<std::string> out;
   for (auto& h : result["hits"]) out.push_back(h["id"]);
   return out;
+}
+
+// Makes writes past `bytes` fail with "file too large" for as long as it
+// lives, which stands in for a disk that fills up.
+struct FileSizeLimit {
+  rlimit old{};
+  explicit FileSizeLimit(uint64_t bytes) {
+    std::signal(SIGXFSZ, SIG_IGN);
+    ::getrlimit(RLIMIT_FSIZE, &old);
+    rlimit lim = old;
+    lim.rlim_cur = rlim_t(bytes);
+    ::setrlimit(RLIMIT_FSIZE, &lim);
+  }
+  ~FileSizeLimit() { ::setrlimit(RLIMIT_FSIZE, &old); }
+};
+
+void testFailedWrites() {
+  std::string dir = tempDir("full");
+  fs::create_directories(dir);
+  std::string path = dir + "/a.log";
+  {
+    Wal w;
+    w.open(path, [](std::string_view, uint64_t) {});
+    w.append("kept"); w.sync();
+    {
+      // Room for the first of these records and part of the second.
+      FileSizeLimit limit(w.size() + 8 + 5 + 20);
+      w.append("small"); w.append(std::string(4000, 'x'));
+      CHECK_THROWS(w.sync());
+    }
+    CHECK(w.size() == 12 && fs::file_size(path) == 12);
+    w.append("later"); w.sync();
+  }
+  std::vector<std::string> seen;
+  { Wal w; CHECK(w.open(path, [&](std::string_view p, uint64_t) { seen.emplace_back(p); }) == 0); }
+  CHECK((seen == std::vector<std::string>{"kept", "later"}));
+
+  // The same through a collection: a batch that cannot be logged is not
+  // searchable either, and the collection carries on afterwards.
+  Config cfg;
+  cfg.name = "w"; cfg.dim = 32;
+  {
+    Collection c(cfg, dir + "/w");
+    c.upsert(sampleDocs());
+    json big = json::array();
+    for (uint64_t i = 0; i < 200; ++i) big.push_back(demo::product(i));
+    {
+      FileSizeLimit limit(fs::file_size(dir + "/w/docs.log") + 1000);
+      CHECK_THROWS(c.upsert(big));
+    }
+    CHECK(c.count() == 5 && !c.get("sku-000001"));
+    CHECK(c.search({{"text", "ergonomic office chair"}, {"mode", "keyword"}})["total"] == 5);
+    c.upsert(json::array({demo::product(7)}));
+    CHECK(c.count() == 6);
+  }
+  {
+    Collection c(cfg, dir + "/w");
+    CHECK(c.tornBytes() == 0 && c.count() == 6 && c.get("sku-000008") && !c.get("sku-000001"));
+  }
+  fs::remove_all(dir);
 }
 
 void testCollectionSearch() {
@@ -669,6 +732,7 @@ int main() {
     {"tokeniser, keyword index and hashing embedder", testText},
     {"metadata filters", testFilter},
     {"log survives torn and corrupt writes", testWal},
+    {"a write that fails leaves log and collection as they were", testFailedWrites},
     {"collection search, replace, delete and validation", testCollectionSearch},
     {"collections with client vectors only", testCollectionVectorsOnly},
     {"facets and the collection map", testFacetsAndMap},

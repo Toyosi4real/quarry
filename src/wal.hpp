@@ -103,18 +103,21 @@ class Wal {
     pending_.append(payload);
   }
 
-  // Writes buffered records and asks the OS to put them on disk.
+  // Writes buffered records and asks the OS to put them on disk. If that
+  // fails (a full disk, say) the buffered records are discarded and the file
+  // is cut back to where it was, so the log never holds part of a batch that
+  // the caller was told had failed.
   void sync() {
     if (fd_ < 0 || pending_.empty()) return;
     size_t done = 0;
     while (done < pending_.size()) {
       ssize_t n = ::write(fd_, pending_.data() + done, pending_.size() - done);
-      if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error(std::string("log write failed: ") + std::strerror(errno)); }
+      if (n < 0) { if (errno == EINTR) continue; rollback("log write failed: "); }
       done += size_t(n);
     }
+    if (::fsync(fd_) != 0) rollback("log could not be flushed to disk: ");
     size_ += pending_.size();
     pending_.clear();
-    ::fsync(fd_);
   }
 
   void close() {
@@ -125,6 +128,13 @@ class Wal {
   const std::string& path() const { return path_; }
 
  private:
+  [[noreturn]] void rollback(const char* what) {
+    const int err = errno;
+    pending_.clear();
+    if (::ftruncate(fd_, off_t(size_)) == 0) ::lseek(fd_, off_t(size_), SEEK_SET);
+    throw std::runtime_error(what + std::string(std::strerror(err)));
+  }
+
   std::string path_;
   int fd_ = -1;
   uint64_t size_ = 0;

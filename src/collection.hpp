@@ -72,16 +72,18 @@ class Collection {
     batch.reserve(docs.size());
     for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
     std::unique_lock lk(mu_);
-    for (Prepared& p : batch) {
-      if (wal_.isOpen()) {
+    // The batch reaches the disk before any of it becomes searchable: if the
+    // log cannot be written, nothing changes and the caller gets the error.
+    if (wal_.isOpen()) {
+      for (const Prepared& p : batch) {
         Writer w;
         w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.doc.meta.dump());
         w.floats(p.vec.data(), p.vec.size());
         wal_.append(w.buf);
       }
-      addDoc(std::move(p.doc), p.vec.data(), true);
+      wal_.sync();
     }
-    wal_.sync();
+    for (Prepared& p : batch) addDoc(std::move(p.doc), p.vec.data(), true);
     ++version_;
     return batch.size();
   }
