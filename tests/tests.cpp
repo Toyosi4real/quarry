@@ -514,6 +514,10 @@ void testHttp() {
     CHECK(r && r->status == 200 && json::parse(r->body)["points"].size() == 4);
     r = cli.Get("/api/collections/shop/map?n=lots");
     CHECK(r && r->status == 400);
+    r = cli.Get("/api/collections/shop/map?n=-5");
+    CHECK(r && r->status == 400);
+    r = cli.Get("/api/collections/shop/map?n=50x");
+    CHECK(r && r->status == 400);
     r = post("/api/collections/shop/compact", json::object());
     CHECK(r && r->status == 200 && json::parse(r->body)["dropped"] == 1);
     r = post("/api/collections/shop/bench", {{"k", 50}});

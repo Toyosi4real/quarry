@@ -141,8 +141,11 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Get(one + "/map", api([&db](const Request& req, Response&) {
     size_t n = 1500;
     if (req.has_param("n")) {
-      try { n = size_t(std::stoul(req.get_param_value("n"))); }
-      catch (const std::exception&) { throw std::invalid_argument("'n' must be a whole number"); }
+      // std::stoul alone would accept "-5" (wrapping to a huge value) and "50x".
+      const std::string s = req.get_param_value("n");
+      if (s.empty() || s.size() > 9 || s.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("'n' must be a whole number");
+      n = size_t(std::stoul(s));
     }
     return db.get(req.matches[1])->map(n);
   }));
