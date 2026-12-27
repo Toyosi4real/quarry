@@ -535,6 +535,19 @@ void testDatabase() {
     CHECK(c->count() == 5 && c->config().dim == 32 && c->config().metric == Metric::Dot);
     CHECK(c->loadedFromSnapshot());
   }
+  // A collection whose settings cannot be read is reported and left alone:
+  // it is neither loaded nor overwritten by a new collection of the same name.
+  { std::ofstream f(dir + "/docs/config.json", std::ios::trunc); f << "{ this is not json"; }
+  fs::create_directory(dir + "/unrelated");
+  {
+    Database db(dir);
+    CHECK(db.list().empty());
+    CHECK(db.skipped().size() == 1 && db.skipped()[0].first == "docs" && db.skipped()[0].second == "config.json is not valid JSON");
+    auto logSize = fs::file_size(dir + "/docs/docs.log");
+    CHECK_THROWS(db.create(Database::parseConfig({{"name", "docs"}, {"dim", 8}})));
+    CHECK(db.find("docs") == nullptr && fs::file_size(dir + "/docs/docs.log") == logSize);
+    CHECK(db.create(Database::parseConfig({{"name", "unrelated"}}))->count() == 0);
+  }
   CHECK_THROWS(Database::parseConfig({{"name", "Has Spaces"}}));
   CHECK_THROWS(Database::parseConfig({{"name", "../escape"}}));
   CHECK_THROWS(Database::parseConfig({{"name", "x"}, {"dim", 1}}));

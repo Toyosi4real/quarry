@@ -24,15 +24,30 @@ class Database {
     fs::create_directories(dir_);
     for (const auto& entry : fs::directory_iterator(dir_)) {
       if (!entry.is_directory()) continue;
+      const std::string folder = entry.path().filename().string();
       std::ifstream f(entry.path() / "config.json");
-      if (!f) continue;
+      if (!f) {
+        // A folder with a log but no settings held a collection once; any other folder is not ours.
+        if (fs::exists(entry.path() / "docs.log")) skipped_.push_back({folder, "config.json is missing"});
+        continue;
+      }
       json j = json::parse(f, nullptr, false);
       Config cfg;
-      try { cfg = parseConfig(j); } catch (const std::exception&) { continue; }
-      if (cfg.name != entry.path().filename().string()) continue;
+      try { cfg = parseConfig(j); } catch (const std::exception& e) {
+        skipped_.push_back({folder, j.is_discarded() ? "config.json is not valid JSON" : std::string("config.json: ") + e.what()});
+        continue;
+      }
+      if (cfg.name != folder) {
+        skipped_.push_back({folder, "config.json names a different collection, '" + cfg.name + "'"});
+        continue;
+      }
       collections_[cfg.name] = std::make_shared<Collection>(cfg, entry.path().string());
     }
   }
+
+  // Folders in the data directory that look like collections but could not be
+  // loaded, with the reason. Their files are left alone.
+  const std::vector<std::pair<std::string, std::string>>& skipped() const { return skipped_; }
 
   static Config parseConfig(const json& j) {
     if (!j.is_object()) throw std::invalid_argument("collection settings must be an object");
@@ -67,6 +82,10 @@ class Database {
     std::string path;
     if (!dir_.empty()) {
       path = dir_ + "/" + cfg.name;
+      // A folder that was skipped at start still holds someone's documents:
+      // opening its log under new settings would misread or overwrite them.
+      if (fs::exists(path + "/docs.log"))
+        throw Conflict("the data directory already has a '" + cfg.name + "' folder that could not be loaded; repair or remove it first");
       fs::create_directories(path);
       std::ofstream f(path + "/config.json", std::ios::trunc);
       f << cfg.toJson().dump(2) << "\n";
@@ -115,6 +134,7 @@ class Database {
   std::string dir_;
   mutable std::mutex mu_;
   std::map<std::string, std::shared_ptr<Collection>> collections_;
+  std::vector<std::pair<std::string, std::string>> skipped_;
 };
 
 }  // namespace quarry

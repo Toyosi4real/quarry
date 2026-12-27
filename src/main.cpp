@@ -94,6 +94,9 @@ int serve(Args& a) {
     std::printf("\n");
   }
 
+  for (auto& [folder, reason] : db->skipped())
+    std::fprintf(stderr, "quarry: skipped %s/%s: %s\n", data.c_str(), folder.c_str(), reason.c_str());
+
   std::atomic<size_t> demoTarget{0};
   ServerOptions opt;
   opt.key = key;
