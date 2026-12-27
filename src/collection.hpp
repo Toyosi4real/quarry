@@ -174,6 +174,9 @@ class Collection {
 
     const size_t fetch = mode == "hybrid" ? std::max<size_t>(k * 5, 50) : k;
     size_t ef = size_t(std::clamp<long long>(intField(req, "ef", (long long)std::max<size_t>(64, fetch)), 1, 4000));
+    // The graph cannot return more candidates than it keeps, so the effort is
+    // never below the number asked of it. The response reports what was used.
+    ef = std::max(ef, fetch);
     std::string plan = "none";
     std::vector<Hnsw::Cand> vhits;
     std::vector<Bm25::Hit> khits;

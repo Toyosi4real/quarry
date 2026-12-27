@@ -262,6 +262,12 @@ void testCollectionSearch() {
   CHECK_THROWS(c.search(json::object()));
   CHECK_THROWS(c.search({{"text", "x"}, {"mode", "fuzzy"}}));
   CHECK_THROWS(c.search({{"vector", {1, 2, 3}}}));
+  // The reported effort is the one used: never less than the candidates fetched.
+  CHECK(c.search({{"text", "headphones"}, {"mode", "vector"}, {"k", 3}, {"ef", 1}})["ef"] == 3);
+  CHECK(c.search({{"text", "headphones"}, {"mode", "hybrid"}, {"k", 3}, {"ef", 1}})["ef"] == 50);
+  CHECK(c.search({{"text", "headphones"}, {"mode", "vector"}, {"k", 3}, {"ef", 200}})["ef"] == 200);
+  CHECK(!c.search({{"text", "headphones"}, {"mode", "keyword"}}).contains("ef"));
+
   // "exact" skips the graph on request, and anything but a boolean is refused.
   CHECK(c.search({{"text", "keybord"}, {"mode", "vector"}, {"exact", true}})["plan"] == "exact");
   CHECK_THROWS(c.search({{"text", "x"}, {"exact", "yes"}}));
