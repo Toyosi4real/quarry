@@ -120,7 +120,7 @@ src/
   server.hpp      HTTP API and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
-tests/tests.cpp   2,254 checks, including the HTTP API end to end
+tests/tests.cpp   2,275 checks, including the HTTP API end to end
 ```
 
 On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start).
@@ -131,7 +131,7 @@ On disk, a collection is a folder holding `config.json`, `docs.log` (records of 
 ctest --test-dir build --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, log recovery from torn and corrupted tails, snapshot restore, compaction, and the HTTP API's status codes.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, log recovery from torn and corrupted tails, snapshot restore, compaction, facets, the collection map, and the HTTP API's status codes.
 
 ## Limits
 

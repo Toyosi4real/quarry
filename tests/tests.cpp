@@ -315,6 +315,55 @@ void testCollectionSearch() {
   CHECK(c.stats()["deleted"] == 2);
 }
 
+void testFacetsAndMap() {
+  Config cfg;
+  cfg.name = "f"; cfg.dim = 32;
+  Collection c(cfg, "");
+  // Too few documents to project: an empty map, not an error.
+  c.upsert(json::array({{{"id", "x"}, {"text", "one lonely document"}}}));
+  CHECK(c.map(100)["points"].empty() && c.map(100)["group_field"].is_null());
+  c.remove("x");
+
+  c.upsert(sampleDocs());
+  c.upsert(json::array({
+    {{"id", "f"}, {"text", "usb microphone"}, {"meta", {{"category", "audio"}, {"price", 75.5}, {"in_stock", true}, {"brand", "Marlowe"}}}},
+    {{"id", "g"}, {"text", "monitor arm"}, {"meta", {{"category", "furniture"}, {"in_stock", false}, {"brand", "Osprey"}}}},
+    {{"id", "gone"}, {"text", "discontinued widget"}, {"meta", {{"category", "widgets"}, {"price", 9999}}}},
+  }));
+  c.remove("gone");
+
+  json f = c.facets();
+  // Numbers report their range; deleted documents do not count.
+  CHECK(f["price"]["type"] == "number" && f["price"]["min"] == 59 && f["price"]["max"] == 450);
+  // Text values are listed most common first, ties in alphabetical order.
+  CHECK(f["category"]["type"] == "string" && f["category"]["distinct"] == 3 && f["category"]["more"] == false);
+  CHECK(f["category"]["values"][0] == (json{{"value", "audio"}, {"count", 4}}));
+  CHECK(f["category"]["values"][1] == (json{{"value", "furniture"}, {"count", 2}}));
+  CHECK(f["category"]["values"][2] == (json{{"value", "keyboards"}, {"count", 1}}));
+  CHECK(f["in_stock"]["type"] == "boolean" && f["in_stock"]["distinct"] == 2);
+
+  // The map colours points by the text field with the fewest distinct values.
+  json m = c.map(100);
+  CHECK(m["points"].size() == 7);
+  CHECK(m["group_field"] == "brand" && m["groups"] == (json::array({"Marlowe", "Osprey"})));
+  size_t grouped = 0;
+  for (const json& pt : m["points"]) {
+    CHECK(pt["id"] != "gone" && pt["x"].is_number() && pt["y"].is_number());
+    if (pt["id"] == "f") CHECK(pt["g"] == 0);
+    if (pt["id"] == "g") CHECK(pt["g"] == 1);
+    if (pt["g"] != -1) ++grouped;
+  }
+  CHECK(grouped == 2);
+  // The sample size is honoured, with a floor of ten.
+  json docs = json::array();
+  for (uint64_t i = 0; i < 60; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  CHECK(c.map(25)["points"].size() == 25 && c.map(1)["points"].size() == 10);
+  // Once a map exists, search results carry their position on it.
+  json r = c.search({{"text", "headphones"}, {"k", 2}});
+  CHECK(r["query_xy"].size() == 2 && r["hits"][0]["xy"].size() == 2);
+}
+
 void testCollectionVectorsOnly() {
   Config cfg;
   cfg.name = "v"; cfg.dim = 3; cfg.embedder = "none"; cfg.metric = Metric::L2;
@@ -609,6 +658,7 @@ int main() {
     {"log survives torn and corrupt writes", testWal},
     {"collection search, replace, delete and validation", testCollectionSearch},
     {"collections with client vectors only", testCollectionVectorsOnly},
+    {"facets and the collection map", testFacetsAndMap},
     {"restart, snapshot, crash recovery and compaction", testPersistence},
     {"benchmark and filtered search plans", testBenchAndRecallOnText},
     {"database of collections", testDatabase},
