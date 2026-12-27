@@ -88,6 +88,19 @@ A hit reports its fused score and where it ranked in each list:
 
 Errors are `{"error": "..."}` with status 400, 401, 404, 409, 413, 429 or 500.
 
+Settings when creating a collection (only `name` is required; they cannot be changed afterwards):
+
+| Setting | Default | Allowed |
+|---|---|---|
+| `name` | | 1 to 48 characters from `a-z`, `0-9`, `-` and `_` |
+| `dim` | 384 | 2 to 4096 |
+| `metric` | `cosine` | `cosine`, `dot`, `l2` |
+| `embedder` | `hash` | `hash` (built in, from `text`) or `none` (you send `vector`) |
+| `m` | 16 | 4 to 64: links per document in the graph |
+| `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
+
+Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` up to 1 MB per document. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used.
+
 ## Measured
 
 On an Apple M4, one core, release build.
