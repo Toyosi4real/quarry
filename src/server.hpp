@@ -177,8 +177,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   }));
 
   svr.Post(one + "/snapshot", api([&db](const Request& req, Response&) {
-    db.get(req.matches[1])->snapshot();
-    return json{{"saved", true}};
+    // false for a collection kept in memory, which has no file to save to.
+    return json{{"saved", db.get(req.matches[1])->snapshot()}};
   }));
 
   svr.set_error_handler([fail](const Request& req, Response& res) {

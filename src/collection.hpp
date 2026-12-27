@@ -419,12 +419,17 @@ class Collection {
   }
 
   // Writes the graph beside the log so the next start can skip rebuilding it.
-  void snapshot() {
+  // Returns false for a collection kept in memory, which has nowhere to save
+  // to, and throws if the file cannot be written.
+  bool snapshot() {
     std::unique_lock lk(mu_);
-    snapshotLocked();
+    if (dir_.empty()) return false;
+    if (!snapshotLocked()) throw std::runtime_error("cannot write " + snapshotPath());
+    return true;
   }
 
-  // Saves a snapshot only if something changed since the last one.
+  // Saves a snapshot only if something changed since the last one. A failed
+  // write is tried again at the next flush; the log alone is enough to restart.
   void flush() {
     std::unique_lock lk(mu_);
     if (version_ != snapshotVersion_) snapshotLocked();
@@ -632,9 +637,8 @@ class Collection {
     if (!loadedSnapshot_ && !docs_.empty()) ++version_;
   }
 
-  void snapshotLocked() {
-    snapshotVersion_ = version_;
-    if (dir_.empty()) return;
+  bool snapshotLocked() {
+    if (dir_.empty()) { snapshotVersion_ = version_; return true; }
     std::ostringstream os;
     hnsw_.save(os);
     std::string graph = os.str();
@@ -648,10 +652,14 @@ class Collection {
       f.write(reinterpret_cast<const char*>(&count), 4);
       f.write(reinterpret_cast<const char*>(&crc), 4);
       f.write(graph.data(), std::streamsize(graph.size()));
-      if (!f) { fs::remove(tmp); return; }
+      f.flush();
+      if (!f) { f.close(); std::error_code ec; fs::remove(tmp, ec); return false; }
     }
     std::error_code ec;
     fs::rename(tmp, snapshotPath(), ec);
+    if (ec) { fs::remove(tmp, ec); return false; }
+    snapshotVersion_ = version_;
+    return true;
   }
 
   std::vector<Hnsw::Cand> exactScan(const float* q, size_t k, const std::vector<uint8_t>* allow) const {

@@ -330,6 +330,9 @@ void testCollectionVectorsOnly() {
   auto found = ids(r);
   CHECK(found.size() == 3 && std::count(found.begin(), found.end(), "twin") == 1);
 
+  // Nothing is saved for a collection that lives in memory, and it says so.
+  CHECK(!cc.snapshot());
+
   // Whole-number ids keep their value across the full 64-bit range.
   cc.upsert(json::array({{{"id", 18446744073709551615ull}, {"vector", {1, 1}}}, {{"id", -1}, {"vector", {1, 2}}}}));
   CHECK(cc.count() == 5);
@@ -349,7 +352,11 @@ void testPersistence() {
     c.remove("sku-000010");
     c.upsert(json::array({{{"id", "sku-000020"}, {"text", "replacement garden hose"}, {"meta", {{"category", "garden"}}}}}));
     before = c.search({{"text", "ergonomic office chair with lumbar support"}, {"k", 5}});
-    c.snapshot();
+    // A snapshot that cannot be written is an error, not a silent success.
+    fs::create_directory(dir + "/graph.snap.tmp");
+    CHECK_THROWS(c.snapshot());
+    fs::remove(dir + "/graph.snap.tmp");
+    CHECK(c.snapshot());
     c.upsert(json::array({demo::product(700), demo::product(701)}));   // written after the snapshot
   }
   {
@@ -544,6 +551,9 @@ void testHttp() {
     CHECK(r && r->status == 400);
     r = post("/api/collections/shop/compact", json::object());
     CHECK(r && r->status == 200 && json::parse(r->body)["dropped"] == 1);
+    fs::remove(dir + "/shop/graph.snap");
+    r = post("/api/collections/shop/snapshot", json::object());
+    CHECK(r && r->status == 200 && json::parse(r->body)["saved"] == true && fs::exists(dir + "/shop/graph.snap"));
     r = post("/api/collections/shop/bench", {{"k", 50}});
     CHECK(r && r->status == 400);
     r = cli.Get("/api/collections");
