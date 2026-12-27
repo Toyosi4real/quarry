@@ -73,7 +73,12 @@ int serve(Args& a) {
     else if (f == "--port") port = int(a.number(f, 0, 65535));
     else if (f == "--host") host = a.value(f);
     else if (f == "--data") data = a.value(f);
-    else if (f == "--key") key = a.value(f);
+    else if (f == "--key") {
+      // An empty key (an unset variable in a start script, say) must not
+      // quietly start a server that anyone can write to.
+      key = a.value(f);
+      if (key.empty()) { std::fprintf(stderr, "quarry: --key must not be empty (leave it out to run without a key)\n"); return 2; }
+    }
     else if (f == "--memory") memory = true;
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
