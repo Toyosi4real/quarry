@@ -329,6 +329,11 @@ void testCollectionVectorsOnly() {
   r = cc.search({{"vector", {1, 0.1}}, {"k", 3}});
   auto found = ids(r);
   CHECK(found.size() == 3 && std::count(found.begin(), found.end(), "twin") == 1);
+
+  // Whole-number ids keep their value across the full 64-bit range.
+  cc.upsert(json::array({{{"id", 18446744073709551615ull}, {"vector", {1, 1}}}, {{"id", -1}, {"vector", {1, 2}}}}));
+  CHECK(cc.count() == 5);
+  CHECK(cc.get("18446744073709551615") && cc.get("-1"));
 }
 
 void testPersistence() {

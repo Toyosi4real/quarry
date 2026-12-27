@@ -518,6 +518,9 @@ class Collection {
     Prepared p;
     if (!d.contains("id")) throw std::invalid_argument(where + " has no 'id'");
     if (d["id"].is_string()) p.doc.id = d["id"].get<std::string>();
+    // Unsigned first: read as signed, a whole number above 2^63 would wrap to
+    // a negative one and collide with a different document's id.
+    else if (d["id"].is_number_unsigned()) p.doc.id = std::to_string(d["id"].get<unsigned long long>());
     else if (d["id"].is_number_integer()) p.doc.id = std::to_string(d["id"].get<long long>());
     else throw std::invalid_argument(where + ".id must be a string or a whole number");
     if (p.doc.id.empty() || p.doc.id.size() > 256) throw std::invalid_argument(where + ".id must be 1 to 256 characters");
