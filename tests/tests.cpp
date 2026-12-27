@@ -320,6 +320,15 @@ void testCollectionVectorsOnly() {
   r = cc.search({{"vector", {0.1, 5}}, {"k", 1}});
   CHECK(ids(r) == std::vector<std::string>{"up"});
   CHECK(std::fabs(r["hits"][0]["vector"]["similarity"].get<double>() - 0.9998) < 1e-3);
+
+  // The same id twice in one batch keeps only the later copy.
+  cc.upsert(json::array({{{"id", "twin"}, {"vector", {1, 0}}, {"text", "first"}},
+                         {{"id", "twin"}, {"vector", {0, 1}}, {"text", "second"}}}));
+  CHECK(cc.count() == 3 && cc.stats()["deleted"] == 1);
+  CHECK((*cc.get("twin"))["text"] == "second");
+  r = cc.search({{"vector", {1, 0.1}}, {"k", 3}});
+  auto found = ids(r);
+  CHECK(found.size() == 3 && std::count(found.begin(), found.end(), "twin") == 1);
 }
 
 void testPersistence() {

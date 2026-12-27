@@ -120,7 +120,7 @@ src/
   server.hpp      HTTP API and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
-tests/tests.cpp   2,228 checks, including the HTTP API end to end
+tests/tests.cpp   2,231 checks, including the HTTP API end to end
 ```
 
 On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start).
