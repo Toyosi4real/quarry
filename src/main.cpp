@@ -69,7 +69,8 @@ int serve(Args& a) {
   size_t demoSize = 12000;
   while (a.more()) {
     std::string f = a.next();
-    if (f == "--port") port = int(a.number(f, 0, 65535));
+    if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
+    else if (f == "--port") port = int(a.number(f, 0, 65535));
     else if (f == "--host") host = a.value(f);
     else if (f == "--data") data = a.value(f);
     else if (f == "--key") key = a.value(f);
@@ -159,7 +160,8 @@ int bench(Args& a) {
   size_t n = 50000, dim = 128, k = 10;
   while (a.more()) {
     std::string f = a.next();
-    if (f == "--n") n = size_t(a.number(f, 1000, 5000000));
+    if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
+    else if (f == "--n") n = size_t(a.number(f, 1000, 5000000));
     else if (f == "--dim") dim = size_t(a.number(f, 2, 4096));
     else if (f == "--k") k = size_t(a.number(f, 1, 100));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
