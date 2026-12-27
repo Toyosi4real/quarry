@@ -262,6 +262,9 @@ void testCollectionSearch() {
   CHECK_THROWS(c.search(json::object()));
   CHECK_THROWS(c.search({{"text", "x"}, {"mode", "fuzzy"}}));
   CHECK_THROWS(c.search({{"vector", {1, 2, 3}}}));
+  // "exact" skips the graph on request, and anything but a boolean is refused.
+  CHECK(c.search({{"text", "keybord"}, {"mode", "vector"}, {"exact", true}})["plan"] == "exact");
+  CHECK_THROWS(c.search({{"text", "x"}, {"exact", "yes"}}));
   CHECK_THROWS(c.search({{"text", "x"}, {"k", "ten"}}));
   CHECK_THROWS(c.search({{"text", "..."}, {"mode", "vector"}}));
   CHECK_THROWS(c.search({{"text", "x"}, {"filter", {{"price", {{"about", 5}}}}}}));

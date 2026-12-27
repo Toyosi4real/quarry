@@ -119,6 +119,11 @@ class Collection {
       alpha = std::clamp(req["alpha"].get<double>(), 0.0, 1.0);
     }
     Filter filter = Filter::parse(req.contains("filter") ? req["filter"] : json());
+    bool wantExact = false;
+    if (req.contains("exact") && !req["exact"].is_null()) {
+      if (!req["exact"].is_boolean()) throw std::invalid_argument("'exact' must be true or false");
+      wantExact = req["exact"].get<bool>();
+    }
     std::string mode = "auto";
     if (req.contains("mode")) {
       if (!req["mode"].is_string()) throw std::invalid_argument("'mode' must be a string");
@@ -169,7 +174,6 @@ class Collection {
 
     const size_t fetch = mode == "hybrid" ? std::max<size_t>(k * 5, 50) : k;
     size_t ef = size_t(std::clamp<long long>(intField(req, "ef", (long long)std::max<size_t>(64, fetch)), 1, 4000));
-    bool wantExact = req.contains("exact") && req["exact"].is_boolean() && req["exact"].get<bool>();
     std::string plan = "none";
     std::vector<Hnsw::Cand> vhits;
     std::vector<Bm25::Hit> khits;
