@@ -22,6 +22,15 @@ struct ServerOptions {
   std::string version;
 };
 
+// Compares every byte even after a mismatch, so the time taken does not show
+// how much of a guessed key was right.
+inline bool sameSecret(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
 struct TooBusy : std::runtime_error { using std::runtime_error::runtime_error; };
 
 inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions& opt) {
@@ -64,7 +73,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     res.set_header("X-Content-Type-Options", "nosniff");
     if (key.empty() || req.path.rfind("/api/", 0) != 0 || req.path == "/api/meta")
       return httplib::Server::HandlerResponse::Unhandled;
-    if (req.get_header_value("Authorization") == "Bearer " + key)
+    if (sameSecret(req.get_header_value("Authorization"), "Bearer " + key))
       return httplib::Server::HandlerResponse::Unhandled;
     fail(res, 401, "this server needs a key: send 'Authorization: Bearer <key>'");
     return httplib::Server::HandlerResponse::Handled;

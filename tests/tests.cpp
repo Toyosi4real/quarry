@@ -470,6 +470,13 @@ void testHttp() {
     r = anon.Get("/api/collections");
     CHECK(r && r->status == 401 && json::parse(r->body).contains("error"));
 
+    // A wrong key is refused, including one of the right length.
+    r = anon.Get("/api/collections", httplib::Headers{{"Authorization", "Bearer s3creT"}});
+    CHECK(r && r->status == 401);
+    r = anon.Get("/api/collections", httplib::Headers{{"Authorization", "Bearer s3cret-and-more"}});
+    CHECK(r && r->status == 401);
+    CHECK(sameSecret("abc", "abc") && !sameSecret("abc", "abd") && !sameSecret("abc", "ab") && sameSecret("", ""));
+
     httplib::Client cli("127.0.0.1", port);
     cli.set_default_headers({{"Authorization", "Bearer s3cret"}});
     auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
