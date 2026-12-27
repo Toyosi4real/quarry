@@ -25,7 +25,7 @@ Every product that puts a language model on top of private data needs retrieval:
 
 ## Quick start
 
-Needs CMake 3.20+ and a C++20 compiler (tested with Apple clang 21). No other dependencies to install.
+Needs CMake 3.16+ and a C++20 compiler (tested with Apple clang 21). No other dependencies to install.
 
 ```bash
 cmake -S . -B build
