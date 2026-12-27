@@ -351,10 +351,16 @@ class Collection {
       for (auto it = docs_[i].meta.begin(); it != docs_[i].meta.end(); ++it) {
         Field& f = fields[it.key()];
         const json& v = it.value();
-        if (v.is_string()) {
+        auto text = [&f](const std::string& value) {
           ++f.strings;
-          if (f.values.size() < 500 || f.values.count(v.get_ref<const std::string&>())) ++f.values[v.get<std::string>()];
+          if (f.values.size() < 500 || f.values.count(value)) ++f.values[value];
           else f.overflow = true;
+        };
+        if (v.is_string()) {
+          text(v.get_ref<const std::string&>());
+        } else if (v.is_array()) {
+          // A list of tags: each one is a value a filter on this field can match.
+          for (const json& x : v) if (x.is_string()) text(x.get_ref<const std::string&>());
         } else if (v.is_number()) {
           double x = v.get<double>();
           if (f.numbers == 0) f.lo = f.hi = x; else { f.lo = std::min(f.lo, x); f.hi = std::max(f.hi, x); }

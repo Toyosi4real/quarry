@@ -389,8 +389,8 @@ void testFacetsAndMap() {
 
   c.upsert(sampleDocs());
   c.upsert(json::array({
-    {{"id", "f"}, {"text", "usb microphone"}, {"meta", {{"category", "audio"}, {"price", 75.5}, {"in_stock", true}, {"brand", "Marlowe"}}}},
-    {{"id", "g"}, {"text", "monitor arm"}, {"meta", {{"category", "furniture"}, {"in_stock", false}, {"brand", "Osprey"}}}},
+    {{"id", "f"}, {"text", "usb microphone"}, {"meta", {{"category", "audio"}, {"price", 75.5}, {"in_stock", true}, {"brand", "Marlowe"}, {"tags", {"usb", "sale"}}}}},
+    {{"id", "g"}, {"text", "monitor arm"}, {"meta", {{"category", "furniture"}, {"in_stock", false}, {"brand", "Osprey"}, {"tags", {"sale"}}}}},
     {{"id", "gone"}, {"text", "discontinued widget"}, {"meta", {{"category", "widgets"}, {"price", 9999}}}},
   }));
   c.remove("gone");
@@ -404,6 +404,10 @@ void testFacetsAndMap() {
   CHECK(f["category"]["values"][1] == (json{{"value", "furniture"}, {"count", 2}}));
   CHECK(f["category"]["values"][2] == (json{{"value", "keyboards"}, {"count", 1}}));
   CHECK(f["in_stock"]["type"] == "boolean" && f["in_stock"]["distinct"] == 2);
+  // A list of tags contributes each tag, and each listed value works as a filter.
+  CHECK(f["tags"]["type"] == "string" && f["tags"]["values"][0] == (json{{"value", "sale"}, {"count", 2}}));
+  CHECK(f["tags"]["values"][1] == (json{{"value", "usb"}, {"count", 1}}));
+  CHECK(c.search({{"text", "microphone arm"}, {"filter", {{"tags", "sale"}}}})["matched"] == 2);
 
   // The map colours points by the text field with the fewest distinct values.
   json m = c.map(100);
