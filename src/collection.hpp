@@ -126,6 +126,11 @@ class Collection {
       if (!req["exact"].is_boolean()) throw std::invalid_argument("'exact' must be true or false");
       wantExact = req["exact"].get<bool>();
     }
+    bool explain = false;
+    if (req.contains("explain") && !req["explain"].is_null()) {
+      if (!req["explain"].is_boolean()) throw std::invalid_argument("'explain' must be true or false");
+      explain = req["explain"].get<bool>();
+    }
     std::string mode = "auto";
     if (req.contains("mode")) {
       if (!req["mode"].is_string()) throw std::invalid_argument("'mode' must be a string");
@@ -182,24 +187,33 @@ class Collection {
     std::string plan = "none";
     std::vector<Hnsw::Cand> vhits;
     std::vector<Bm25::Hit> khits;
+    std::vector<std::string> terms;
+    if (useKeyword) terms = tokenize(text);
+    // A filter that keeps only a sliver of the collection is answered by
+    // scanning the survivors: that is both exact and cheaper than walking
+    // a graph where almost every node is rejected.
+    const size_t exactLimit = std::max<size_t>(2000, n / 20);
     if (matched > 0) {
       if (useVector) {
-        // A filter that keeps only a sliver of the collection is answered by
-        // scanning the survivors: that is both exact and cheaper than walking
-        // a graph where almost every node is rejected.
-        bool exact = wantExact || (!filter.empty() && matched <= std::max<size_t>(2000, n / 20));
+        bool exact = wantExact || (!filter.empty() && matched <= exactLimit);
         if (exact) { vhits = exactScan(q.data(), fetch, allow); plan = "exact"; }
         else { vhits = hnsw_.search(q.data(), fetch, ef, allow); plan = "graph"; }
       }
-      if (useKeyword) khits = bm25_.search(tokenize(text), fetch, allow);
+      if (useKeyword) khits = bm25_.search(terms, fetch, allow);
       if (!useVector) plan = "keyword";
     }
 
-    struct Row { uint32_t iid; double score; int vrank = 0; float vsim = 0; int krank = 0; float kscore = 0; };
+    // A hybrid score is the sum of two parts, one from each list, and is kept
+    // as those parts so an explanation reports the numbers that ranked the hit.
+    struct Row {
+      uint32_t iid; double score;
+      int vrank = 0; float vdist = 0, vsim = 0; double vpart = 0;
+      int krank = 0; float kscore = 0; double kpart = 0;
+    };
     std::unordered_map<uint32_t, Row> rows;
     for (size_t i = 0; i < vhits.size(); ++i) {
       Row& r = rows[vhits[i].second];
-      r.iid = vhits[i].second; r.vrank = int(i) + 1; r.vsim = similarity(cfg_.metric, vhits[i].first);
+      r.iid = vhits[i].second; r.vrank = int(i) + 1; r.vdist = vhits[i].first; r.vsim = similarity(cfg_.metric, vhits[i].first);
     }
     for (size_t i = 0; i < khits.size(); ++i) {
       Row& r = rows[khits[i].second];
@@ -211,10 +225,9 @@ class Collection {
       if (mode == "vector") r.score = r.vsim;
       else if (mode == "keyword") r.score = r.kscore;
       else {
-        // Reciprocal rank fusion, scaled so first place in both lists scores 1.
-        double v = r.vrank ? 1.0 / (60.0 + r.vrank) : 0.0;
-        double kw = r.krank ? 1.0 / (60.0 + r.krank) : 0.0;
-        r.score = (alpha * v + (1.0 - alpha) * kw) * 61.0;
+        r.vpart = alpha * reciprocalRank(r.vrank);
+        r.kpart = (1.0 - alpha) * reciprocalRank(r.krank);
+        r.score = r.vpart + r.kpart;
       }
       ranked.push_back(r);
     }
@@ -232,11 +245,72 @@ class Collection {
       h["vector"] = r.vrank ? json{{"rank", r.vrank}, {"similarity", r.vsim}} : json();
       h["keyword"] = r.krank ? json{{"rank", r.krank}, {"score", r.kscore}} : json();
       if (haveBasis) { auto xy = project(vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
+      if (explain) {
+        json e = {{"score", r.score}};
+        std::string byVector, byKeyword;
+        if (useVector) {
+          // A hit that only the keyword list found is still measured against
+          // the query, so the panel can say how far outside the list it fell.
+          const float dist = r.vrank ? r.vdist : distance(cfg_.metric, q.data(), vec(r.iid), cfg_.dim);
+          e["vector"] = {{"rank", r.vrank ? json(r.vrank) : json()}, {"distance", dist},
+                         {"similarity", r.vrank ? r.vsim : similarity(cfg_.metric, dist)},
+                         {"metric", metricName(cfg_.metric)}, {"candidates", vhits.size()}};
+          byVector = r.vrank ? "ranked " + ordinal(r.vrank) + " by vector similarity"
+                             : "outside the top " + std::to_string(vhits.size()) + " by vector similarity";
+        }
+        if (useKeyword) {
+          const Bm25::Explanation x = bm25_.explain(terms, r.iid);
+          json parts = json::array();
+          size_t found = 0;
+          for (const Bm25::TermPart& t : x.terms) {
+            if (t.tf) ++found;
+            parts.push_back({{"term", t.term}, {"tf", t.tf}, {"df", t.df}, {"idf", t.idf},
+                             {"tf_weight", t.tfWeight}, {"score", t.score}});
+          }
+          e["keyword"] = {{"rank", r.krank ? json(r.krank) : json()}, {"score", r.krank ? r.kscore : x.score},
+                          {"length", x.length}, {"average_length", x.averageLength}, {"length_norm", x.lengthNorm},
+                          {"documents", x.documents}, {"matched_terms", found}, {"candidates", khits.size()},
+                          {"terms", std::move(parts)}};
+          byKeyword = r.krank ? ordinal(r.krank) + " by keywords"
+                    : found ? "outside the top " + std::to_string(khits.size()) + " by keywords"
+                            : "contains none of the query words";
+          if (!useVector)
+            byKeyword = "ranked " + byKeyword + ", containing " + std::to_string(found) + " of " +
+                        std::to_string(x.terms.size()) + " query word" + (x.terms.size() == 1 ? "" : "s");
+        }
+        if (useVector && useKeyword) {
+          e["fusion"] = {{"method", "reciprocal rank"}, {"rank_constant", 60}, {"scale", 61}, {"alpha", alpha},
+                         {"vector", {{"rank", r.vrank ? json(r.vrank) : json()}, {"reciprocal", reciprocalRank(r.vrank)},
+                                     {"weight", alpha}, {"contribution", r.vpart}}},
+                         {"keyword", {{"rank", r.krank ? json(r.krank) : json()}, {"reciprocal", reciprocalRank(r.krank)},
+                                      {"weight", 1.0 - alpha}, {"contribution", r.kpart}}}};
+          e["summary"] = byVector + ", " + byKeyword;
+        } else {
+          e["summary"] = useVector ? byVector : byKeyword;
+        }
+        h["explain"] = std::move(e);
+      }
       hits.push_back(std::move(h));
     }
     json out = {{"hits", std::move(hits)}, {"mode", mode}, {"plan", plan}, {"k", k},
                 {"matched", matched}, {"total", liveCount_}};
     if (useVector) out["ef"] = ef;
+    if (explain) {
+      const std::string kept = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
+      const std::string limit = "the " + std::to_string(exactLimit) + " at which every survivor is compared";
+      std::string reason;
+      if (matched == 0) reason = "no document passes the filter, so nothing was searched";
+      else if (plan == "keyword") reason = filter.empty() ? "keyword mode reads the word index only"
+                                                          : "keyword mode reads the word index only; " + kept;
+      else if (plan == "exact" && wantExact) reason = "'exact' was set, so the query was compared with every document" + std::string(filter.empty() ? "" : " that passes the filter");
+      else if (plan == "exact") reason = kept + ", no more than " + limit + ", so the query was compared with each of them";
+      else if (!filter.empty()) reason = kept + ", more than " + limit + ", so the filter was applied inside the graph search";
+      else reason = "no filter, so the graph was searched at effort " + std::to_string(ef);
+      json x = {{"plan", plan}, {"reason", reason}, {"filtered", !filter.empty()}, {"matched", matched},
+                {"total", liveCount_}, {"exact_limit", exactLimit}, {"candidates", fetch}};
+      if (useKeyword) x["bm25"] = {{"k1", Bm25::k1}, {"b", Bm25::b}};
+      out["explain"] = std::move(x);
+    }
     if (haveBasis && useVector) { auto xy = project(q.data()); out["query_xy"] = {xy.first, xy.second}; }
     out["took_us"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     return out;
@@ -522,6 +596,16 @@ class Collection {
     if (!req.is_object() || !req.contains(name) || req[name].is_null()) return fallback;
     if (!req[name].is_number_integer()) throw std::invalid_argument(std::string("'") + name + "' must be a whole number");
     return req[name].get<long long>();
+  }
+
+  // Reciprocal rank fusion, scaled so first place scores 1. A document
+  // missing from a list (rank 0) gets nothing from it.
+  static double reciprocalRank(int rank) { return rank ? 61.0 / (60.0 + rank) : 0.0; }
+
+  static std::string ordinal(int n) {
+    const int tens = n % 100, ones = n % 10;
+    const char* suffix = (tens >= 11 && tens <= 13) ? "th" : ones == 1 ? "st" : ones == 2 ? "nd" : ones == 3 ? "rd" : "th";
+    return std::to_string(n) + suffix;
   }
 
   std::string walPath() const { return dir_ + "/docs.log"; }

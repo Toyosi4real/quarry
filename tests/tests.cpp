@@ -140,6 +140,29 @@ void testText() {
   hits = idx.search(tokenize("apple"), 10, nullptr);
   CHECK(hits.size() == 2 && hits[0].second == 1);
 
+  // An explanation breaks a score into what each query word added, and the
+  // parts add up to the score the search ranked by.
+  hits = idx.search(tokenize("apple pie apple zebra"), 10, nullptr);
+  for (const auto& hit : hits) {
+    Bm25::Explanation e = idx.explain(tokenize("apple pie apple zebra"), hit.second);
+    CHECK(e.terms.size() == 3 && e.terms[0].term == "apple" && e.terms[1].term == "pie" && e.terms[2].term == "zebra");
+    float sum = 0;
+    for (const auto& t : e.terms) sum += t.score;
+    CHECK(sum == e.score && std::fabs(e.score - hit.first) <= 1e-6f * hit.first);
+    CHECK(e.terms[0].tf == 1 && e.terms[0].df == 2 && e.terms[0].idf > 0);
+    CHECK(e.terms[2].tf == 0 && e.terms[2].df == 0 && e.terms[2].score == 0);
+    CHECK(std::fabs(e.terms[0].score - e.terms[0].idf * e.terms[0].tfWeight) < 1e-6);
+  }
+  Bm25::Explanation pie = idx.explain(tokenize("apple pie"), 0), green = idx.explain(tokenize("apple pie"), 1);
+  CHECK(pie.length == 3 && green.length == 2 && pie.documents == 3);
+  CHECK(std::fabs(pie.averageLength - 10.0 / 3.0) < 1e-12);
+  CHECK(green.lengthNorm < pie.lengthNorm && pie.lengthNorm < 1.0);        // both shorter than average
+  CHECK(green.terms[0].tfWeight > pie.terms[0].tfWeight);                    // so the shorter one gets more for "apple"
+  CHECK(pie.terms[1].tf == 1 && pie.terms[1].df == 1 && green.terms[1].tf == 0 && green.terms[1].df == 1);
+  CHECK(pie.terms[1].idf > pie.terms[0].idf);                                // the rarer word weighs more
+  CHECK(idx.explain(tokenize("apple"), 3).score == 0 && idx.explain(tokenize("apple"), 99).score == 0);
+  CHECK(Bm25().explain(tokenize("apple"), 0).terms.empty());
+
   const size_t dim = 256;
   std::vector<float> a(dim), b(dim), c(dim), d(dim);
   CHECK(hashEmbed("wireless noise cancelling headphones", a.data(), dim));
@@ -376,6 +399,164 @@ void testCollectionSearch() {
   r = c.search({{"text", "speaker"}});
   CHECK(r.contains("query_xy") && r["hits"][0].contains("xy"));
   CHECK(c.stats()["deleted"] == 2);
+}
+
+// The explanation of a hit must be the ranker's own arithmetic: its parts add
+// up to the reported score, in every mode and under every plan.
+void testExplain() {
+  Config cfg;
+  cfg.name = "t"; cfg.dim = 128;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 3000; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-5 * std::max(1.0, std::fabs(b)); };
+  auto termSum = [](const json& kw) { double s = 0; for (auto& t : kw["terms"]) s += t["score"].get<double>(); return s; };
+
+  // Nothing is added to the response unless it is asked for.
+  json plain = c.search({{"text", "quiet mechanical keyboard"}, {"k", 20}});
+  CHECK(!plain.contains("explain"));
+  for (auto& h : plain["hits"]) CHECK(!h.contains("explain"));
+  CHECK(!c.search({{"text", "quiet mechanical keyboard"}, {"explain", false}}).contains("explain"));
+  CHECK_THROWS(c.search({{"text", "keyboard"}, {"explain", "yes"}}));
+
+  for (double alpha : {0.0, 0.25, 0.5, 0.8, 1.0}) {
+    json r = c.search({{"text", "quiet mechanical keyboard with silent switches"}, {"k", 30}, {"alpha", alpha}, {"explain", true}});
+    CHECK(r["mode"] == "hybrid" && r["hits"].size() == 30);
+    // Asking for the explanation does not change what is returned or its order.
+    json same = c.search({{"text", "quiet mechanical keyboard with silent switches"}, {"k", 30}, {"alpha", alpha}});
+    CHECK(ids(r) == ids(same));
+    CHECK(r["explain"]["plan"] == "graph" && r["explain"]["filtered"] == false && r["explain"]["candidates"] == 150);
+    CHECK(r["explain"]["reason"].get<std::string>().find("no filter") == 0);
+    for (size_t i = 0; i < r["hits"].size(); ++i) {
+      const json& h = r["hits"][i];
+      const json& e = h["explain"];
+      const json& f = e["fusion"];
+      CHECK(h["score"] == same["hits"][i]["score"] && e["score"] == h["score"]);
+      // The two contributions are the score, exactly, not approximately.
+      CHECK(f["vector"]["contribution"].get<double>() + f["keyword"]["contribution"].get<double>() == h["score"].get<double>());
+      CHECK(f["alpha"] == alpha && f["vector"]["weight"] == alpha && f["keyword"]["weight"] == 1.0 - alpha);
+      for (const char* side : {"vector", "keyword"}) {
+        const json& part = f[side];
+        CHECK(part["rank"] == (h[side].is_null() ? json() : h[side]["rank"]));
+        CHECK(part["rank"] == e[side]["rank"]);
+        double expected = part["rank"].is_null() ? 0.0 : 61.0 / (60.0 + part["rank"].get<int>());
+        CHECK(part["reciprocal"].get<double>() == expected);
+        CHECK(part["contribution"].get<double>() == part["weight"].get<double>() * expected);
+      }
+      if (!h["vector"].is_null()) CHECK(e["vector"]["similarity"] == h["vector"]["similarity"]);
+      CHECK(near(1.0 - e["vector"]["distance"].get<double>(), e["vector"]["similarity"].get<double>()));
+      CHECK(e["vector"]["metric"] == "cosine" && e["vector"]["candidates"] == 150);
+      const json& kw = e["keyword"];
+      if (!h["keyword"].is_null()) CHECK(kw["score"] == h["keyword"]["score"]);
+      // The words add up to the keyword score, and each is weight times occurrences.
+      CHECK(near(termSum(kw), kw["score"].get<double>()));
+      CHECK(kw["terms"].size() == 6);
+      size_t found = 0;
+      for (auto& t : kw["terms"]) {
+        CHECK(near(t["idf"].get<double>() * t["tf_weight"].get<double>(), t["score"].get<double>()));
+        CHECK((t["tf"].get<int>() > 0) == (t["score"].get<double>() > 0));
+        if (t["tf"].get<int>() > 0) { ++found; CHECK(t["df"].get<int>() > 0); }
+      }
+      CHECK(kw["matched_terms"] == found && kw["documents"] == 3000);
+      CHECK(near(0.25 + 0.75 * kw["length"].get<double>() / kw["average_length"].get<double>(), kw["length_norm"].get<double>()));
+      CHECK(e["summary"].is_string() && !e["summary"].get<std::string>().empty());
+    }
+  }
+
+  // A hit found by one list only gets nothing from the other, and says why.
+  json lone = c.search({{"text", "wireles hedphones"}, {"mode", "hybrid"}, {"k", 5}, {"explain", true}});
+  CHECK(lone["hits"].size() == 5);
+  for (auto& h : lone["hits"]) {
+    const json& e = h["explain"];
+    CHECK(h["keyword"].is_null() && e["keyword"]["rank"].is_null() && e["keyword"]["score"] == 0.0 && e["keyword"]["matched_terms"] == 0);
+    CHECK(e["fusion"]["keyword"]["contribution"] == 0.0 && e["fusion"]["vector"]["contribution"] == h["score"]);
+    CHECK(e["summary"].get<std::string>().find(", contains none of the query words") != std::string::npos);
+  }
+  std::vector<float> elsewhere(cfg.dim);
+  CHECK(hashEmbed("robot vacuum with automatic room mapping", elsewhere.data(), cfg.dim));
+  lone = c.search({{"text", "bamboo standing desk"}, {"vector", elsewhere}, {"k", 40}, {"alpha", 0.2}, {"explain", true}});
+  size_t keywordOnly = 0;
+  for (auto& h : lone["hits"]) {
+    if (!h["vector"].is_null()) continue;
+    ++keywordOnly;
+    const json& e = h["explain"];
+    CHECK(e["vector"]["rank"].is_null() && e["fusion"]["vector"]["contribution"] == 0.0);
+    CHECK(e["fusion"]["keyword"]["contribution"] == h["score"]);
+    // It is still measured against the query, to show how far outside the list it fell.
+    CHECK(near(1.0 - e["vector"]["distance"].get<double>(), e["vector"]["similarity"].get<double>()));
+    CHECK(e["summary"].get<std::string>().find("outside the top 200 by vector similarity, ") == 0);
+  }
+  CHECK(keywordOnly > 0);
+
+  // The summary reads the ranks back in plain words.
+  json r = c.search({{"text", "quiet mechanical keyboard"}, {"k", 3}, {"explain", true}});
+  {
+    const json& h = r["hits"][0];
+    auto place = [](int n) { return std::to_string(n) + (n == 1 ? "st" : n == 2 ? "nd" : n == 3 ? "rd" : "th"); };
+    if (!h["vector"].is_null() && !h["keyword"].is_null() && h["vector"]["rank"].get<int>() <= 10 && h["keyword"]["rank"].get<int>() <= 10)
+      CHECK(h["explain"]["summary"] == "ranked " + place(h["vector"]["rank"].get<int>()) + " by vector similarity, " + place(h["keyword"]["rank"].get<int>()) + " by keywords");
+  }
+
+  // Vector mode: the score is the similarity, with the distance it came from.
+  r = c.search({{"text", "wireles hedphones"}, {"mode", "vector"}, {"k", 15}, {"explain", true}});
+  CHECK(r["hits"].size() == 15 && r["explain"]["plan"] == "graph" && !r["explain"].contains("bm25"));
+  for (size_t i = 0; i < r["hits"].size(); ++i) {
+    const json& h = r["hits"][i];
+    const json& e = h["explain"];
+    CHECK(!e.contains("fusion") && !e.contains("keyword"));
+    CHECK(e["vector"]["rank"] == int(i) + 1 && e["vector"]["similarity"] == h["score"]);
+    CHECK(near(1.0 - e["vector"]["distance"].get<double>(), h["score"].get<double>()));
+  }
+  CHECK(r["hits"][0]["explain"]["summary"] == "ranked 1st by vector similarity");
+  CHECK(r["hits"][10]["explain"]["summary"] == "ranked 11th by vector similarity");
+
+  // Keyword mode: the score is the sum over the query's words.
+  r = c.search({{"text", "bamboo standing desk zebra"}, {"mode", "keyword"}, {"k", 25}, {"explain", true}});
+  CHECK(r["hits"].size() == 25 && r["explain"]["plan"] == "keyword");
+  CHECK(r["explain"]["bm25"]["k1"] == 1.2 && r["explain"]["bm25"]["b"] == 0.75);
+  for (size_t i = 0; i < r["hits"].size(); ++i) {
+    const json& h = r["hits"][i];
+    const json& e = h["explain"];
+    CHECK(!e.contains("fusion") && !e.contains("vector"));
+    CHECK(e["keyword"]["rank"] == int(i) + 1 && e["keyword"]["score"] == h["score"]);
+    CHECK(near(termSum(e["keyword"]), h["score"].get<double>()));
+    for (auto& t : e["keyword"]["terms"]) if (t["term"] == "zebra") CHECK(t["df"] == 0 && t["tf"] == 0 && t["score"] == 0.0);
+  }
+  CHECK(r["hits"][0]["explain"]["summary"].get<std::string>().find("ranked 1st by keywords, containing 3 of 4 query words") == 0);
+
+  // The plan is reported with the reason it was chosen.
+  r = c.search({{"text", "headphones"}, {"filter", {{"category", "headphones"}}}, {"explain", true}});
+  CHECK(r["plan"] == "exact" && r["explain"]["plan"] == "exact" && r["explain"]["filtered"] == true);
+  CHECK(r["explain"]["matched"] == 300 && r["explain"]["total"] == 3000 && r["explain"]["exact_limit"] == 2000);
+  CHECK(r["explain"]["reason"].get<std::string>().find("the filter keeps 300 of 3000 documents, no more than") == 0);
+  for (auto& h : r["hits"])
+    CHECK(h["explain"]["fusion"]["vector"]["contribution"].get<double>() + h["explain"]["fusion"]["keyword"]["contribution"].get<double>() == h["score"].get<double>());
+  r = c.search({{"text", "headphones"}, {"filter", {{"price", {{"gt", 0}}}}}, {"explain", true}});
+  CHECK(r["plan"] == "graph" && r["explain"]["reason"].get<std::string>().find("inside the graph search") != std::string::npos);
+  r = c.search({{"text", "headphones"}, {"mode", "vector"}, {"exact", true}, {"explain", true}});
+  CHECK(r["plan"] == "exact" && r["explain"]["reason"].get<std::string>().find("'exact' was set") == 0);
+  r = c.search({{"text", "headphones"}, {"filter", {{"category", "garden"}}}, {"explain", true}});
+  CHECK(r["hits"].empty() && r["explain"]["plan"] == "none" && r["explain"]["matched"] == 0);
+
+  // Other distances: the similarity shown is still the one ranked by.
+  for (const char* metric : {"dot", "l2"}) {
+    Config other;
+    other.name = "m"; other.dim = 64;
+    CHECK(parseMetric(metric, other.metric));
+    Collection m(other, "");
+    json some = json::array();
+    for (uint64_t i = 0; i < 300; ++i) some.push_back(demo::product(i));
+    m.upsert(some);
+    json mr = m.search({{"text", "robot vacuum"}, {"k", 20}, {"explain", true}});
+    for (auto& h : mr["hits"]) {
+      const json& e = h["explain"];
+      CHECK(e["vector"]["metric"] == metric);
+      double d = e["vector"]["distance"].get<double>(), sim = e["vector"]["similarity"].get<double>();
+      CHECK(near(std::string(metric) == "dot" ? -d : 1.0 / (1.0 + d), sim));
+      CHECK(e["fusion"]["vector"]["contribution"].get<double>() + e["fusion"]["keyword"]["contribution"].get<double>() == h["score"].get<double>());
+    }
+  }
 }
 
 void testFacetsAndMap() {
@@ -683,6 +864,23 @@ void testHttp() {
     CHECK(r && r->status == 200);
     json s = json::parse(r->body);
     CHECK(s["hits"].size() == 3 && s["hits"][0]["id"] == "e" && s["took_us"].get<long>() >= 0);
+    // Explanations survive the trip through JSON with their parts still adding up.
+    r = post("/api/collections/shop/search", {{"text", "bluetooth speaker"}, {"k", 3}, {"explain", true}});
+    CHECK(r && r->status == 200);
+    if (r && r->status == 200) {
+      json found = json::parse(r->body);
+      CHECK(found["explain"]["plan"] == found["plan"] && found["hits"].size() == 3);
+      for (auto& h : found["hits"]) {
+        const json& f = h["explain"]["fusion"];
+        CHECK(f["vector"]["contribution"].get<double>() + f["keyword"]["contribution"].get<double>() == h["score"].get<double>());
+        double words = 0;
+        for (auto& t : h["explain"]["keyword"]["terms"]) words += t["score"].get<double>();
+        CHECK(std::fabs(words - h["explain"]["keyword"]["score"].get<double>()) < 1e-5);
+      }
+      CHECK(found["hits"][0]["explain"]["summary"] == "ranked 1st by vector similarity, 1st by keywords");
+    }
+    r = post("/api/collections/shop/search", {{"text", "bluetooth speaker"}, {"explain", 1}});
+    CHECK(r && r->status == 400);
     r = post("/api/collections/shop/search", {{"text", "desk"}, {"filter", {{"price", {{"oops", 1}}}}}});
     CHECK(r && r->status == 400);
 
@@ -738,6 +936,7 @@ int main() {
     {"log survives torn and corrupt writes", testWal},
     {"a write that fails leaves log and collection as they were", testFailedWrites},
     {"collection search, replace, delete and validation", testCollectionSearch},
+    {"explanations add up to the score in every mode and plan", testExplain},
     {"collections with client vectors only", testCollectionVectorsOnly},
     {"facets and the collection map", testFacetsAndMap},
     {"restart, snapshot, crash recovery and compaction", testPersistence},

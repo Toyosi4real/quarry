@@ -54,22 +54,16 @@ class Bm25 {
                           const std::vector<uint8_t>* allow) const {
     std::vector<Hit> out;
     if (withText_ == 0 || k == 0) return out;
-    std::vector<std::string> terms = query;
-    std::sort(terms.begin(), terms.end());
-    terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
-    const double avg = double(totalLength_) / double(withText_);
-    const double k1 = 1.2, b = 0.75;
+    const double avg = averageLength();
     std::unordered_map<uint32_t, float> scores;
-    for (const auto& term : terms) {
+    for (const auto& term : uniqueTerms(query)) {
       auto it = postings_.find(term);
       if (it == postings_.end()) continue;
       const auto& list = it->second;
-      double idf = std::log(1.0 + (double(withText_) - double(list.size()) + 0.5) / (double(list.size()) + 0.5));
+      const double idf = termWeight(list.size());
       for (const Posting& p : list) {
         if (allow && !(*allow)[p.doc]) continue;
-        double tf = p.tf;
-        double norm = tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * double(lengths_[p.doc]) / avg));
-        scores[p.doc] += float(idf * norm);
+        scores[p.doc] += float(idf * occurrenceWeight(p.tf, lengths_[p.doc], avg));
       }
     }
     out.reserve(scores.size());
@@ -84,10 +78,78 @@ class Bm25 {
     return out;
   }
 
+  // How one document's score for a query is made up, term by term. It runs
+  // the same arithmetic as search(), in the same order, so `score` is the
+  // number search() ranks by. Only the documents being explained are visited.
+  struct TermPart {
+    std::string term;
+    uint32_t tf = 0;        // times the term occurs in the document
+    uint32_t df = 0;        // documents that contain the term
+    double idf = 0;         // weight for how rare the term is
+    double tfWeight = 0;    // occurrences after saturation and length normalisation
+    float score = 0;        // idf * tfWeight, what the term adds
+  };
+  struct Explanation {
+    float score = 0;
+    uint32_t length = 0;       // words in the document
+    double averageLength = 0;  // words in an average document
+    double lengthNorm = 0;     // above 1 for a longer than average document, which lowers its score
+    uint32_t documents = 0;    // documents with text
+    std::vector<TermPart> terms;
+  };
+  Explanation explain(const std::vector<std::string>& query, uint32_t doc) const {
+    Explanation e;
+    e.documents = withText_;
+    if (withText_ == 0) return e;
+    e.averageLength = averageLength();
+    e.length = doc < lengths_.size() ? lengths_[doc] : 0;
+    e.lengthNorm = lengthNorm(e.length, e.averageLength);
+    for (const auto& term : uniqueTerms(query)) {
+      TermPart part;
+      part.term = term;
+      auto it = postings_.find(term);
+      if (it != postings_.end()) {
+        const auto& list = it->second;
+        part.df = uint32_t(list.size());
+        part.idf = termWeight(list.size());
+        // Documents are added in increasing order, so each list is sorted.
+        auto at = std::lower_bound(list.begin(), list.end(), doc, [](const Posting& p, uint32_t d) { return p.doc < d; });
+        if (at != list.end() && at->doc == doc) {
+          part.tf = at->tf;
+          part.tfWeight = occurrenceWeight(at->tf, e.length, e.averageLength);
+          part.score = float(part.idf * part.tfWeight);
+          e.score += part.score;
+        }
+      }
+      e.terms.push_back(std::move(part));
+    }
+    return e;
+  }
+
+  static constexpr double k1 = 1.2, b = 0.75;
+
   size_t terms() const { return postings_.size(); }
 
  private:
   struct Posting { uint32_t doc; uint16_t tf; };
+
+  // Each distinct query term once, in a fixed order, so a score is summed the
+  // same way every time.
+  static std::vector<std::string> uniqueTerms(const std::vector<std::string>& query) {
+    std::vector<std::string> terms = query;
+    std::sort(terms.begin(), terms.end());
+    terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
+    return terms;
+  }
+  double averageLength() const { return double(totalLength_) / double(withText_); }
+  double termWeight(size_t df) const {
+    return std::log(1.0 + (double(withText_) - double(df) + 0.5) / (double(df) + 0.5));
+  }
+  static double lengthNorm(uint32_t length, double avg) { return 1.0 - b + b * double(length) / avg; }
+  static double occurrenceWeight(uint32_t count, uint32_t length, double avg) {
+    const double tf = count;
+    return tf * (k1 + 1.0) / (tf + k1 * lengthNorm(length, avg));
+  }
   std::unordered_map<std::string, std::vector<Posting>> postings_;
   std::vector<uint32_t> lengths_;
   uint64_t totalLength_ = 0;
