@@ -1,0 +1,356 @@
+// Server administration: API keys with roles, and the audit trail of admin
+// actions. State lives in a ".quarry" folder inside the data directory, a name
+// no collection can have, so it never collides with one.
+#pragma once
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "db.hpp"
+
+namespace quarry {
+
+// Compares every byte even after a mismatch, so the time taken does not show
+// how much of a guessed key was right.
+inline bool sameSecret(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// SHA-256 (FIPS 180-4).
+inline std::array<uint8_t, 32> sha256(std::string_view data) {
+  static const uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+
+  std::string msg(data);
+  const uint64_t bits = uint64_t(data.size()) * 8;
+  msg.push_back(char(0x80));
+  while (msg.size() % 64 != 56) msg.push_back('\0');
+  for (int i = 7; i >= 0; --i) msg.push_back(char((bits >> (i * 8)) & 0xFF));
+
+  for (size_t off = 0; off < msg.size(); off += 64) {
+    uint32_t w[64];
+    for (size_t i = 0; i < 16; ++i) {
+      const unsigned char* p = reinterpret_cast<const unsigned char*>(msg.data()) + off + i * 4;
+      w[i] = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+    }
+    for (size_t i = 16; i < 64; ++i) {
+      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (size_t i = 0; i < 64; ++i) {
+      const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ (~e & g);
+      const uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+      const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = s0 + maj;
+      hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  std::array<uint8_t, 32> out{};
+  for (size_t i = 0; i < 8; ++i)
+    for (size_t j = 0; j < 4; ++j) out[i * 4 + j] = uint8_t(h[i] >> (24 - 8 * j));
+  return out;
+}
+
+inline std::string toHex(const uint8_t* data, size_t n) {
+  static const char digits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(n * 2);
+  for (size_t i = 0; i < n; ++i) { out.push_back(digits[data[i] >> 4]); out.push_back(digits[data[i] & 15]); }
+  return out;
+}
+
+inline std::string sha256Hex(std::string_view data) {
+  const auto digest = sha256(data);
+  return toHex(digest.data(), digest.size());
+}
+
+inline long long nowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Writes a small file in full or not at all: a crash leaves the old one.
+inline void writeFileAtomically(const std::string& path, const std::string& content, bool ownerOnly = false) {
+  const std::string tmp = path + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    f.write(content.data(), std::streamsize(content.size()));
+    f.flush();
+    if (!f) { f.close(); std::error_code ec; fs::remove(tmp, ec); throw std::runtime_error("cannot write " + path); }
+  }
+  std::error_code ec;
+  if (ownerOnly) fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
+  fs::rename(tmp, path, ec);
+  if (ec) { fs::remove(tmp, ec); throw std::runtime_error("cannot write " + path); }
+}
+
+// What a caller may do: search and fetch, or everything.
+enum class Role { None, Read, Write };
+inline const char* roleName(Role r) { return r == Role::Write ? "write" : r == Role::Read ? "read" : "none"; }
+
+struct ApiKey {
+  std::string id, name, prefix, hash;
+  Role role = Role::Read;
+  long long created = 0;   // milliseconds since 1970
+  long long lastUsed = 0;  // since this start; 0 = not yet
+
+  json toJson() const {
+    return {{"id", id}, {"name", name}, {"role", roleName(role)}, {"prefix", prefix}, {"created", created},
+            {"last_used", lastUsed ? json(lastUsed) : json()}};
+  }
+};
+
+// API keys. A key is shown once, when it is made; only its SHA-256 is kept,
+// in memory and on disk. Keys are 192 random bits, so a plain hash is enough:
+// there is nothing shorter to guess than the hash itself.
+class KeyStore {
+ public:
+  static constexpr size_t kMaxKeys = 200;
+
+  // An empty `file` keeps keys in memory. A file that exists but cannot be
+  // read is an error: starting without the keys would open the server.
+  explicit KeyStore(std::string file) : file_(std::move(file)) {
+    if (file_.empty() || !fs::exists(file_)) return;
+    std::ifstream f(file_);
+    json j = json::parse(f, nullptr, false);
+    if (!j.is_object() || !j.contains("keys") || !j["keys"].is_array())
+      throw std::runtime_error(file_ + " is not a valid key file; repair or remove it (removing it removes every key)");
+    for (const json& e : j["keys"]) {
+      ApiKey k;
+      const bool whole = e.is_object() && e.contains("id") && e["id"].is_string() && e.contains("hash") && e["hash"].is_string() &&
+                         e.contains("role") && e["role"].is_string() && (e["role"] == "read" || e["role"] == "write");
+      if (!whole || e["hash"].get<std::string>().size() != 64)
+        throw std::runtime_error(file_ + " holds a key entry that cannot be read; repair or remove it");
+      k.id = e["id"].get<std::string>();
+      k.hash = e["hash"].get<std::string>();
+      k.role = e["role"] == "write" ? Role::Write : Role::Read;
+      if (e.contains("name") && e["name"].is_string()) k.name = e["name"].get<std::string>();
+      if (e.contains("prefix") && e["prefix"].is_string()) k.prefix = e["prefix"].get<std::string>();
+      if (e.contains("created") && e["created"].is_number_integer()) k.created = e["created"].get<long long>();
+      keys_.push_back(std::move(k));
+    }
+  }
+
+  bool persistent() const { return !file_.empty(); }
+  size_t size() const { std::lock_guard lk(mu_); return keys_.size(); }
+  size_t count(Role role) const {
+    std::lock_guard lk(mu_);
+    size_t n = 0;
+    for (const ApiKey& k : keys_) n += k.role == role ? 1 : 0;
+    return n;
+  }
+
+  json list() const {
+    std::lock_guard lk(mu_);
+    json out = json::array();
+    for (const ApiKey& k : keys_) out.push_back(k.toJson());
+    return out;
+  }
+
+  static bool parseRole(const std::string& s, Role& out) {
+    if (s == "read") { out = Role::Read; return true; }
+    if (s == "write") { out = Role::Write; return true; }
+    return false;
+  }
+
+  // Makes a key and returns it with its secret, which is not kept anywhere.
+  std::pair<ApiKey, std::string> create(const std::string& name, Role role) {
+    if (role != Role::Read && role != Role::Write) throw std::invalid_argument("'role' must be read or write");
+    if (name.empty() || name.size() > 64) throw std::invalid_argument("'name' must be 1 to 64 characters");
+    for (unsigned char c : name) if (c < 32 || c == 127) throw std::invalid_argument("'name' must not contain control characters");
+    const std::string secret = "qk_" + randomHex(24);
+    ApiKey k;
+    k.id = randomHex(4);
+    k.name = name;
+    k.role = role;
+    k.prefix = secret.substr(0, 9);
+    k.hash = sha256Hex(secret);
+    k.created = nowMs();
+    std::lock_guard lk(mu_);
+    if (keys_.size() >= kMaxKeys) throw std::invalid_argument("at most " + std::to_string(kMaxKeys) + " keys; revoke one first");
+    for (const ApiKey& other : keys_) if (other.id == k.id) throw std::runtime_error("could not make a key; try again");
+    keys_.push_back(k);
+    try { saveLocked(); } catch (...) { keys_.pop_back(); throw; }
+    return {k, secret};
+  }
+
+  // Removes a key; it stops working at once. Returns the key removed.
+  std::optional<ApiKey> revoke(const std::string& id) {
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      if (keys_[i].id != id) continue;
+      ApiKey gone = keys_[i];
+      keys_.erase(keys_.begin() + std::ptrdiff_t(i));
+      try { saveLocked(); } catch (...) { keys_.insert(keys_.begin() + std::ptrdiff_t(i), gone); throw; }
+      return gone;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<ApiKey> find(const std::string& id) const {
+    std::lock_guard lk(mu_);
+    for (const ApiKey& k : keys_) if (k.id == id) return k;
+    return std::nullopt;
+  }
+
+  // The key this secret belongs to. The secret is hashed and the hash is
+  // compared with every stored one in constant time, without stopping at a
+  // match, so the time taken says nothing about which keys exist.
+  std::optional<ApiKey> match(std::string_view secret) const {
+    const std::string hash = sha256Hex(secret);
+    std::lock_guard lk(mu_);
+    ApiKey* found = nullptr;
+    for (ApiKey& k : keys_) if (sameSecret(k.hash, hash)) found = &k;
+    if (!found) return std::nullopt;
+    found->lastUsed = nowMs();
+    return *found;
+  }
+
+ private:
+  static std::string randomHex(size_t bytes) {
+    std::random_device rd;
+    std::vector<uint8_t> raw(bytes);
+    for (size_t i = 0; i < bytes; i += 4) {
+      const uint32_t r = rd();
+      for (size_t j = 0; j < 4 && i + j < bytes; ++j) raw[i + j] = uint8_t(r >> (8 * j));
+    }
+    return toHex(raw.data(), raw.size());
+  }
+
+  void saveLocked() {
+    if (file_.empty()) return;
+    json list = json::array();
+    for (const ApiKey& k : keys_)
+      list.push_back({{"id", k.id}, {"name", k.name}, {"role", roleName(k.role)}, {"prefix", k.prefix},
+                      {"hash", k.hash}, {"created", k.created}});
+    writeFileAtomically(file_, json{{"keys", list}}.dump(2) + "\n", true);
+  }
+
+  std::string file_;
+  mutable std::mutex mu_;
+  mutable std::vector<ApiKey> keys_;
+};
+
+// Who made a request: a named key, the key the server was started with, or
+// nobody in particular when the server is open.
+struct Caller {
+  Role role = Role::None;
+  std::string kind = "none";  // "key", "server-key", "open" or "none"
+  std::string id, name;
+
+  json toJson() const {
+    json j = {{"kind", kind}};
+    if (kind == "key") { j["id"] = id; j["name"] = name; }
+    return j;
+  }
+};
+
+// The audit trail: one record per admin action, appended to a checksummed log
+// and flushed to disk before the action is reported as done.
+class AuditLog {
+ public:
+  static constexpr size_t kKept = 2000;  // most recent entries held in memory
+
+  explicit AuditLog(const std::string& file) : file_(file) {
+    if (file_.empty()) return;
+    wal_.open(file_, [this](std::string_view payload, uint64_t) {
+      json e = json::parse(payload.begin(), payload.end(), nullptr, false);
+      if (!e.is_object()) return;
+      ++total_;
+      entries_.push_back(std::move(e));
+      if (entries_.size() > kKept) entries_.pop_front();
+    });
+  }
+
+  bool persistent() const { return !file_.empty(); }
+  const std::string& file() const { return file_; }
+  uint64_t total() const { std::lock_guard lk(mu_); return total_; }
+
+  void record(const Caller& who, const std::string& from, const std::string& action, const std::string& target,
+              json detail, bool ok) {
+    json e = {{"at", nowMs()}, {"action", action}, {"target", target}, {"actor", who.toJson()},
+              {"from", from}, {"ok", ok}, {"detail", std::move(detail)}};
+    std::lock_guard lk(mu_);
+    if (wal_.isOpen()) {
+      // The action has already happened; failing to note it must not undo it
+      // or hide it from the caller, so the entry is kept in memory regardless.
+      try { wal_.append(e.dump(-1, ' ', false, json::error_handler_t::replace)); wal_.sync(); }
+      catch (const std::exception& err) { std::fprintf(stderr, "quarry: audit entry not written to %s: %s\n", file_.c_str(), err.what()); }
+    }
+    ++total_;
+    entries_.push_back(std::move(e));
+    if (entries_.size() > kKept) entries_.pop_front();
+  }
+
+  // Newest first.
+  json recent(size_t limit) const {
+    std::lock_guard lk(mu_);
+    json out = json::array();
+    for (auto it = entries_.rbegin(); it != entries_.rend() && out.size() < limit; ++it) out.push_back(*it);
+    return out;
+  }
+
+ private:
+  std::string file_;
+  mutable std::mutex mu_;
+  Wal wal_;
+  std::deque<json> entries_;
+  uint64_t total_ = 0;
+};
+
+// Everything the admin endpoints keep between requests.
+class Admin {
+ public:
+  // An empty `dataDir` keeps keys and the audit trail in memory.
+  explicit Admin(const std::string& dataDir)
+      : dir_(prepare(dataDir)),
+        keys(dir_.empty() ? std::string() : dir_ + "/keys.json"),
+        audit(dir_.empty() ? std::string() : dir_ + "/audit.log") {}
+
+  const std::string& dir() const { return dir_; }
+  bool persistent() const { return !dir_.empty(); }
+
+ private:
+  static std::string prepare(const std::string& dataDir) {
+    if (dataDir.empty()) return {};
+    const std::string dir = dataDir + "/.quarry";
+    fs::create_directories(dir);
+    return dir;
+  }
+
+  std::string dir_;
+
+ public:
+  KeyStore keys;
+  AuditLog audit;
+};
+
+}  // namespace quarry

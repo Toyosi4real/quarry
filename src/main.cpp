@@ -32,7 +32,8 @@ const char* kHelp =
     "  --host <addr>    address to bind (default 127.0.0.1)\n"
     "  --data <dir>     where collections are stored (default ./quarry-data)\n"
     "  --memory         keep everything in memory, write nothing\n"
-    "  --key <secret>   require 'Authorization: Bearer <secret>' on the API\n"
+    "  --key <secret>   a read-write key: require 'Authorization: Bearer <secret>'\n"
+    "                   on the API (more keys can be made on the Admin page)\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -102,9 +103,18 @@ int serve(Args& a) {
   for (auto& [folder, reason] : db->skipped())
     std::fprintf(stderr, "quarry: skipped %s/%s: %s\n", data.c_str(), folder.c_str(), reason.c_str());
 
+  std::unique_ptr<Admin> admin;
+  try {
+    admin = std::make_unique<Admin>(memory ? std::string() : data);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "quarry: %s\n", e.what());
+    return 1;
+  }
+
   std::atomic<size_t> demoTarget{0};
   ServerOptions opt;
   opt.key = key;
+  opt.admin = admin.get();
   opt.demo = demoMode;
   opt.demoTarget = &demoTarget;
   opt.version = QUARRY_VERSION;
@@ -153,6 +163,7 @@ int serve(Args& a) {
   std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, host.c_str(), bound,
               memory ? "in memory" : ("data in " + data).c_str());
   if (!key.empty()) std::printf("the API requires the key given with --key\n");
+  if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");
   std::fflush(stdout);
   svr.listen_after_bind();
 

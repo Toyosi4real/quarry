@@ -1,8 +1,13 @@
 // Tests for every layer, from distance functions to the HTTP API.
 // No framework: each test is a function, CHECK records failures and carries on.
 #include <cstdio>
+#include <fstream>
 #include <functional>
+#include <memory>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <csignal>
 #include <sys/resource.h>
@@ -983,6 +988,348 @@ void testHttp() {
   fs::remove_all(dir);
 }
 
+// A server on a free port for the life of the object.
+struct Running {
+  httplib::Server svr;
+  std::thread thread;
+  int port = 0;
+  Running(Database& db, const ServerOptions& opt) {
+    buildServer(svr, db, opt);
+    port = svr.bind_to_any_port("127.0.0.1");
+    thread = std::thread([this] { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+  }
+  ~Running() { svr.stop(); thread.join(); }
+};
+
+std::string slurp(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  std::ostringstream os;
+  os << f.rdbuf();
+  return os.str();
+}
+
+void testKeyStore() {
+  // Published SHA-256 test vectors.
+  CHECK(sha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  CHECK(sha256Hex(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  // Lengths either side of the padding boundary.
+  CHECK(sha256Hex(std::string(55, 'x')) == "d5e285683cd4efc02d021a5c62014694958901005d6f71e89e0989fac77e4072");
+  CHECK(sha256Hex(std::string(56, 'x')) == "04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e");
+  CHECK(sha256Hex(std::string(64, 'x')) == "7ce100971f64e7001e8fe5a51973ecdfe1ced42befe7ee8d5fd6219506b5393c");
+  CHECK(sameSecret("abc", "abc") && !sameSecret("abc", "abd") && !sameSecret("abc", "ab") && sameSecret("", ""));
+
+  std::string dir = tempDir("keys");
+  fs::create_directories(dir);
+  const std::string file = dir + "/keys.json";
+  std::string readSecret, writeSecret, writeId;
+  {
+    KeyStore keys(file);
+    CHECK(keys.size() == 0 && keys.persistent());
+    CHECK_THROWS(keys.create("", Role::Read));
+    CHECK_THROWS(keys.create(std::string(65, 'n'), Role::Read));
+    CHECK_THROWS(keys.create("line\nbreak", Role::Read));
+    CHECK_THROWS(keys.create("no role", Role::None));
+    CHECK(keys.size() == 0 && !fs::exists(file));
+    auto [w, ws] = keys.create("indexer", Role::Write);
+    auto [r, rs] = keys.create("website search", Role::Read);
+    writeSecret = ws; readSecret = rs; writeId = w.id;
+    CHECK(ws.rfind("qk_", 0) == 0 && ws.size() == 51 && ws != rs && w.id != r.id);
+    CHECK(w.prefix == ws.substr(0, 9) && w.hash == sha256Hex(ws) && w.hash.size() == 64 && w.created > 0);
+    // Only the hash is kept: the secret is nowhere in the file or the listing.
+    const std::string onDisk = slurp(file);
+    CHECK(onDisk.find(w.hash) != std::string::npos && onDisk.find(r.hash) != std::string::npos);
+    CHECK(onDisk.find(ws) == std::string::npos && onDisk.find(ws.substr(12)) == std::string::npos);
+    CHECK(onDisk.find(rs) == std::string::npos && onDisk.find(rs.substr(12)) == std::string::npos);
+    const std::string listed = keys.list().dump();
+    CHECK(listed.find(ws.substr(12)) == std::string::npos && listed.find(w.hash) == std::string::npos);
+    CHECK(keys.list().size() == 2 && keys.list()[0]["name"] == "indexer" && keys.list()[0]["role"] == "write" && keys.list()[0]["last_used"].is_null());
+
+    auto m = keys.match(ws);
+    CHECK(m && m->id == w.id && m->role == Role::Write);
+    m = keys.match(rs);
+    CHECK(m && m->id == r.id && m->role == Role::Read && m->name == "website search");
+    CHECK(keys.list()[1]["last_used"].is_number());
+    // Near misses: one character off, cut short, extended, the hash itself.
+    std::string off = ws; off.back() = off.back() == '0' ? '1' : '0';
+    CHECK(!keys.match(off) && !keys.match(ws.substr(0, 50)) && !keys.match(ws + "0") && !keys.match(w.hash) && !keys.match("") && !keys.match(w.prefix));
+    CHECK(keys.count(Role::Write) == 1 && keys.count(Role::Read) == 1);
+  }
+  {
+    // Keys survive a restart, and still match.
+    KeyStore keys(file);
+    CHECK(keys.size() == 2);
+    auto m = keys.match(writeSecret);
+    CHECK(m && m->id == writeId && m->role == Role::Write && m->name == "indexer");
+    CHECK(keys.match(readSecret) && keys.match(readSecret)->role == Role::Read);
+    CHECK(!keys.revoke("ffffffffff"));
+    auto gone = keys.revoke(writeId);
+    CHECK(gone && gone->name == "indexer" && keys.size() == 1);
+    CHECK(!keys.match(writeSecret) && keys.match(readSecret));
+    CHECK(slurp(file).find(sha256Hex(writeSecret)) == std::string::npos);
+  }
+  {
+    KeyStore keys(file);
+    CHECK(keys.size() == 1 && !keys.match(writeSecret) && keys.match(readSecret));
+  }
+  // A key file that cannot be read stops the start rather than opening the server.
+  { std::ofstream f(file, std::ios::trunc); f << "{\"keys\": [{\"id\": \"1\"}]}"; }
+  CHECK_THROWS(KeyStore(file));
+  { std::ofstream f(file, std::ios::trunc); f << "not json"; }
+  CHECK_THROWS(KeyStore(file));
+  // In memory: works, writes nothing.
+  KeyStore mem("");
+  auto [k, secret] = mem.create("temp", Role::Read);
+  CHECK(!mem.persistent() && mem.match(secret) && mem.match(secret)->id == k.id);
+  fs::remove_all(dir);
+}
+
+void testAccess() {
+  std::string dir = tempDir("access");
+  Database db(dir);
+  Admin admin(dir);
+  ServerOptions opt;
+  opt.version = "test";
+  opt.admin = &admin;
+  Running server(db, opt);
+  auto client = [&](const std::string& secret) {
+    auto c = std::make_unique<httplib::Client>("127.0.0.1", server.port);
+    if (!secret.empty()) c->set_default_headers({{"Authorization", "Bearer " + secret}});
+    return c;
+  };
+  auto post = [](httplib::Client& c, const std::string& path, const json& b) { return c.Post(path, b.dump(), "application/json"); };
+  auto anon = client("");
+
+  // No keys yet: the API is open, as it is without --key.
+  auto r = anon->Get("/api/meta");
+  CHECK(r && r->status == 200 && json::parse(r->body)["needs_key"] == false && json::parse(r->body)["role"] == "write");
+  r = post(*anon, "/api/collections", {{"name", "shop"}, {"dim", 64}});
+  CHECK(r && r->status == 201);
+  r = post(*anon, "/api/collections/shop/docs", {{"docs", sampleDocs()}});
+  CHECK(r && r->status == 200);
+  r = anon->Get("/api/admin/keys");
+  CHECK(r && r->status == 200 && json::parse(r->body)["enforced"] == false && json::parse(r->body)["keys"].empty());
+
+  // The first key must be able to manage the others.
+  r = post(*anon, "/api/admin/keys", {{"name", "reader"}, {"role", "read"}});
+  CHECK(r && r->status == 400 && admin.keys.size() == 0);
+  r = post(*anon, "/api/admin/keys", {{"name", "reader"}, {"role", "owner"}});
+  CHECK(r && r->status == 400);
+  r = post(*anon, "/api/admin/keys", {{"role", "write"}});
+  CHECK(r && r->status == 400);
+  r = post(*anon, "/api/admin/keys", {{"name", "ops"}, {"role", "write"}});
+  CHECK(r && r->status == 201);
+  const json made = json::parse(r->body);
+  const std::string writeKey = made["secret"], writeId = made["id"];
+  CHECK(made["role"] == "write" && made["name"] == "ops" && !made.contains("hash") && writeKey.rfind("qk_", 0) == 0);
+
+  // From here on every call needs a key.
+  r = anon->Get("/api/meta");
+  CHECK(r && r->status == 200 && json::parse(r->body)["needs_key"] == true && json::parse(r->body)["role"].is_null());
+  r = anon->Get("/");
+  CHECK(r && r->status == 200);
+  r = anon->Get("/api/collections");
+  CHECK(r && r->status == 401 && json::parse(r->body).contains("error"));
+  r = post(*anon, "/api/collections/shop/search", {{"text", "headphones"}});
+  CHECK(r && r->status == 401);
+  r = anon->Get("/api/admin/keys");
+  CHECK(r && r->status == 401);
+  r = post(*anon, "/api/admin/keys", {{"name", "sneak"}, {"role", "write"}});
+  CHECK(r && r->status == 401 && admin.keys.size() == 1);
+  std::string wrong = writeKey; wrong.back() = wrong.back() == 'a' ? 'b' : 'a';
+  r = client(wrong)->Get("/api/collections");
+  CHECK(r && r->status == 401);
+  r = client(sha256Hex(writeKey))->Get("/api/collections");   // the stored hash is not a key
+  CHECK(r && r->status == 401);
+  r = anon->Get("/api/collections", httplib::Headers{{"Authorization", writeKey}});   // no 'Bearer'
+  CHECK(r && r->status == 401);
+  r = anon->Get("/api/collections", httplib::Headers{{"Authorization", "Basic " + writeKey}});
+  CHECK(r && r->status == 401);
+
+  auto ops = client(writeKey);
+  r = ops->Get("/api/meta");
+  CHECK(r && json::parse(r->body)["role"] == "write" && json::parse(r->body)["key"]["name"] == "ops");
+  r = post(*ops, "/api/admin/keys", {{"name", "storefront"}, {"role", "read"}});
+  CHECK(r && r->status == 201);
+  const std::string readKey = json::parse(r->body)["secret"], readId = json::parse(r->body)["id"];
+  r = ops->Get("/api/admin/keys");
+  CHECK(r && r->status == 200 && json::parse(r->body)["keys"].size() == 2 && json::parse(r->body)["enforced"] == true);
+  CHECK(r->body.find(readKey.substr(12)) == std::string::npos && r->body.find(sha256Hex(readKey)) == std::string::npos);
+
+  // A read-only key can look and search...
+  auto reader = client(readKey);
+  r = reader->Get("/api/meta");
+  CHECK(r && json::parse(r->body)["role"] == "read" && json::parse(r->body)["key"]["id"] == readId);
+  r = reader->Get("/api/collections");
+  CHECK(r && r->status == 200 && json::parse(r->body)["collections"].size() == 1);
+  r = reader->Get("/api/collections/shop");
+  CHECK(r && r->status == 200);
+  r = post(*reader, "/api/collections/shop/search", {{"text", "headphones"}, {"k", 2}});
+  CHECK(r && r->status == 200 && json::parse(r->body)["hits"].size() == 2);
+  r = reader->Get("/api/collections/shop/docs/a");
+  CHECK(r && r->status == 200);
+  r = reader->Get("/api/collections/shop/facets");
+  CHECK(r && r->status == 200);
+  r = reader->Get("/api/collections/shop/map");
+  CHECK(r && r->status == 200);
+  r = post(*reader, "/api/collections/shop/bench", {{"k", 50}});
+  CHECK(r && r->status == 400);   // allowed, and refused only for asking too much of five documents
+  // ...but every route that changes or manages something answers 403.
+  auto forbidden = [&](const httplib::Result& res) { return res && res->status == 403 && json::parse(res->body).contains("error"); };
+  CHECK(forbidden(post(*reader, "/api/collections", {{"name", "mine"}})));
+  CHECK(forbidden(post(*reader, "/api/collections/shop/docs", {{"docs", sampleDocs()}})));
+  CHECK(forbidden(reader->Delete("/api/collections/shop/docs/a")));
+  CHECK(forbidden(reader->Delete("/api/collections/shop")));
+  CHECK(forbidden(post(*reader, "/api/collections/shop/compact", json::object())));
+  CHECK(forbidden(post(*reader, "/api/collections/shop/snapshot", json::object())));
+  CHECK(forbidden(post(*reader, "/api/collections/shop/docs/x/search", json::object())));   // not the search route
+  CHECK(forbidden(post(*reader, "/api/collections/Shop/search", json::object())));
+  CHECK(forbidden(reader->Get("/api/admin/keys")));
+  CHECK(forbidden(reader->Get("/api/admin/audit")));
+  CHECK(forbidden(post(*reader, "/api/admin/keys", {{"name", "more"}, {"role", "write"}})));
+  CHECK(forbidden(reader->Delete("/api/admin/keys/" + writeId)));
+  CHECK(forbidden(reader->Delete("/api/admin/keys/" + readId)));
+  CHECK(forbidden(reader->Put("/api/collections/shop", "{}", "application/json")));
+  CHECK(db.get("shop")->count() == 5 && !db.find("mine") && admin.keys.size() == 2);
+
+  // A read-write key can do all of it.
+  r = post(*ops, "/api/collections/shop/docs", {{"docs", json::array({{{"id", "f"}, {"text", "espresso machine"}}})}});
+  CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 6);
+  r = ops->Delete("/api/collections/shop/docs/f");
+  CHECK(r && r->status == 200);
+  r = post(*ops, "/api/collections/shop/compact", json::object());
+  CHECK(r && r->status == 200 && json::parse(r->body)["dropped"] == 1);
+
+  // The last read-write key cannot go while read-only keys would be left stranded.
+  r = ops->Delete("/api/admin/keys/" + writeId);
+  CHECK(r && r->status == 409 && admin.keys.size() == 2);
+  r = ops->Delete("/api/admin/keys/0000");
+  CHECK(r && r->status == 404);
+  r = ops->Delete("/api/admin/keys/" + readId);
+  CHECK(r && r->status == 200 && json::parse(r->body)["keys"] == 1);
+  r = reader->Get("/api/collections");
+  CHECK(r && r->status == 401);   // revoked keys stop working at once
+  r = ops->Delete("/api/admin/keys/" + writeId);
+  CHECK(r && r->status == 200);
+  // No keys left: open again.
+  r = anon->Get("/api/collections");
+  CHECK(r && r->status == 200);
+  r = ops->Get("/api/collections");
+  CHECK(r && r->status == 200);
+
+  // The key given at start is a read-write key that stored keys sit beside.
+  {
+    ServerOptions withKey;
+    withKey.key = "s3cret";
+    withKey.admin = &admin;
+    Running second(db, withKey);
+    httplib::Client boss("127.0.0.1", second.port);
+    boss.set_default_headers({{"Authorization", "Bearer s3cret"}});
+    r = post(boss, "/api/admin/keys", {{"name", "first is read-only"}, {"role", "read"}});
+    CHECK(r && r->status == 201);   // allowed: the start key can still manage
+    const std::string viewer = json::parse(r->body)["secret"];
+    httplib::Client v("127.0.0.1", second.port);
+    v.set_default_headers({{"Authorization", "Bearer " + viewer}});
+    r = v.Get("/api/collections");
+    CHECK(r && r->status == 200);
+    r = v.Delete("/api/collections/shop");
+    CHECK(r && r->status == 403);
+    r = boss.Get("/api/meta");
+    CHECK(r && json::parse(r->body)["role"] == "write" && json::parse(r->body)["key"].is_null());
+    r = boss.Get("/api/admin/keys");
+    CHECK(r && r->status == 200 && json::parse(r->body)["server_key"] == true && json::parse(r->body)["keys"].size() == 1);
+    httplib::Client nobody("127.0.0.1", second.port);
+    r = nobody.Get("/api/collections");
+    CHECK(r && r->status == 401);
+  }
+  fs::remove_all(dir);
+}
+
+void testAudit() {
+  std::string dir = tempDir("audit");
+  std::string writeKey;
+  {
+    Database db(dir);
+    Admin admin(dir);
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    auto r = cli.Get("/api/admin/audit");
+    CHECK(r && r->status == 200 && json::parse(r->body)["entries"].empty() && json::parse(r->body)["persistent"] == true);
+    r = post("/api/collections", {{"name", "shop"}, {"dim", 64}});
+    CHECK(r && r->status == 201);
+    r = post("/api/collections", {{"name", "shop"}});   // refused, and noted as refused
+    CHECK(r && r->status == 409);
+    r = post("/api/collections/shop/docs", {{"docs", sampleDocs()}});
+    CHECK(r && r->status == 200);
+    r = post("/api/admin/keys", {{"name", "ops"}, {"role", "write"}});
+    CHECK(r && r->status == 201);
+    writeKey = json::parse(r->body)["secret"];
+    cli.set_default_headers({{"Authorization", "Bearer " + writeKey}});
+    r = post("/api/collections/shop/compact", json::object());
+    CHECK(r && r->status == 200);
+    r = cli.Get("/api/admin/audit");
+    CHECK(r && r->status == 200);
+    const json a = json::parse(r->body);
+    CHECK(a["total"] == 4 && a["entries"].size() == 4);
+    // Newest first; searches and document writes are not admin actions.
+    CHECK(a["entries"][0]["action"] == "collection.compact" && a["entries"][0]["target"] == "shop" && a["entries"][0]["ok"] == true);
+    CHECK(a["entries"][0]["actor"]["kind"] == "key" && a["entries"][0]["actor"]["name"] == "ops");
+    CHECK(a["entries"][1]["action"] == "key.create" && a["entries"][1]["target"] == "ops" && a["entries"][1]["detail"]["role"] == "write");
+    CHECK(a["entries"][1]["actor"]["kind"] == "open");
+    CHECK(a["entries"][2]["action"] == "collection.create" && a["entries"][2]["ok"] == false && a["entries"][2]["detail"].contains("error"));
+    CHECK(a["entries"][3]["action"] == "collection.create" && a["entries"][3]["ok"] == true && a["entries"][3]["at"].get<long long>() > 1600000000000LL);
+    CHECK(r->body.find(writeKey.substr(12)) == std::string::npos);   // the trail never holds a secret
+    r = cli.Get("/api/admin/audit?limit=2");
+    CHECK(r && json::parse(r->body)["entries"].size() == 2 && json::parse(r->body)["total"] == 4);
+    r = cli.Get("/api/admin/audit?limit=all");
+    CHECK(r && r->status == 400);
+  }
+  CHECK(fs::exists(dir + "/.quarry/audit.log") && slurp(dir + "/.quarry/audit.log").find(writeKey.substr(12)) == std::string::npos);
+  {
+    // A restart keeps the trail, the keys, and goes on adding to both.
+    Database db(dir);
+    CHECK(db.list().size() == 1 && db.skipped().empty());   // the admin folder is not mistaken for a collection
+    Admin admin(dir);
+    CHECK(admin.audit.total() == 4 && admin.keys.size() == 1);
+    json entries = admin.audit.recent(10);
+    CHECK(entries.size() == 4 && entries[0]["action"] == "collection.compact" && entries[3]["action"] == "collection.create");
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto r = cli.Get("/api/admin/audit");
+    CHECK(r && r->status == 401);
+    cli.set_default_headers({{"Authorization", "Bearer " + writeKey}});
+    r = cli.Delete("/api/collections/shop");
+    CHECK(r && r->status == 200);
+    r = cli.Get("/api/admin/audit");
+    CHECK(r && r->status == 200 && json::parse(r->body)["total"] == 5 && json::parse(r->body)["entries"][0]["action"] == "collection.delete");
+    CHECK(json::parse(r->body)["entries"][0]["detail"]["documents"] == 5);
+  }
+  // A crash in the middle of writing an entry loses that entry only.
+  const auto whole = fs::file_size(dir + "/.quarry/audit.log");
+  fs::resize_file(dir + "/.quarry/audit.log", whole - 7);
+  {
+    Admin admin(dir);
+    CHECK(admin.audit.total() == 4 && admin.audit.recent(1)[0]["action"] == "collection.compact");
+    admin.audit.record(Caller{}, "127.0.0.1", "test.entry", "x", json::object(), true);
+  }
+  {
+    Admin admin(dir);
+    CHECK(admin.audit.total() == 5 && admin.audit.recent(1)[0]["action"] == "test.entry");
+  }
+  // Without a data directory the trail lives in memory.
+  Admin mem("");
+  mem.audit.record(Caller{}, "", "test.entry", "x", json::object(), true);
+  CHECK(!mem.persistent() && !mem.audit.persistent() && mem.audit.total() == 1);
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1003,6 +1350,9 @@ int main() {
     {"benchmark and filtered search plans", testBenchAndRecallOnText},
     {"database of collections", testDatabase},
     {"HTTP API end to end", testHttp},
+    {"API keys: hashing, matching and persistence", testKeyStore},
+    {"keys and roles enforced over HTTP", testAccess},
+    {"audit trail survives restarts and torn writes", testAudit},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
