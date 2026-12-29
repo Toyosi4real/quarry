@@ -31,6 +31,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   using httplib::Request;
   using httplib::Response;
   static const auto started = std::chrono::steady_clock::now();
+  static const long long startedAt = nowMs();
+  std::shared_ptr<Admin> ownAdmin = opt.admin ? nullptr : std::make_shared<Admin>(std::string());
+  Admin* admin = opt.admin ? opt.admin : ownAdmin.get();
 
   svr.set_payload_max_length(64u << 20);
   // The library's default also sets SO_REUSEPORT, which lets a second server
@@ -46,8 +49,17 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   };
 
   // Every API handler returns JSON; errors become a status and {"error": "..."}.
-  auto api = [fail](std::function<json(const Request&, Response&)> fn) {
-    return [fn, fail](const Request& req, Response& res) {
+  // `route` names it in the request counts, with the time each call took.
+  auto api = [fail, admin](const char* route, std::function<json(const Request&, Response&)> fn) {
+    RouteStats* stats = &admin->metrics.route(route);
+    return [fn, fail, stats](const Request& req, Response& res) {
+      const auto t0 = std::chrono::steady_clock::now();
+      struct Timed {
+        RouteStats* stats; const Response& res; std::chrono::steady_clock::time_point t0;
+        ~Timed() {
+          stats->add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()), res.status >= 400);
+        }
+      } timed{stats, res, t0};
       try {
         json out = fn(req, res);
         res.set_content(out.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
@@ -63,8 +75,6 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   auto body = [](const Request& req) { return req.body.empty() ? json::object() : json::parse(req.body); };
 
   const std::string key = opt.key;
-  std::shared_ptr<Admin> ownAdmin = opt.admin ? nullptr : std::make_shared<Admin>(std::string());
-  Admin* admin = opt.admin ? opt.admin : ownAdmin.get();
 
   // Keys are enforced as soon as there is one: the key given at start, or any
   // made since. With none, the API is open.
@@ -101,16 +111,18 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return true;
   };
 
-  svr.set_pre_routing_handler([ownAdmin, enforced, identify, needsWrite, fail](const Request& req, Response& res) {
+  svr.set_pre_routing_handler([ownAdmin, admin, enforced, identify, needsWrite, fail](const Request& req, Response& res) {
     res.set_header("X-Content-Type-Options", "nosniff");
     if (req.path.rfind("/api/", 0) != 0 || req.path == "/api/meta" || !enforced())
       return httplib::Server::HandlerResponse::Unhandled;
     const Caller who = identify(req);
     if (who.role == Role::None) {
+      admin->metrics.unauthorised.fetch_add(1, std::memory_order_relaxed);
       fail(res, 401, "this server needs a key: send 'Authorization: Bearer <key>'");
       return httplib::Server::HandlerResponse::Handled;
     }
     if (who.role != Role::Write && needsWrite(req)) {
+      admin->metrics.forbidden.fetch_add(1, std::memory_order_relaxed);
       fail(res, 403, "this key is read-only: it can search and fetch, but not change or manage anything");
       return httplib::Server::HandlerResponse::Handled;
     }
@@ -161,7 +173,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   const std::string version = opt.version;
   // Open to everyone: it is how a client learns whether it needs a key, and
   // what the key it holds may do.
-  svr.Get("/api/meta", api([=](const Request& req, Response&) {
+  svr.Get("/api/meta", api("GET /api/meta", [=](const Request& req, Response&) {
     auto up = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
     const Caller who = identify(req);
     return json{{"name", "quarry"}, {"version", version}, {"demo", demo},
@@ -170,13 +182,13 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
                 {"key", who.kind == "key" ? json{{"id", who.id}, {"name", who.name}} : json()}};
   }));
 
-  svr.Get("/api/collections", api([&db](const Request&, Response&) {
+  svr.Get("/api/collections", api("GET /api/collections", [&db](const Request&, Response&) {
     json out = json::array();
     for (auto& c : db.list()) out.push_back(c->stats());
     return json{{"collections", out}};
   }));
 
-  svr.Post("/api/collections", api([&db, body, audited](const Request& req, Response& res) {
+  svr.Post("/api/collections", api("POST /api/collections", [&db, body, audited](const Request& req, Response& res) {
     const Config cfg = Database::parseConfig(body(req));
     return audited(req, "collection.create", cfg.name, [&](json& detail) {
       auto c = db.create(cfg);
@@ -188,9 +200,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   const std::string one = R"(/api/collections/([a-z0-9_-]{1,48}))";
 
-  svr.Get(one, api([&db](const Request& req, Response&) { return db.get(req.matches[1])->stats(); }));
+  svr.Get(one, api("GET /api/collections/{name}", [&db](const Request& req, Response&) { return db.get(req.matches[1])->stats(); }));
 
-  svr.Delete(one, api([&db, audited](const Request& req, Response&) {
+  svr.Delete(one, api("DELETE /api/collections/{name}", [&db, audited](const Request& req, Response&) {
     const std::string name = req.matches[1];
     return audited(req, "collection.delete", name, [&](json& detail) {
       auto c = db.get(name);
@@ -201,7 +213,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Post(one + "/docs", api([&db, body](const Request& req, Response&) {
+  svr.Post(one + "/docs", api("POST /api/collections/{name}/docs", [&db, body](const Request& req, Response&) {
     json b = body(req);
     if (!b.is_object() || !b.contains("docs")) throw std::invalid_argument("send {\"docs\": [...]}");
     auto c = db.get(req.matches[1]);
@@ -209,31 +221,51 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return json{{"upserted", n}, {"count", c->count()}};
   }));
 
-  svr.Get(one + "/docs/(.+)", api([&db](const Request& req, Response&) {
+  svr.Get(one + "/docs/(.+)", api("GET /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
     auto d = db.get(req.matches[1])->get(req.matches[2]);
     if (!d) throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return *d;
   }));
 
-  svr.Delete(one + "/docs/(.+)", api([&db](const Request& req, Response&) {
+  svr.Delete(one + "/docs/(.+)", api("DELETE /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
     if (!db.get(req.matches[1])->remove(req.matches[2]))
       throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return json{{"deleted", true}};
   }));
 
-  svr.Post(one + "/search", api([&db, body](const Request& req, Response&) {
-    return db.get(req.matches[1])->search(body(req));
+  svr.Post(one + "/search", api("POST /api/collections/{name}/search", [&db, body, admin](const Request& req, Response&) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto c = db.get(req.matches[1]);
+    const json b = body(req);
+    json out = c->search(b);
+    const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (admin->slow.isSlow(us)) {
+      // What was asked and how it was answered; never the hits themselves.
+      auto clipped = [](std::string text, size_t limit) {
+        if (text.size() > limit) { text.resize(limit); text += "..."; }
+        return text;
+      };
+      json e = {{"at", nowMs()}, {"collection", c->config().name}, {"total_us", us}, {"engine_us", out["took_us"]},
+                {"mode", out["mode"]}, {"plan", out["plan"]}, {"k", out["k"]}, {"hits", out["hits"].size()},
+                {"matched", out["matched"]}, {"total", out["total"]}, {"ef", out.contains("ef") ? out["ef"] : json()},
+                {"text", b.contains("text") && b["text"].is_string() ? json(clipped(b["text"].get<std::string>(), 200)) : json()},
+                {"has_vector", b.contains("vector") && !b["vector"].is_null()},
+                {"exact", b.contains("exact") && b["exact"].is_boolean() && b["exact"].get<bool>()},
+                {"filter", b.contains("filter") && !b["filter"].is_null() ? json(clipped(b["filter"].dump(-1, ' ', false, json::error_handler_t::replace), 300)) : json()}};
+      admin->slow.add(std::move(e));
+    }
+    return out;
   }));
 
-  svr.Get(one + "/facets", api([&db](const Request& req, Response&) { return db.get(req.matches[1])->facets(); }));
+  svr.Get(one + "/facets", api("GET /api/collections/{name}/facets", [&db](const Request& req, Response&) { return db.get(req.matches[1])->facets(); }));
 
-  svr.Get(one + "/map", api([&db, wholeParam](const Request& req, Response&) {
+  svr.Get(one + "/map", api("GET /api/collections/{name}/map", [&db, wholeParam](const Request& req, Response&) {
     return db.get(req.matches[1])->map(wholeParam(req, "n", 1500));
   }));
 
   // A benchmark holds a core for seconds, so only one runs at a time.
   static std::atomic<bool> benching{false};
-  svr.Post(one + "/bench", api([&db, body](const Request& req, Response&) {
+  svr.Post(one + "/bench", api("POST /api/collections/{name}/bench", [&db, body](const Request& req, Response&) {
     auto c = db.get(req.matches[1]);
     json b = body(req);
     bool expected = false;
@@ -242,7 +274,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return c->bench(b);
   }));
 
-  svr.Post(one + "/compact", api([&db, audited](const Request& req, Response&) {
+  svr.Post(one + "/compact", api("POST /api/collections/{name}/compact", [&db, audited](const Request& req, Response&) {
     auto c = db.get(req.matches[1]);
     return audited(req, "collection.compact", c->config().name, [&](json& detail) {
       // The figures either side, so the caller can see what was reclaimed.
@@ -263,7 +295,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Post(one + "/verify", api([&db, audited](const Request& req, Response&) {
+  svr.Post(one + "/verify", api("POST /api/collections/{name}/verify", [&db, audited](const Request& req, Response&) {
     auto c = db.get(req.matches[1]);
     return audited(req, "collection.verify", c->config().name, [&](json& detail) {
       json out = c->verify();
@@ -274,7 +306,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Post(one + "/snapshot", api([&db, audited](const Request& req, Response&) {
+  svr.Post(one + "/snapshot", api("POST /api/collections/{name}/snapshot", [&db, audited](const Request& req, Response&) {
     auto c = db.get(req.matches[1]);
     return audited(req, "collection.save-graph", c->config().name, [&](json& detail) {
       // false for a collection kept in memory, which has no file to save to.
@@ -287,12 +319,12 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   // ---- administration: keys and the audit trail ----
 
   const bool startKey = !key.empty();
-  svr.Get("/api/admin/keys", api([admin, enforced, startKey](const Request&, Response&) {
+  svr.Get("/api/admin/keys", api("GET /api/admin/keys", [admin, enforced, startKey](const Request&, Response&) {
     return json{{"keys", admin->keys.list()}, {"enforced", enforced()}, {"server_key", startKey},
                 {"persistent", admin->keys.persistent()}};
   }));
 
-  svr.Post("/api/admin/keys", api([admin, body, audited, startKey](const Request& req, Response& res) {
+  svr.Post("/api/admin/keys", api("POST /api/admin/keys", [admin, body, audited, startKey](const Request& req, Response& res) {
     const json b = body(req);
     if (!b.is_object() || !b.contains("name") || !b["name"].is_string()) throw std::invalid_argument("'name' is required");
     Role role = Role::None;
@@ -314,7 +346,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Delete(R"(/api/admin/keys/([0-9a-f]{1,32}))", api([admin, audited, startKey](const Request& req, Response&) {
+  svr.Delete(R"(/api/admin/keys/([0-9a-f]{1,32}))", api("DELETE /api/admin/keys/{id}", [admin, audited, startKey](const Request& req, Response&) {
     const std::string id = req.matches[1];
     const std::optional<ApiKey> target = admin->keys.find(id);
     if (!target) throw NotFound("no key with id '" + id + "'");
@@ -331,11 +363,11 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   // ---- administration: snapshots ----
 
-  svr.Get("/api/admin/snapshots", api([admin](const Request&, Response&) {
+  svr.Get("/api/admin/snapshots", api("GET /api/admin/snapshots", [admin](const Request&, Response&) {
     return json{{"snapshots", admin->snapshots.list()}, {"available", admin->snapshots.available()}};
   }));
 
-  svr.Post("/api/admin/snapshots", api([&db, admin, body, audited](const Request& req, Response& res) {
+  svr.Post("/api/admin/snapshots", api("POST /api/admin/snapshots", [&db, admin, body, audited](const Request& req, Response& res) {
     const json b = body(req);
     if (!b.is_object() || !b.contains("collection") || !b["collection"].is_string()) throw std::invalid_argument("'collection' is required");
     std::string name;
@@ -362,7 +394,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   // answered with a reason rather than "no such endpoint".
   const std::string snap = R"(/api/admin/snapshots/([^/]+))";
 
-  svr.Post(snap + "/restore", api([&db, admin, body, audited](const Request& req, Response& res) {
+  svr.Post(snap + "/restore", api("POST /api/admin/snapshots/{name}/restore", [&db, admin, body, audited](const Request& req, Response& res) {
     const std::string name = req.matches[1];
     const json b = body(req);
     if (!b.is_object() || !b.contains("as") || !b["as"].is_string()) throw std::invalid_argument("send {\"as\": \"<new collection name>\"}");
@@ -380,7 +412,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Delete(snap, api([admin, audited](const Request& req, Response&) {
+  svr.Delete(snap, api("DELETE /api/admin/snapshots/{name}", [admin, audited](const Request& req, Response&) {
     const std::string name = req.matches[1];
     return audited(req, "snapshot.delete", validSnapshotName(name) ? name : "(refused name)", [&](json& detail) {
       const std::optional<json> was = admin->snapshots.remove(name);
@@ -390,7 +422,62 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Get("/api/admin/audit", api([admin, wholeParam](const Request& req, Response&) {
+  // ---- administration: status, slow queries, settings ----
+
+  const std::string dataDir = db.dir();
+  svr.Get("/api/admin/status", api("GET /api/admin/status", [&db, admin, enforced, startKey, version, dataDir](const Request&, Response&) {
+    const auto up = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+    uint64_t engine = 0, documents = 0, deleted = 0;
+    size_t collections = 0;
+    for (auto& c : db.list()) {
+      const json s = c->stats();
+      engine += s["vector_bytes"].get<uint64_t>() + s["graph_bytes"].get<uint64_t>() + s["text_bytes"].get<uint64_t>();
+      documents += s["count"].get<uint64_t>();
+      deleted += s["deleted"].get<uint64_t>();
+      ++collections;
+    }
+    const uint64_t resident = residentBytes();
+    return json{{"version", version}, {"started_at", startedAt}, {"uptime_s", up}, {"pid", long(::getpid())},
+                {"memory", {{"resident_bytes", resident ? json(resident) : json()}, {"peak_resident_bytes", peakResidentBytes()}, {"engine_bytes", engine}}},
+                {"data", {{"persistent", !dataDir.empty()}, {"dir", dataDir}, {"bytes", directoryBytes(dataDir)},
+                          {"snapshots_bytes", directoryBytes(admin->snapshots.dir())}, {"snapshots", admin->snapshots.list().size()}}},
+                {"collections", {{"count", collections}, {"documents", documents}, {"deleted", deleted}}},
+                {"requests", admin->metrics.toJson()},
+                {"access", {{"enforced", enforced()}, {"keys", admin->keys.size()}, {"read_keys", admin->keys.count(Role::Read)},
+                            {"write_keys", admin->keys.count(Role::Write)}, {"server_key", startKey}}},
+                {"slow_queries", {{"threshold_ms", admin->slow.thresholdMs()}}}, {"audit_entries", admin->audit.total()}};
+  }));
+
+  svr.Get("/api/admin/slow", api("GET /api/admin/slow", [admin, wholeParam](const Request& req, Response&) {
+    return admin->slow.toJson(std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 50), 1), SlowLog::kKept));
+  }));
+
+  svr.Delete("/api/admin/slow", api("DELETE /api/admin/slow", [admin, audited](const Request& req, Response&) {
+    return audited(req, "slow-log.clear", "", [&](json& detail) {
+      const size_t n = admin->slow.clear();
+      detail = {{"entries", n}};
+      return json{{"cleared", n}};
+    });
+  }));
+
+  svr.Get("/api/admin/settings", api("GET /api/admin/settings", [admin](const Request&, Response&) {
+    return json{{"slow_query_ms", admin->slow.thresholdMs()}, {"persistent", admin->persistent()}};
+  }));
+
+  svr.Post("/api/admin/settings", api("POST /api/admin/settings", [admin, body, audited](const Request& req, Response&) {
+    const json b = body(req);
+    if (!b.is_object() || !b.contains("slow_query_ms") || !b["slow_query_ms"].is_number() ||
+        !(b["slow_query_ms"].get<double>() >= 0.0) || b["slow_query_ms"].get<double>() > SlowLog::kMaxMs)
+      throw std::invalid_argument("'slow_query_ms' must be a number from 0 to 600000");
+    return audited(req, "settings.change", "slow_query_ms", [&](json& detail) {
+      detail = {{"from", admin->slow.thresholdMs()}};
+      admin->setSlowQueryMs(b["slow_query_ms"].get<double>());
+      detail["to"] = admin->slow.thresholdMs();
+      return json{{"slow_query_ms", admin->slow.thresholdMs()}, {"persistent", admin->persistent()}};
+    });
+  }));
+
+  svr.Get("/api/admin/audit", api("GET /api/admin/audit", [admin, wholeParam](const Request& req, Response&) {
     const size_t limit = std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 100), 1), AuditLog::kKept);
     return json{{"entries", admin->audit.recent(limit)}, {"total", admin->audit.total()},
                 {"persistent", admin->audit.persistent()}};

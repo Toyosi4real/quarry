@@ -1,10 +1,13 @@
 // Server administration: API keys with roles, and the audit trail of admin
-// actions, and snapshots of collections. State lives in a ".quarry" folder
+// actions, snapshots of collections, request metrics and the slow query log.
+// What has to outlast a restart lives in a ".quarry" folder
 // inside the data directory, a name no collection can have, so it never
 // collides with one.
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +23,12 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <sys/resource.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 #include "db.hpp"
 
@@ -513,6 +522,186 @@ class Snapshots {
   std::mutex mu_;
 };
 
+// Requests and how long they took, for one route. Times go into buckets that
+// are exact below 16 microseconds and within an eighth above, so percentiles
+// cover every request since the start in a fixed, small amount of memory, and
+// recording one takes no lock.
+struct RouteStats {
+  static constexpr size_t kBuckets = 16 + 60 * 8;
+
+  explicit RouteStats(std::string label) : route(std::move(label)) {}
+
+  static size_t bucketOf(uint64_t us) {
+    if (us < 16) return size_t(us);
+    const int top = int(std::bit_width(us)) - 1;   // 4..63
+    return 16 + size_t(top - 4) * 8 + size_t((us >> (top - 3)) & 7);
+  }
+  // The middle of the range of times a bucket holds.
+  static uint64_t bucketValue(size_t b) {
+    if (b < 16) return b;
+    const int top = 4 + int((b - 16) / 8);
+    const uint64_t low = (uint64_t(8) + (b - 16) % 8) << (top - 3), width = uint64_t(1) << (top - 3);
+    return low + width / 2;
+  }
+
+  void add(uint64_t us, bool error) {
+    count.fetch_add(1, std::memory_order_relaxed);
+    if (error) errors.fetch_add(1, std::memory_order_relaxed);
+    totalUs.fetch_add(us, std::memory_order_relaxed);
+    buckets[bucketOf(us)].fetch_add(1, std::memory_order_relaxed);
+    uint64_t seen = maxUs.load(std::memory_order_relaxed);
+    while (us > seen && !maxUs.compare_exchange_weak(seen, us, std::memory_order_relaxed)) {}
+  }
+
+  // The time that fraction `p` of requests came in under, in microseconds.
+  uint64_t percentile(double p) const {
+    std::array<uint64_t, kBuckets> copy;
+    uint64_t total = 0;
+    for (size_t i = 0; i < kBuckets; ++i) { copy[i] = buckets[i].load(std::memory_order_relaxed); total += copy[i]; }
+    if (total == 0) return 0;
+    const uint64_t rank = std::min<uint64_t>(total - 1, uint64_t(p * double(total)));
+    uint64_t before = 0;
+    for (size_t i = 0; i < kBuckets; ++i) {
+      before += copy[i];
+      if (before > rank) return std::min(bucketValue(i), std::max<uint64_t>(maxUs.load(std::memory_order_relaxed), 1));
+    }
+    return maxUs.load(std::memory_order_relaxed);
+  }
+
+  json toJson() const {
+    const uint64_t n = count.load(std::memory_order_relaxed);
+    return {{"route", route}, {"count", n}, {"errors", errors.load(std::memory_order_relaxed)},
+            {"mean_us", n ? double(totalUs.load(std::memory_order_relaxed)) / double(n) : 0.0},
+            {"p50_us", percentile(0.50)}, {"p95_us", percentile(0.95)}, {"p99_us", percentile(0.99)},
+            {"max_us", maxUs.load(std::memory_order_relaxed)}};
+  }
+
+  const std::string route;
+  std::atomic<uint64_t> count{0}, errors{0}, totalUs{0}, maxUs{0};
+  std::array<std::atomic<uint64_t>, kBuckets> buckets{};
+};
+
+class Metrics {
+ public:
+  // The counters for a route, made on first use. The reference stays valid.
+  RouteStats& route(const std::string& label) {
+    std::lock_guard lk(mu_);
+    for (RouteStats& r : routes_) if (r.route == label) return r;
+    return routes_.emplace_back(label);
+  }
+
+  // Routes that have been called, busiest first.
+  json toJson() const {
+    std::lock_guard lk(mu_);
+    json routes = json::array();
+    uint64_t total = 0, errors = 0;
+    for (const RouteStats& r : routes_) {
+      const uint64_t n = r.count.load(std::memory_order_relaxed);
+      total += n;
+      errors += r.errors.load(std::memory_order_relaxed);
+      if (n) routes.push_back(r.toJson());
+    }
+    std::sort(routes.begin(), routes.end(), [](const json& a, const json& b) {
+      return a["count"] != b["count"] ? a["count"].get<uint64_t>() > b["count"].get<uint64_t>() : a["route"] < b["route"];
+    });
+    const uint64_t noKey = unauthorised.load(std::memory_order_relaxed), readOnly = forbidden.load(std::memory_order_relaxed);
+    return {{"total", total + noKey + readOnly}, {"errors", errors}, {"unauthorised", noKey}, {"forbidden", readOnly},
+            {"routes", std::move(routes)}};
+  }
+
+  std::atomic<uint64_t> unauthorised{0}, forbidden{0};   // turned away before reaching a route
+
+ private:
+  mutable std::mutex mu_;
+  std::deque<RouteStats> routes_;
+};
+
+// The slowest recent searches. A search that takes at least the threshold is
+// noted with its plan and timing; the most recent ones are kept in memory.
+class SlowLog {
+ public:
+  static constexpr size_t kKept = 200;
+  static constexpr double kDefaultMs = 20.0, kMaxMs = 600000.0;
+
+  double thresholdMs() const { return double(thresholdUs_.load(std::memory_order_relaxed)) / 1000.0; }
+  void setThresholdMs(double ms) { thresholdUs_.store(uint64_t(std::clamp(ms, 0.0, kMaxMs) * 1000.0 + 0.5), std::memory_order_relaxed); }
+  bool isSlow(uint64_t us) const { return us >= thresholdUs_.load(std::memory_order_relaxed); }
+
+  void add(json entry) {
+    std::lock_guard lk(mu_);
+    ++seen_;
+    entries_.push_back(std::move(entry));
+    if (entries_.size() > kKept) entries_.pop_front();
+  }
+
+  size_t clear() {
+    std::lock_guard lk(mu_);
+    const size_t n = entries_.size();
+    entries_.clear();
+    return n;
+  }
+
+  // Slowest first.
+  json toJson(size_t limit) const {
+    std::lock_guard lk(mu_);
+    std::vector<json> all(entries_.begin(), entries_.end());
+    std::stable_sort(all.begin(), all.end(), [](const json& a, const json& b) {
+      return a["total_us"].get<uint64_t>() > b["total_us"].get<uint64_t>();
+    });
+    if (all.size() > limit) all.resize(limit);
+    return {{"threshold_ms", thresholdMs()}, {"entries", all}, {"kept", entries_.size()}, {"seen", seen_}, {"capacity", kKept}};
+  }
+
+ private:
+  std::atomic<uint64_t> thresholdUs_{uint64_t(kDefaultMs * 1000.0)};
+  mutable std::mutex mu_;
+  std::deque<json> entries_;
+  uint64_t seen_ = 0;
+};
+
+// Memory the process holds right now, or 0 where the system does not say.
+inline uint64_t residentBytes() {
+#if defined(__APPLE__)
+  mach_task_basic_info_data_t info;
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
+    return uint64_t(info.resident_size);
+#else
+  // Linux: total and resident pages. Absent elsewhere, which reports 0.
+  if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+    unsigned long long pages = 0, resident = 0;
+    const int got = std::fscanf(f, "%llu %llu", &pages, &resident);
+    std::fclose(f);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (got == 2 && page > 0) return uint64_t(resident) * uint64_t(page);
+  }
+#endif
+  return 0;
+}
+
+// The most memory the process has held at once.
+inline uint64_t peakResidentBytes() {
+  struct rusage usage;
+  if (::getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss < 0) return 0;
+#if defined(__APPLE__)
+  return uint64_t(usage.ru_maxrss);            // bytes
+#else
+  return uint64_t(usage.ru_maxrss) * 1024;     // kilobytes
+#endif
+}
+
+// Bytes in every file under a folder.
+inline uint64_t directoryBytes(const std::string& dir) {
+  uint64_t total = 0;
+  std::error_code ec;
+  if (dir.empty() || !fs::is_directory(dir, ec)) return 0;
+  for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e2;
+    if (it->is_regular_file(e2) && !it->is_symlink(e2)) { const auto n = it->file_size(e2); if (!e2) total += uint64_t(n); }
+  }
+  return total;
+}
+
 // Everything the admin endpoints keep between requests.
 class Admin {
  public:
@@ -521,7 +710,22 @@ class Admin {
       : dir_(prepare(dataDir)),
         keys(dir_.empty() ? std::string() : dir_ + "/keys.json"),
         audit(dir_.empty() ? std::string() : dir_ + "/audit.log"),
-        snapshots(dir_.empty() ? std::string() : dir_ + "/snapshots") {}
+        snapshots(dir_.empty() ? std::string() : dir_ + "/snapshots") {
+    if (dir_.empty()) return;
+    // Settings that cannot be read fall back to the defaults.
+    std::ifstream f(dir_ + "/settings.json");
+    const json j = f ? json::parse(f, nullptr, false) : json();
+    if (j.is_object() && j.contains("slow_query_ms") && j["slow_query_ms"].is_number()) slow.setThresholdMs(j["slow_query_ms"].get<double>());
+  }
+
+  // How long a search must take to be noted as slow. Kept across restarts.
+  void setSlowQueryMs(double ms) {
+    const double was = slow.thresholdMs();
+    slow.setThresholdMs(ms);
+    if (dir_.empty()) return;
+    try { writeFileAtomically(dir_ + "/settings.json", json{{"slow_query_ms", slow.thresholdMs()}}.dump(2) + "\n"); }
+    catch (...) { slow.setThresholdMs(was); throw; }
+  }
 
   const std::string& dir() const { return dir_; }
   bool persistent() const { return !dir_.empty(); }
@@ -540,6 +744,8 @@ class Admin {
   KeyStore keys;
   AuditLog audit;
   Snapshots snapshots;
+  Metrics metrics;
+  SlowLog slow;
 };
 
 }  // namespace quarry

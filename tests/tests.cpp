@@ -1604,6 +1604,149 @@ void testSnapshots() {
   fs::remove_all(dir);
 }
 
+void testStatusAndSlowQueries() {
+  // Buckets: exact for short times, within an eighth for long ones, never out of order.
+  size_t last = 0;
+  for (uint64_t us : {0ull, 1ull, 15ull, 16ull, 17ull, 31ull, 32ull, 1000ull, 123456ull, 60000000ull, ~0ull}) {
+    const size_t b = RouteStats::bucketOf(us);
+    CHECK(b >= last && b < RouteStats::kBuckets);
+    last = b;
+    const double mid = double(RouteStats::bucketValue(b));
+    CHECK(us < 16 ? RouteStats::bucketValue(b) == us : std::fabs(mid - double(us)) <= double(us) / 8.0 + 1.0);
+  }
+  RouteStats rs("GET /x");
+  CHECK(rs.percentile(0.5) == 0 && rs.toJson()["count"] == 0);
+  for (uint64_t i = 1; i <= 1000; ++i) rs.add(i * 10, i % 100 == 0);   // 10 us to 10 ms, evenly
+  const json j = rs.toJson();
+  CHECK(j["count"] == 1000 && j["errors"] == 10 && j["max_us"] == 10000 && std::fabs(j["mean_us"].get<double>() - 5005.0) < 0.01);
+  CHECK(std::fabs(j["p50_us"].get<double>() - 5000) < 5000 / 8.0 && std::fabs(j["p95_us"].get<double>() - 9500) < 9500 / 8.0);
+  CHECK(j["p50_us"].get<uint64_t>() <= j["p95_us"].get<uint64_t>() && j["p95_us"].get<uint64_t>() <= j["p99_us"].get<uint64_t>() && j["p99_us"].get<uint64_t>() <= 10000);
+  CHECK(peakResidentBytes() > (1u << 20));
+  const uint64_t resident = residentBytes();
+  CHECK(resident == 0 || resident > (1u << 20));   // 0 only where the system does not report it
+
+  std::string dir = tempDir("status");
+  std::string readKey, writeKey;
+  {
+    Database db(dir);
+    Admin admin(dir);
+    CHECK(admin.slow.thresholdMs() == SlowLog::kDefaultMs);
+    ServerOptions opt;
+    opt.version = "9.9.9";
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    auto r = post("/api/collections", {{"name", "shop"}, {"dim", 64}});
+    CHECK(r && r->status == 201);
+    r = post("/api/collections/shop/docs", {{"docs", sampleDocs()}});
+    CHECK(r && r->status == 200);
+    for (int i = 0; i < 7; ++i) { r = post("/api/collections/shop/search", {{"text", "headphones"}}); CHECK(r && r->status == 200); }
+    r = post("/api/collections/shop/search", {{"k", 3}});   // nothing to search for
+    CHECK(r && r->status == 400);
+    r = cli.Get("/api/collections/nothing");
+    CHECK(r && r->status == 404);
+
+    r = cli.Get("/api/admin/status");
+    CHECK(r && r->status == 200);
+    json st = json::parse(r->body);
+    CHECK(st["version"] == "9.9.9" && st["uptime_s"].get<long long>() >= 0 && st["started_at"].get<long long>() > 1600000000000LL);
+    CHECK(st["memory"]["peak_resident_bytes"].get<uint64_t>() > (1u << 20) && st["memory"]["engine_bytes"].get<uint64_t>() > 5 * 64 * 4);
+    CHECK(st["memory"]["resident_bytes"].is_null() || st["memory"]["resident_bytes"].get<uint64_t>() > (1u << 20));
+    CHECK(st["data"]["persistent"] == true && st["data"]["dir"] == dir && st["data"]["bytes"].get<uint64_t>() >= fs::file_size(dir + "/shop/docs.log"));
+    CHECK(st["collections"]["count"] == 1 && st["collections"]["documents"] == 5 && st["access"]["enforced"] == false && st["access"]["keys"] == 0);
+    auto routeOf = [](const json& status, const std::string& name) {
+      for (const json& x : status["requests"]["routes"]) if (x["route"] == name) return x;
+      return json();
+    };
+    const json search = routeOf(st, "POST /api/collections/{name}/search");
+    CHECK(search["count"] == 8 && search["errors"] == 1 && search["p50_us"].get<uint64_t>() > 0);
+    CHECK(search["p50_us"].get<uint64_t>() <= search["p95_us"].get<uint64_t>() && search["p99_us"].get<uint64_t>() <= search["max_us"].get<uint64_t>());
+    CHECK(routeOf(st, "POST /api/collections")["count"] == 1 && routeOf(st, "POST /api/collections/{name}/docs")["count"] == 1);
+    CHECK(routeOf(st, "GET /api/collections/{name}")["errors"] == 1 && routeOf(st, "GET /api/collections/{name}/facets").is_null());
+    CHECK(st["requests"]["total"] == 11 && st["requests"]["errors"] == 2 && st["requests"]["unauthorised"] == 0);
+    CHECK(st["requests"]["routes"][0]["route"] == "POST /api/collections/{name}/search");   // busiest first
+
+    // Nothing here took 20 ms, so nothing is in the slow log yet.
+    r = cli.Get("/api/admin/slow");
+    CHECK(r && r->status == 200 && json::parse(r->body)["entries"].empty() && json::parse(r->body)["threshold_ms"] == 20.0);
+    for (const json& bad : {json{{"slow_query_ms", -1}}, json{{"slow_query_ms", "fast"}}, json{{"slow_query_ms", 1e9}}, json::object()}) {
+      r = post("/api/admin/settings", bad);
+      CHECK(r && r->status == 400);
+    }
+    r = post("/api/admin/settings", {{"slow_query_ms", 0}});
+    CHECK(r && r->status == 200 && json::parse(r->body)["slow_query_ms"] == 0.0);
+    r = post("/api/collections/shop/search", {{"text", "wireless noise cancelling headphones"}, {"k", 2}, {"mode", "hybrid"}, {"filter", {{"price", {{"lt", 500}}}}}});
+    CHECK(r && r->status == 200);
+    r = post("/api/collections/shop/search", {{"text", "coffee"}, {"mode", "keyword"}});
+    CHECK(r && r->status == 200);
+    r = post("/api/collections/shop/search", {{"text", std::string(500, 'x')}, {"mode", "vector"}, {"exact", true}});
+    CHECK(r && r->status == 200);
+    r = post("/api/collections/shop/search", json::object());   // a refused search is not a slow one
+    CHECK(r && r->status == 400);
+    r = cli.Get("/api/admin/slow");
+    CHECK(r && r->status == 200);
+    json slow = json::parse(r->body);
+    CHECK(slow["entries"].size() == 3 && slow["seen"] == 3 && slow["kept"] == 3 && slow["threshold_ms"] == 0.0);
+    for (size_t i = 1; i < slow["entries"].size(); ++i) CHECK(slow["entries"][i - 1]["total_us"].get<uint64_t>() >= slow["entries"][i]["total_us"].get<uint64_t>());
+    json hybrid, keyword, vector;
+    for (const json& e : slow["entries"]) (e["mode"] == "hybrid" ? hybrid : e["mode"] == "keyword" ? keyword : vector) = e;
+    CHECK(hybrid["collection"] == "shop" && hybrid["text"] == "wireless noise cancelling headphones" && hybrid["plan"] == "exact" && hybrid["k"] == 2);
+    CHECK(hybrid["filter"] == "{\"price\":{\"lt\":500}}" && hybrid["total"] == 5 && hybrid["matched"].get<int>() <= 5 && hybrid["ef"].is_number());
+    CHECK(hybrid["total_us"].get<uint64_t>() >= hybrid["engine_us"].get<uint64_t>() && hybrid["at"].get<long long>() > 1600000000000LL);
+    CHECK(keyword["plan"] == "keyword" && keyword["ef"].is_null() && keyword["filter"].is_null() && keyword["exact"] == false);
+    CHECK(vector["plan"] == "exact" && vector["exact"] == true && vector["text"].get<std::string>().size() == 203);   // long text is cut
+    CHECK(!r->body.empty() && r->body.find("\"hits\":[") == std::string::npos);
+    r = cli.Get("/api/admin/slow?limit=1");
+    CHECK(r && json::parse(r->body)["entries"].size() == 1 && json::parse(r->body)["kept"] == 3);
+    r = post("/api/admin/settings", {{"slow_query_ms", 250.5}});
+    CHECK(r && r->status == 200);
+    r = post("/api/collections/shop/search", {{"text", "coffee"}});
+    r = cli.Get("/api/admin/slow");
+    CHECK(r && json::parse(r->body)["seen"] == 3 && json::parse(r->body)["threshold_ms"] == 250.5);
+    r = cli.Delete("/api/admin/slow");
+    CHECK(r && r->status == 200 && json::parse(r->body)["cleared"] == 3);
+    r = cli.Get("/api/admin/slow");
+    CHECK(r && json::parse(r->body)["entries"].empty());
+    CHECK(admin.audit.recent(1)[0]["action"] == "slow-log.clear" && admin.audit.recent(2)[1]["action"] == "settings.change" && admin.audit.recent(2)[1]["detail"]["to"] == 250.5);
+
+    // Calls turned away for want of a key, or of the right one, are counted.
+    r = post("/api/admin/keys", {{"name", "ops"}, {"role", "write"}});
+    writeKey = json::parse(r->body)["secret"];
+    cli.set_default_headers({{"Authorization", "Bearer " + writeKey}});
+    r = post("/api/admin/keys", {{"name", "viewer"}, {"role", "read"}});
+    readKey = json::parse(r->body)["secret"];
+    httplib::Client anon("127.0.0.1", server.port), viewer("127.0.0.1", server.port);
+    viewer.set_default_headers({{"Authorization", "Bearer " + readKey}});
+    r = anon.Get("/api/admin/status");
+    CHECK(r && r->status == 401);
+    for (const char* path : {"/api/admin/status", "/api/admin/slow", "/api/admin/settings", "/api/admin/snapshots"}) {
+      r = viewer.Get(path);
+      CHECK(r && r->status == 403);
+    }
+    r = viewer.Post("/api/admin/settings", "{\"slow_query_ms\": 0}", "application/json");
+    CHECK(r && r->status == 403 && admin.slow.thresholdMs() == 250.5);
+    r = cli.Get("/api/admin/status");
+    st = json::parse(r->body);
+    CHECK(st["requests"]["unauthorised"] == 1 && st["requests"]["forbidden"] == 5 && st["access"]["enforced"] == true);
+    CHECK(st["access"]["keys"] == 2 && st["access"]["read_keys"] == 1 && st["access"]["write_keys"] == 1 && st["slow_queries"]["threshold_ms"] == 250.5);
+  }
+  {
+    // The threshold is a setting and survives a restart; the log itself does not.
+    Admin admin(dir);
+    CHECK(admin.slow.thresholdMs() == 250.5 && admin.slow.toJson(10)["entries"].empty());
+    { std::ofstream f(dir + "/.quarry/settings.json", std::ios::trunc); f << "not json"; }
+    Admin again(dir);
+    CHECK(again.slow.thresholdMs() == SlowLog::kDefaultMs);
+  }
+  // The slow log keeps the most recent entries only.
+  SlowLog log;
+  for (uint64_t i = 0; i < SlowLog::kKept + 50; ++i) log.add({{"total_us", i}});
+  const json kept = log.toJson(SlowLog::kKept);
+  CHECK(kept["kept"] == SlowLog::kKept && kept["seen"] == SlowLog::kKept + 50 && kept["entries"][0]["total_us"] == SlowLog::kKept + 49 && kept["entries"].back()["total_us"] == 50);
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1629,6 +1772,7 @@ int main() {
     {"audit trail survives restarts and torn writes", testAudit},
     {"integrity check walks the graph and finds damaged files", testVerify},
     {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
+    {"server status, request counts and the slow query log", testStatusAndSlowQueries},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
