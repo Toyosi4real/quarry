@@ -42,6 +42,7 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await res.json(); } catch (e) { /* not JSON */ }
   if (res.status === 401) { showKeyPrompt(); throw new Error('This server needs a key.'); }
+  if (res.status === 403) throw new Error('The key this console is signed in with is read-only, so it cannot do that. Sign in with a read-write key on the Admin page.');
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
   return data;
 }
@@ -54,13 +55,15 @@ function showKeyPrompt() {
   const input = h('input', { type: 'password', placeholder: 'API key', 'aria-label': 'API key', autocomplete: 'off' });
   const go = () => { state.key = input.value.trim(); sessionStorage.setItem('quarry-key', state.key); b.hidden = true; b.dataset.kind = ''; boot(); };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
-  b.replaceChildren(h('span', {}, 'This server was started with a key. Enter it to continue.'), input, h('button', { class: 'primary', type: 'button', onclick: go }, 'Unlock'));
+  b.replaceChildren(h('span', {}, state.key ? 'That key was not accepted. Enter an API key to continue.' : 'This server needs an API key. Enter one to continue.'), input, h('button', { class: 'primary', type: 'button', onclick: go }, 'Sign in'));
   input.focus();
 }
 function showLoading(count, target) {
   const b = $('#banner');
   if (b.dataset.kind === 'key') return;
-  if (!target || count >= target) { if (b.dataset.kind === 'load') { b.hidden = true; b.dataset.kind = ''; } return; }
+  // Once it has finished, a lower count means documents were deleted since.
+  if (target && count >= target) state.demoDone = true;
+  if (!target || count >= target || state.demoDone) { if (b.dataset.kind === 'load') { b.hidden = true; b.dataset.kind = ''; } return; }
   b.dataset.kind = 'load'; b.className = 'banner'; b.hidden = false;
   b.replaceChildren(h('span', { class: 'spin' }), h('span', {}, `Loading the sample catalogue: ${int(count)} of ${int(target)} products indexed. You can search already.`),
     h('div', { class: 'progress' }, h('i', { style: `width:${(100 * count / target).toFixed(1)}%` })));
@@ -474,7 +477,7 @@ function collectionCard(c) {
         c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
     h('div', { class: 'actions' },
       act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); await refresh(true); return r.dropped ? `Dropped ${int(r.dropped)} deleted documents.` : 'Nothing to compact.'; }),
-      c.persistent ? act('Save snapshot', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Snapshot saved.'; }) : null, del, note));
+      c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, del, note));
 }
 
 function viewCollections() {
@@ -571,7 +574,256 @@ function viewApi() {
     block('POST', '/api/collections/{name}/bench', 'Measure accuracy and speed of the graph against an exact scan on this collection.', `curl -s ${o}/api/collections/${name}/bench${auth} \\\n  -H 'Content-Type: application/json' -d '{"queries":200,"k":10,"efs":[16,64,256]}'`),
     block('POST', '/api/collections/{name}/compact', 'Rewrite the log and rebuild the indexes without deleted documents.', null),
     block('GET', '/api/collections', 'List collections with their size, memory use and graph shape. Also: GET /api/collections/{name}, /facets and /map.', null),
-    block('DELETE', '/api/collections/{name}', 'Delete a collection and its files.', null));
+    block('DELETE', '/api/collections/{name}', 'Delete a collection and its files.', null),
+    block('POST', '/api/collections/{name}/verify', 'Check a collection against its files without changing it: tables, vectors, every link in the graph, every checksum in the log, and the saved graph.', null),
+    block('POST', '/api/admin/keys', 'Create an API key. "role" is read (search and fetch) or write (everything). The key is in the response once and never again. Once a key exists, every call needs one: 401 without, 403 when a read-only key tries to change something. DELETE /api/admin/keys/{id} revokes one.', `curl -s ${o}/api/admin/keys${auth} \\\n  -H 'Content-Type: application/json' -d '{"name":"website search","role":"read"}'`),
+    block('POST', '/api/admin/snapshots', 'Copy a collection as it stands into a snapshot. GET lists them, POST /api/admin/snapshots/{name}/restore with {"as": "new-name"} loads one as a new collection, DELETE removes one.', `curl -s ${o}/api/admin/snapshots${auth} \\\n  -H 'Content-Type: application/json' -d '{"collection":"${name}"}'`),
+    block('GET', '/api/admin/status', 'Version, uptime, memory, data directory size, and request counts with timings for every route. Also: GET /api/admin/slow (slowest recent searches), /api/admin/audit (admin actions), and POST /api/admin/settings {"slow_query_ms": 20}.', null));
+}
+
+// ---------- admin view ----------
+const ADMIN_TABS = [['status', 'Status'], ['keys', 'API keys'], ['maintenance', 'Maintenance'], ['snapshots', 'Snapshots'], ['slow', 'Slow queries'], ['audit', 'Audit trail']];
+const adm = { data: {}, error: '', flash: '', newKey: null, results: {}, busy: '', restore: '', shownTab: '' };
+const adminTab = () => { const t = hashParams().get('tab'); return ADMIN_TABS.some(([k]) => k === t) ? t : 'status'; };
+const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '–';
+// A date over its time, for a narrow table column.
+const stamp = (ms) => { const d = new Date(ms); return [d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }), h('div', { class: 'muted small mono' }, d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))]; };
+const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`; };
+const span = (s) => { const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`; };
+const millis = (ms) => ms < 10 ? `${ms.toFixed(1)} ms` : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+const roleLabel = (r) => r === 'write' ? 'read-write' : 'read-only';
+const kpiRow = (items) => h('div', { class: 'kpis' }, items.map(([v, l]) => h('div', { class: 'kpi' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l))));
+const waiting = (what) => h('div', { class: 'card empty' }, h('b', {}, what), 'One moment.');
+
+function signIn(key) { state.key = key; if (key) sessionStorage.setItem('quarry-key', key); else sessionStorage.removeItem('quarry-key'); $('#banner').dataset.kind = ''; $('#banner').hidden = true; boot(); }
+
+async function loadAdmin() {
+  const tab = adminTab(), d = adm.data;
+  try {
+    state.meta = await api('/api/meta');
+    if (state.meta.role === 'write') {
+      if (tab === 'status') d.status = await api('/api/admin/status');
+      else if (tab === 'keys') d.keys = await api('/api/admin/keys');
+      else if (tab === 'maintenance') await loadCollections();
+      else if (tab === 'snapshots') { d.snaps = await api('/api/admin/snapshots'); await loadCollections(); }
+      else if (tab === 'slow') d.slow = await api('/api/admin/slow?limit=50');
+      else d.audit = await api('/api/admin/audit?limit=200');
+    } else if (state.meta.needs_key && !state.meta.role) showKeyPrompt();
+    if (adm.error === adm.loadError) adm.error = '';
+    adm.loadError = '';
+  } catch (e) { adm.error = adm.loadError = e.message; }
+  if (route() === 'admin') render();
+}
+// Runs an admin action, shows what it said or why it failed, then reloads the tab.
+async function adminDo(busy, fn) {
+  adm.busy = busy; adm.error = ''; adm.flash = ''; render();
+  try { adm.flash = (await fn()) || ''; } catch (e) { adm.error = e.message; }
+  adm.busy = '';
+  await loadAdmin();
+}
+// A button that asks for a second click before doing something that cannot be undone.
+function confirmButton(text, sure, fn) {
+  let armed = false;
+  const b = h('button', { type: 'button', class: 'danger', onclick: () => {
+    if (!armed) { armed = true; b.textContent = sure; setTimeout(() => { armed = false; b.textContent = text; }, 4000); return; }
+    b.disabled = true; fn();
+  } }, text);
+  return b;
+}
+
+function adminLocked() {
+  const m = state.meta || {};
+  const input = h('input', { type: 'password', id: 'a-key', placeholder: 'Read-write API key', 'aria-label': 'Read-write API key', autocomplete: 'off' });
+  const go = () => { if (input.value.trim()) signIn(input.value.trim()); };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  return h('section', { class: 'card', style: 'max-width:640px' },
+    h('div', { class: 'card-head' }, h('h2', {}, 'Admin needs a read-write key'), m.role === 'read' && h('span', { class: 'pill plain' }, 'signed in read-only')),
+    h('div', { class: 'card-body', style: 'display:grid;gap:12px' },
+      h('p', { class: 'muted' }, m.role === 'read'
+        ? `The key this console is signed in with${m.key ? ` (“${m.key.name}”)` : ''} can search and fetch, but not manage the server. Sign in with a read-write key to open this page.`
+        : 'This server enforces API keys. Enter a read-write key above to manage it.'),
+      m.role === 'read' && h('div', { class: 'inline-form' }, h('div', { class: 'f grow' }, input), h('button', { class: 'primary', type: 'button', onclick: go }, 'Sign in'),
+        h('button', { type: 'button', onclick: () => signIn('') }, 'Sign out'))));
+}
+
+function adminStatus() {
+  const st = adm.data.status;
+  if (!st) return waiting('Reading server status');
+  const mem = st.memory, now = mem.resident_bytes, rq = st.requests;
+  const rows = [['Held by the process now', now], ['Most held at once', mem.peak_resident_bytes], ['Vectors, graph and text', mem.engine_bytes]].filter(([, n]) => n != null);
+  const top = Math.max(1, ...rows.map(([, n]) => n));
+  const fact = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
+  return [
+    h('section', { class: 'card' }, kpiRow([[`v${st.version}`, 'version'], [span(st.uptime_s), `up since ${when(st.started_at)}`], [bytes(now != null ? now : mem.peak_resident_bytes), now != null ? 'memory in use' : 'most memory in use'],
+      [st.data.persistent ? bytes(st.data.bytes) : 'none', st.data.persistent ? 'data directory' : 'on disk: running in memory'], [int(rq.total), 'requests since start'], [int(rq.errors + rq.unauthorised + rq.forbidden), 'answered with an error']])),
+    h('div', { class: 'grid-2' },
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Memory')),
+        h('div', { class: 'card-body' }, h('div', { class: 'mem wide' }, rows.map(([name, n]) => h('div', { class: 'mem-row' }, name, h('div', { class: 'track' }, h('i', { style: `width:${100 * n / top}%` })), h('span', { class: 'mono' }, bytes(n))))),
+          h('p', { class: 'muted small', style: 'margin-top:12px' }, `${int(st.collections.documents)} documents in ${st.collections.count} collection${st.collections.count === 1 ? '' : 's'}${st.collections.deleted ? `, with ${int(st.collections.deleted)} deleted entries waiting for compaction` : ''}.`))),
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Storage and access')),
+        h('div', { class: 'card-body' }, h('dl', { class: 'facts' },
+          fact('Data directory', st.data.persistent ? h('span', { class: 'mono' }, st.data.dir) : 'none (started with --memory)'),
+          st.data.persistent && fact('Size on disk', bytes(st.data.bytes)),
+          st.data.persistent && fact('Of which snapshots', `${bytes(st.data.snapshots_bytes)} in ${st.data.snapshots}`),
+          fact('Access', st.access.enforced ? h('span', { class: 'pill ok' }, 'keys enforced') : h('span', { class: 'pill' }, 'open: no keys')),
+          fact('Keys', `${st.access.write_keys} read-write, ${st.access.read_keys} read-only${st.access.server_key ? ', plus the start key' : ''}`),
+          fact('Turned away', `${int(rq.unauthorised)} without a key (401), ${int(rq.forbidden)} read-only (403)`),
+          fact('Slow query threshold', `${st.slow_queries.threshold_ms} ms`),
+          fact('Audit entries', int(st.audit_entries)), fact('Process id', String(st.pid)))))),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Requests by route since start'), h('span', { class: 'muted small' }, 'refreshes every 5 seconds')),
+      rq.routes.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Route'), h('th', { class: 'num' }, 'Requests'), h('th', { class: 'num' }, 'Errors'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th'), h('th', { class: 'num' }, '99th'), h('th', { class: 'num' }, 'Slowest'))),
+        h('tbody', {}, rq.routes.map((r) => { const [verb, path] = r.route.split(' '); return h('tr', {}, h('td', { class: 'nowrap' }, h('span', { class: `verb ${verb === 'POST' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)),
+          h('td', { class: 'num mono' }, int(r.count)), h('td', { class: `num mono${r.errors ? ' bad-text' : ''}` }, int(r.errors)), h('td', { class: 'num mono' }, micros(r.p50_us)), h('td', { class: 'num mono' }, micros(r.p95_us)), h('td', { class: 'num mono' }, micros(r.p99_us)), h('td', { class: 'num mono' }, micros(r.max_us))); }))))
+        : h('div', { class: 'empty' }, h('b', {}, 'No requests yet')),
+      h('p', { class: 'muted small caption', style: 'padding-top:10px' }, 'Time spent handling each request inside the server, from every call since it started. Percentiles are exact below 16 µs and within an eighth above.'))];
+}
+
+function adminKeys() {
+  const k = adm.data.keys, m = state.meta || {};
+  if (!k) return waiting('Reading keys');
+  const first = !k.enforced;
+  const name = h('input', { type: 'text', id: 'k-name', placeholder: first ? 'admin' : 'website search', maxlength: 64, autocomplete: 'off' });
+  const role = h('select', { id: 'k-role' }, !first && h('option', { value: 'read' }, 'Read-only: search and fetch'), h('option', { value: 'write', selected: first }, 'Read-write: index, delete, administer'));
+  const create = () => adminDo('key', async () => {
+    const made = await api('/api/admin/keys', { body: { name: name.value.trim(), role: role.value } });
+    adm.newKey = made;
+    // The first key closes the server; sign this console in with it so the page keeps working.
+    if (first) { state.key = made.secret; sessionStorage.setItem('quarry-key', made.secret); adm.newKey.adopted = true; }
+  });
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
+  const nk = adm.newKey;
+  const copy = h('button', { type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(nk.secret); copy.textContent = 'Copied'; } catch (e) { const r = document.createRange(); r.selectNodeContents($('#new-secret')); getSelection().removeAllRanges(); getSelection().addRange(r); copy.textContent = 'Selected: press copy'; } } }, 'Copy');
+  return [
+    first ? h('div', { class: 'notice warn' }, h('span', { class: 'pill' }, 'Open access'), h('span', { class: 'grow' }, 'No API keys exist, so anyone who can reach this server can search it, change it and manage it. Create a read-write key to close it: from then on every API call needs a key.'))
+      : h('div', { class: 'notice good' }, h('span', { class: 'pill ok' }, 'Keys enforced'),
+        h('span', { class: 'grow' }, `A call without a valid key gets 401. A read-only key gets 403 on anything that writes or manages. ${k.server_key ? 'The key given with --key at start is read-write and is not listed below. ' : ''}This console is signed in ${m.key ? `as “${m.key.name}”` : 'with the start key'}.`),
+        h('button', { type: 'button', onclick: () => signIn('') }, 'Sign out')),
+    nk && h('div', { class: 'secret', role: 'status' },
+      h('div', {}, h('b', {}, `Key “${nk.name}” created (${roleLabel(nk.role)}). `), 'Copy it now: this is the only time it is shown. Quarry keeps a hash of it, not the key.', nk.adopted && ' This console is now signed in with it.'),
+      h('code', { id: 'new-secret' }, nk.secret),
+      h('div', { class: 'inline-form' }, copy, h('button', { type: 'button', class: 'ghost', onclick: () => { adm.newKey = null; render(); } }, 'I have saved it'))),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Keys'), h('span', { class: 'muted small' }, k.persistent ? 'stored as SHA-256 hashes in .quarry/keys.json' : 'kept in memory until the server stops')),
+      k.keys.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Role'), h('th', {}, 'Starts with'), h('th', {}, 'Created'), h('th', {}, 'Last used'), h('th', {}))),
+        h('tbody', {}, k.keys.map((key) => h('tr', {}, h('td', {}, key.name, m.key && m.key.id === key.id && h('span', { class: 'pill plain', style: 'margin-left:8px' }, 'this console')),
+          h('td', {}, h('span', { class: `pill ${key.role === 'write' ? '' : 'vec'}` }, roleLabel(key.role))), h('td', { class: 'mono' }, `${key.prefix}…`), h('td', { class: 'nowrap', title: when(key.created) }, ago(key.created)),
+          h('td', { class: 'nowrap', title: key.last_used ? when(key.last_used) : '' }, key.last_used ? ago(key.last_used) : 'not since start'),
+          h('td', { class: 'num' }, confirmButton('Revoke', 'Click again to revoke', () => adminDo('key', async () => {
+            await api(`/api/admin/keys/${key.id}`, { method: 'DELETE' });
+            if (adm.newKey && adm.newKey.id === key.id) adm.newKey = null;
+            if (m.key && m.key.id === key.id) { state.key = ''; sessionStorage.removeItem('quarry-key'); }
+            return `Key “${key.name}” revoked. It stopped working at once.`;
+          }))))))))
+        : h('div', { class: 'empty' }, h('b', {}, 'No keys yet'), k.server_key ? 'Only the key given at start can call the API.' : 'The API is open to anyone who can reach it.'),
+      h('div', { class: 'card-body', style: 'border-top:1px solid var(--line)' }, h('div', { class: 'section-title' }, 'New key'),
+        h('div', { class: 'inline-form' }, h('div', { class: 'f grow' }, h('label', { for: 'k-name' }, 'Name, to recognise it by'), name), h('div', { class: 'f' }, h('label', { for: 'k-role' }, 'Role'), role),
+          h('button', { class: 'primary', type: 'button', disabled: adm.busy === 'key', onclick: create }, 'Create key')),
+        first && h('p', { class: 'muted small', style: 'margin-top:10px' }, 'The first key has to be read-write, so that someone can still manage the server once keys are enforced.')))];
+}
+
+function maintenanceCard(c) {
+  const res = adm.results[c.name], busy = adm.busy.startsWith(`${c.name}:`);
+  const total = c.vector_bytes + c.graph_bytes + c.text_bytes;
+  const share = c.graph_nodes ? Math.round(100 * c.deleted / c.graph_nodes) : 0;
+  const act = (kind, text, fn) => h('button', { type: 'button', disabled: busy, onclick: () => adminDo(`${c.name}:${kind}`, async () => { adm.results[c.name] = { kind, r: await fn() }; }) }, adm.busy === `${c.name}:${kind}` ? [h('span', { class: 'spin' }), ' Working…'] : text);
+  let result = null;
+  if (res && res.kind === 'compact') {
+    const b = res.r.before, a = res.r.after;
+    const row = (name, key, fmt) => { const d = a[key] - b[key]; return h('tr', {}, h('td', {}, name), h('td', { class: 'num mono' }, fmt(b[key])), h('td', { class: 'num mono' }, fmt(a[key])), h('td', { class: `num mono${d < 0 ? ' good-text' : ''}` }, d === 0 ? 'no change' : `${d < 0 ? '−' : '+'}${fmt(Math.abs(d))}`)); };
+    result = h('div', { class: 'result' }, h('p', {}, h('b', {}, res.r.dropped ? `Reclaimed ${int(res.r.dropped)} deleted ${res.r.dropped === 1 ? 'entry' : 'entries'} and rebuilt the index in ${millis(res.r.took_ms)}.` : 'Nothing to reclaim: there are no deleted entries.')),
+      h('div', { class: 'scroll' }, h('table', { class: 'tight' }, h('thead', {}, h('tr', {}, h('th', {}), h('th', { class: 'num' }, 'Before'), h('th', { class: 'num' }, 'After'), h('th', { class: 'num' }, 'Change'))),
+        h('tbody', {}, row('Documents', 'count', int), row('Deleted entries', 'deleted', int), row('Entries in the graph', 'graph_nodes', int), row('Log on disk', 'log_bytes', bytes), row('Graph file on disk', 'graph_file_bytes', bytes), row('Vectors in memory', 'vector_bytes', bytes), row('Graph in memory', 'graph_bytes', bytes)))));
+  } else if (res && res.kind === 'verify') {
+    const v = res.r, word = { ok: 'Passed', warn: 'Note', fail: 'Failed' };
+    result = h('div', { class: 'result' }, h('p', {}, h('b', {}, v.status === 'ok' ? `All ${v.checks.length} checks passed in ${millis(v.took_ms)}.` : v.status === 'warn' ? `No damage found, with something to note (${millis(v.took_ms)}).` : `Problems found (${millis(v.took_ms)}).`)),
+      h('div', { class: 'checks' }, v.checks.map((ch) => h('div', { class: 'check' }, h('span', {}, h('span', { class: `pill ${ch.status === 'ok' ? 'ok' : ch.status === 'fail' ? 'bad' : ''}` }, word[ch.status])), h('b', {}, ch.name), h('span', { class: 'muted detail' }, sentence(ch.detail))))));
+  }
+  return h('section', { class: 'card' },
+    h('div', { class: 'card-head' }, h('h2', {}, c.name), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, h('span', { class: 'pill plain' }, `M ${c.m}`), h('span', { class: 'pill plain' }, `ef_construction ${c.ef_construction}`), h('span', { class: 'pill plain' }, `${c.dim} dimensions · ${c.metric}`))),
+    kpiRow([[int(c.count), 'documents'], [int(c.deleted), c.deleted ? `deleted entries, ${share}% of the graph` : 'deleted entries'], [c.persistent ? bytes(c.log_bytes) : 'none', 'log on disk'], [c.persistent ? (c.graph_file_bytes ? bytes(c.graph_file_bytes) : 'not saved') : 'none', 'graph file on disk'], [bytes(total), 'index in memory'], [bytes(c.graph_bytes), 'of which graph']]),
+    h('p', { class: 'muted small caption', style: 'padding-top:12px' }, `Graph: ${int(c.graph_nodes)} entries in ${c.max_level + 1} layer${c.max_level === 0 ? '' : 's'}, ${c.avg_degree.toFixed(1)} links each on average, up to ${c.m * 2} in the base layer and ${c.m} above. A deleted document stays in the graph as a stepping stone until compaction rebuilds the index without it.`),
+    h('div', { class: 'actions' },
+      act('compact', 'Compact and rebuild index', () => api(`/api/collections/${c.name}/compact`, { body: {} })),
+      act('verify', 'Verify integrity', () => api(`/api/collections/${c.name}/verify`, { body: {} }))),
+    result);
+}
+function adminMaintenance() {
+  if (!state.collections.length) return h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one on the Collections page.');
+  return [h('p', { class: 'lead', style: 'margin:0' }, 'Compaction rewrites the log and rebuilds the graph and keyword index without deleted entries. Keyword scores and exact scans come out identical afterwards; graph search runs on the rebuilt graph. Verification reads everything back (the tables in memory, every link in the graph, every checksum in the log and the saved graph) and changes nothing.'),
+    h('div', { class: 'grid-2' }, state.collections.map(maintenanceCard))];
+}
+
+function adminSnapshots() {
+  const sn = adm.data.snaps;
+  if (!sn) return waiting('Reading snapshots');
+  if (!sn.available) return h('div', { class: 'card empty' }, h('b', {}, 'Snapshots need a data directory'), 'This server was started with --memory, so it has nowhere to keep them.');
+  const col = h('select', { id: 's-col' }, state.collections.map((c) => h('option', { value: c.name, selected: c.name === state.current }, `${c.name} · ${int(c.count)}`)));
+  const name = h('input', { type: 'text', id: 's-name', placeholder: 'optional, e.g. before-reindex', maxlength: 80, autocomplete: 'off', spellcheck: 'false' });
+  const take = () => adminDo('snap', async () => { const r = await api('/api/admin/snapshots', { body: { collection: col.value, ...(name.value.trim() ? { name: name.value.trim() } : {}) } }); return `Snapshot “${r.name}” taken in ${millis(r.took_ms)}: ${int(r.documents)} documents, ${bytes(r.bytes)}.`; });
+  const row = (x) => {
+    const open = adm.restore === x.name;
+    const as = open && h('input', { type: 'text', id: 'r-as', value: `${x.collection}-restored`.slice(0, 48), maxlength: 48, 'aria-label': 'Name for the restored collection', autocomplete: 'off', spellcheck: 'false' });
+    const go = () => adminDo('snap', async () => { const r = await api(`/api/admin/snapshots/${x.name}/restore`, { body: { as: as.value.trim() } }); adm.restore = ''; return `Restored “${x.name}” as collection “${r.name}” in ${millis(r.took_ms)}: ${int(r.count)} documents.`; });
+    if (as) as.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    return [h('tr', {}, h('td', { class: 'mono' }, x.name), h('td', {}, x.collection), h('td', { class: 'num mono' }, int(x.documents)), h('td', { class: 'num mono' }, bytes(x.bytes)), h('td', { class: 'nowrap', title: ago(x.created) }, stamp(x.created)),
+      h('td', { class: 'num nowrap' }, h('button', { type: 'button', onclick: () => { adm.restore = open ? '' : x.name; render(); const el = $('#r-as'); if (el) el.select(); } }, open ? 'Cancel' : 'Restore…'), ' ',
+        confirmButton('Delete', 'Click again to delete', () => adminDo('snap', async () => { await api(`/api/admin/snapshots/${x.name}`, { method: 'DELETE' }); return `Snapshot “${x.name}” deleted.`; })))),
+      open && h('tr', { class: 'sub' }, h('td', { colspan: 6 }, h('div', { class: 'inline-form' }, h('div', { class: 'f grow' }, h('label', { for: 'r-as' }, 'Restore into a new collection named'), as), h('button', { class: 'primary', type: 'button', disabled: adm.busy === 'snap', onclick: go }, 'Restore'),
+        h('span', { class: 'muted small' }, 'Nothing existing is overwritten.'))))];
+  };
+  return [h('p', { class: 'lead', style: 'margin:0' }, 'A snapshot is a full copy of one collection at one moment: its settings, its log and its graph. Searches keep being answered while it is taken. Restoring checks every file against the snapshot’s checksums and always makes a new collection.'),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Take a snapshot')),
+      h('div', { class: 'card-body' }, state.collections.length ? h('div', { class: 'inline-form' }, h('div', { class: 'f' }, h('label', { for: 's-col' }, 'Collection'), col), h('div', { class: 'f grow' }, h('label', { for: 's-name' }, 'Snapshot name'), name),
+        h('button', { class: 'primary', type: 'button', disabled: adm.busy === 'snap', onclick: take }, adm.busy === 'snap' ? [h('span', { class: 'spin' }), ' Working…'] : 'Take snapshot')) : h('p', { class: 'muted' }, 'There are no collections to copy yet.'),
+        h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Names use a-z, 0-9, “-” and “_”. Left empty, the name is the collection and the time.'))),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Snapshots'), h('span', { class: 'muted small' }, 'in .quarry/snapshots in the data directory')),
+      sn.snapshots.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Collection'), h('th', { class: 'num' }, 'Documents'), h('th', { class: 'num' }, 'Size'), h('th', {}, 'Taken'), h('th', {}))), h('tbody', {}, sn.snapshots.map(row))))
+        : h('div', { class: 'empty' }, h('b', {}, 'No snapshots yet'), 'Take one before a risky change, and restore it under a new name if you need the old state back.'))];
+}
+
+function adminSlow() {
+  const sl = adm.data.slow;
+  if (!sl) return waiting('Reading the slow query log');
+  const ms = h('input', { type: 'number', id: 'slow-ms', min: 0, max: 600000, step: 'any', value: sl.threshold_ms, style: 'width:110px' });
+  const save = () => adminDo('slow', async () => { const r = await api('/api/admin/settings', { body: { slow_query_ms: Number(ms.value) } }); return `Searches that take ${r.slow_query_ms} ms or longer are now noted.`; });
+  ms.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  return [h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Slowest recent searches'), h('span', { class: 'muted small' }, `${int(sl.seen)} noted since start · the latest ${sl.capacity} are kept`)),
+    h('div', { class: 'card-body', style: 'border-bottom:1px solid var(--line)' }, h('div', { class: 'inline-form' }, h('div', { class: 'f' }, h('label', { for: 'slow-ms' }, 'Note a search that takes at least (ms)'), ms), h('button', { type: 'button', class: 'primary', onclick: save }, 'Save threshold'),
+      h('button', { type: 'button', onclick: () => loadAdmin() }, 'Refresh'), sl.entries.length ? h('button', { type: 'button', class: 'ghost', onclick: () => adminDo('slow', async () => { await api('/api/admin/slow', { method: 'DELETE' }); return 'Slow query log cleared.'; }) }, 'Clear log') : null),
+      h('p', { class: 'muted small', style: 'margin-top:10px' }, 'The threshold is kept across restarts; the log itself is held in memory. Set it to 0 to note every search.')),
+    sl.entries.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { class: 'num' }, 'Took'), h('th', {}, 'Query'), h('th', {}, 'Collection'), h('th', {}, 'Plan'), h('th', { class: 'num' }, 'Searched'), h('th', { class: 'num' }, 'In the engine'), h('th', {}, 'When'))),
+      h('tbody', {}, sl.entries.map((e) => h('tr', {}, h('td', { class: 'num mono' }, h('b', {}, micros(e.total_us))),
+        h('td', { class: 'wrap' }, e.text ? e.text : h('span', { class: 'muted' }, e.has_vector ? '(vector only)' : '(no text)'), e.filter && h('div', { class: 'muted small mono' }, `filter ${e.filter}`)),
+        h('td', {}, e.collection),
+        h('td', { class: 'nowrap' }, h('span', { class: 'pill plain' }, e.exact && e.plan === 'exact' ? 'exact scan, as asked' : planName(e.plan)), h('div', { class: 'muted small', style: 'margin-top:3px' }, `${e.mode} · top ${e.k}${e.ef != null && e.plan === 'graph' ? ` · ef ${e.ef}` : ''}`)),
+        h('td', { class: 'num mono' }, e.matched < e.total ? `${int(e.matched)} of ${int(e.total)}` : int(e.total)),
+        h('td', { class: 'num mono' }, micros(e.engine_us)), h('td', { class: 'nowrap', title: when(e.at) }, ago(e.at)))))))
+      : h('div', { class: 'empty' }, h('b', {}, 'Nothing slow'), `No search has taken ${sl.threshold_ms} ms or longer ${sl.seen ? 'since the log was cleared' : 'since the server started'}.`))];
+}
+
+function adminAudit() {
+  const au = adm.data.audit;
+  if (!au) return waiting('Reading the audit trail');
+  const who = (a) => a.kind === 'key' ? a.name : a.kind === 'server-key' ? 'start key' : a.kind === 'open' ? 'open access' : 'unknown';
+  const value = (k, v) => /bytes/.test(k) && typeof v === 'number' ? bytes(v) : Array.isArray(v) ? v.join(', ') : typeof v === 'number' ? (Number.isInteger(v) ? int(v) : String(v)) : String(v);
+  const detail = (d) => Object.entries(d || {}).map(([k, v]) => k === 'error' ? h('span', { class: 'bad-text' }, sentence(String(v))) : h('span', { class: 'tag' }, `${label(k)} `, h('b', {}, value(k, v))));
+  return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Admin actions'), h('span', { class: 'muted small' }, `${int(au.total)} recorded${au.total > au.entries.length ? `, latest ${au.entries.length} shown` : ''} · ${au.persistent ? 'kept in .quarry/audit.log, across restarts' : 'kept in memory until the server stops'}`)),
+    au.entries.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Who'), h('th', {}, 'Action'), h('th', {}, 'On'), h('th', {}, 'Details'), h('th', {}, 'Result'))),
+      h('tbody', {}, au.entries.map((e) => h('tr', {}, h('td', { class: 'nowrap', title: ago(e.at) }, stamp(e.at)), h('td', { class: 'nowrap', title: e.from ? `from ${e.from}` : '' }, who(e.actor)), h('td', { class: 'mono nowrap' }, e.action), h('td', { class: 'mono' }, e.target || '–'),
+        h('td', { class: 'wrap' }, h('div', { class: 'meta', style: 'margin:0' }, detail(e.detail))), h('td', {}, h('span', { class: `pill ${e.ok ? 'ok' : 'bad'}` }, e.ok ? 'done' : 'refused')))))))
+      : h('div', { class: 'empty' }, h('b', {}, 'Nothing recorded yet'), 'Creating or deleting a collection, compaction, integrity checks, snapshots, key changes and setting changes are recorded here.'),
+    h('p', { class: 'muted small caption', style: 'padding-top:10px' }, 'Searches and document writes are not admin actions and are not recorded. A key is recorded by name, never by its value.'));
+}
+
+function viewAdmin() {
+  const tab = adminTab(), m = state.meta || {};
+  if (adm.shownTab !== tab) { adm.shownTab = tab; adm.flash = ''; adm.error = adm.loadError || ''; adm.restore = ''; }
+  if (m.role !== 'write') return h('div', { class: 'admin' }, m.needs_key ? adminLocked() : waiting('Connecting'));
+  const view = { status: adminStatus, keys: adminKeys, maintenance: adminMaintenance, snapshots: adminSnapshots, slow: adminSlow, audit: adminAudit }[tab];
+  return h('div', { class: 'admin' },
+    h('nav', { class: 'seg tabs', 'aria-label': 'Admin sections' }, ADMIN_TABS.map(([k, name]) => h('a', { href: `#/admin?tab=${k}`, class: k === tab ? 'on' : '', 'aria-current': k === tab ? 'page' : null }, name))),
+    adm.error && h('div', { class: 'notice bad', role: 'alert' }, sentence(adm.error)),
+    adm.flash && h('div', { class: 'notice good', role: 'status' }, adm.flash),
+    view());
 }
 
 // ---------- shell ----------
@@ -580,6 +832,7 @@ const ROUTES = {
   collections: ['Collections', viewCollections, ['M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z', 'M4 7v5c0 1.7 3.6 3 8 3s8-1.3 8-3V7', 'M4 12v5c0 1.7 3.6 3 8 3s8-1.3 8-3v-5']],
   benchmark: ['Benchmark', viewBench, ['M4 20V10', 'M10 20V4', 'M16 20v-7', 'M22 20H2']],
   api: ['API', viewApi, ['M8 8l-4 4 4 4', 'M16 8l4 4-4 4', 'M13.5 5l-3 14']],
+  admin: ['Admin', viewAdmin, ['M12 3l7.5 3v5.5c0 4.6-3.1 8.2-7.5 9.5-4.4-1.3-7.5-4.9-7.5-9.5V6z', 'M9 12l2.2 2.2L15.2 10']],
 };
 const route = () => { const r = location.hash.replace(/^#\//, '').split('?')[0]; return ROUTES[r] ? r : 'search'; };
 // Links can carry a query: #/search?q=standing+desk&mode=keyword, and #/benchmark?run=1 starts a run.
@@ -616,6 +869,7 @@ async function boot() {
   render();
   if (state.q.text) scheduleSearch(0);
   if (route() === 'benchmark' && params.get('run') === '1') { const b = document.querySelector('.bench-head button'); if (b) b.click(); }
+  if (route() === 'admin') loadAdmin();
 }
 
 $('#collection').addEventListener('change', async (e) => {
@@ -627,10 +881,12 @@ $('#theme').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next; localStorage.setItem('quarry-theme', next); render();
 });
-addEventListener('hashchange', async () => { if (route() === 'collections') await loadCollections().catch(() => {}); render(); });
+addEventListener('hashchange', async () => { if (route() === 'collections') await loadCollections().catch(() => {}); render(); if (route() === 'admin') loadAdmin(); });
+// The status tab follows the server while it is on screen.
+setInterval(() => { if (route() === 'admin' && adminTab() === 'status' && !document.hidden && !adm.busy && state.meta && state.meta.role === 'write') loadAdmin(); }, 5000);
 addEventListener('resize', drawMap);
 addEventListener('keydown', (e) => { if (e.key === '/' && document.activeElement.tagName !== 'INPUT') { const q = $('#q'); if (q) { e.preventDefault(); q.focus(); } } });
 // While the sample catalogue is still loading, keep counts and the map fresh.
-setInterval(() => { const cat = state.collections.find((c) => c.name === 'catalogue'); if (state.meta && state.meta.demo && (!cat || cat.count < state.meta.demo_target) && !document.hidden) refresh(false); }, 1500);
+setInterval(() => { const cat = state.collections.find((c) => c.name === 'catalogue'); if (state.meta && state.meta.demo && !state.demoDone && (!cat || cat.count < state.meta.demo_target) && !document.hidden) refresh(false); }, 1500);
 boot();
 })();

@@ -610,9 +610,9 @@ class Collection {
         }
       });
       std::string problem;
-      if (!s.exists) problem = "docs.log is missing";
+      if (!s.exists) problem = "the file docs.log is missing";
       else if (s.good != s.fileSize) problem = "the record at byte " + std::to_string(s.good) + " is cut short or fails its checksum; " + std::to_string(s.fileSize - s.good) + " bytes after it cannot be read";
-      else if (s.fileSize != wal_.size()) problem = "docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
+      else if (s.fileSize != wal_.size()) problem = "the file docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
       else if (malformed) problem = plural(malformed, "record passes its checksum but does", "records pass their checksums but do") + " not describe a document";
       else if (replayed.size() != idmap_.size()) problem = "replaying the log gives " + std::to_string(replayed.size()) + " documents, but " + std::to_string(idmap_.size()) + " are held in memory";
       else for (const auto& entry : idmap_)
@@ -632,17 +632,17 @@ class Collection {
         note("Graph file", "ok", "none saved yet; the graph is rebuilt from the log at the next start, and saved when the server stops");
       } else if (!(f.read(magic, 8) && std::memcmp(magic, "QRYSNAP1", 8) == 0 && f.read(reinterpret_cast<char*>(&offset), 8) &&
                    f.read(reinterpret_cast<char*>(&count), 4) && f.read(reinterpret_cast<char*>(&crc), 4))) {
-        note("Graph file", "fail", "graph.snap does not start with a valid header");
+        note("Graph file", "fail", "the file graph.snap does not start with a valid header");
       } else {
         std::ostringstream rest;
         rest << f.rdbuf();
         const std::string graph = rest.str();
         std::istringstream is(graph);
         Hnsw saved(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena_);
-        if (crc32(graph.data(), graph.size()) != crc) note("Graph file", "fail", "graph.snap fails its checksum");
-        else if (offset > wal_.size()) note("Graph file", "fail", "graph.snap covers " + std::to_string(offset) + " bytes of log, more than the log holds");
-        else if (!saved.load(is) || saved.size() != count) note("Graph file", "fail", "graph.snap passes its checksum but does not hold a graph for this collection");
-        else if (offset == wal_.size() && count != n) note("Graph file", "fail", "graph.snap holds " + std::to_string(count) + " nodes for " + std::to_string(n) + " stored entries");
+        if (crc32(graph.data(), graph.size()) != crc) note("Graph file", "fail", "the file graph.snap fails its checksum");
+        else if (offset > wal_.size()) note("Graph file", "fail", "the file graph.snap covers " + std::to_string(offset) + " bytes of log, more than the log holds");
+        else if (!saved.load(is) || saved.size() != count) note("Graph file", "fail", "the file graph.snap passes its checksum but does not hold a graph for this collection");
+        else if (offset == wal_.size() && count != n) note("Graph file", "fail", "the file graph.snap holds " + std::to_string(count) + " nodes for " + std::to_string(n) + " stored entries");
         else if (offset < wal_.size())
           note("Graph file", "ok", "checksum matches; it covers the first " + std::to_string(offset) + " of " + std::to_string(wal_.size()) + " log bytes, and the rest is replayed at the next start");
         else note("Graph file", "ok", "checksum matches and it is up to date with the log (" + plural(count, "node", "nodes") + ")");
@@ -653,10 +653,10 @@ class Collection {
     {
       std::ifstream f(dir_ + "/config.json");
       const json j = f ? json::parse(f, nullptr, false) : json(json::value_t::discarded);
-      if (!f) note("Settings file", "fail", "config.json is missing");
-      else if (j.is_discarded()) note("Settings file", "fail", "config.json is not valid JSON");
-      else if (j != cfg_.toJson()) note("Settings file", "fail", "config.json does not match the settings in use");
-      else note("Settings file", "ok", "config.json matches the settings in use");
+      if (!f) note("Settings file", "fail", "the file config.json is missing");
+      else if (j.is_discarded()) note("Settings file", "fail", "the file config.json is not valid JSON");
+      else if (j != cfg_.toJson()) note("Settings file", "fail", "the settings in config.json are not the ones in use");
+      else note("Settings file", "ok", "the settings in config.json are the ones in use");
     }
     return finishVerify(std::move(checks), failed ? "fail" : warned ? "warn" : "ok", t0);
   }

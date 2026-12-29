@@ -146,6 +146,9 @@ int serve(Args& a) {
             c->upsert(batch);
           }
           if (!stopRequested) c->snapshot();
+          // Loaded: from here on a smaller count means documents were deleted,
+          // not that loading is still under way.
+          demoTarget = 0;
         } catch (const std::exception& e) {
           std::fprintf(stderr, "quarry: sample catalogue failed to load: %s\n", e.what());
         }

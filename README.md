@@ -18,9 +18,14 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, combined with AND). A field that holds a list, such as tags, matches a value the list contains. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
 - **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. The graph is saved as a snapshot so a restart does not rebuild it.
-- **Deletes and compaction**: deleted documents stop appearing immediately; compaction reclaims the space.
+- **Deletes and compaction**: deleted documents stop appearing immediately, in results and in keyword statistics; compaction reclaims the space and leaves keyword scores and exact scans unchanged to the last digit.
+- **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
+- **Integrity checks**: one call reads a collection back (every link in the graph, every checksum in the log, the saved graph) and says what, if anything, is wrong.
+- **Snapshots**: a full copy of a collection taken while it keeps answering searches, restored later under a new name.
+- **Server status and a slow query log**: uptime, memory, data size, request counts and timing percentiles for every route, and the slowest recent searches with the plan that answered them.
+- **Audit trail**: every admin action, who did it and whether it worked, kept across restarts.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
-- **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a 2D map of the collection, index statistics, the benchmark, and API examples. Light and dark themes; works on a phone.
+- **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a 2D map of the collection, index statistics, the benchmark, API examples, and an Admin page for everything in the last five points. Light and dark themes; works on a phone.
 
 ![Benchmark page: accuracy against query time at each effort setting](docs/benchmark.png)
 
@@ -42,7 +47,7 @@ quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
 quarry bench [--n 50000] [--dim 128] [--k 10]
 ```
 
-`--key` requires `Authorization: Bearer <secret>` on every API call. Ctrl-C saves snapshots and exits cleanly.
+`--key` gives the server a read-write key from the start: every API call then needs `Authorization: Bearer <secret>`. More keys, including read-only ones, are made on the Admin page (see [Administration](#administration)). Ctrl-C saves each graph and exits cleanly.
 
 ## API
 
@@ -112,7 +117,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/meta` | Version, uptime, whether a key is needed |
+| `GET /api/meta` | Version, uptime, whether a key is needed, and what the key sent with the call may do |
 | `GET` `POST /api/collections` | List, create |
 | `GET` `DELETE /api/collections/{name}` | Statistics, drop |
 | `POST /api/collections/{name}/docs` | Add or replace documents |
@@ -121,10 +126,20 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |
-| `POST /api/collections/{name}/compact` | Reclaim space from deletes |
+| `POST /api/collections/{name}/compact` | Reclaim space from deletes; reports documents, entries and sizes before and after |
+| `POST /api/collections/{name}/verify` | Check the collection against its files, changing nothing |
 | `POST /api/collections/{name}/snapshot` | Save the graph now |
+| `GET` `POST /api/admin/keys` | List keys; create one with `name` and `role` (`read` or `write`) |
+| `DELETE /api/admin/keys/{id}` | Revoke a key |
+| `GET` `POST /api/admin/snapshots` | List snapshots; take one of `collection`, optionally with a `name` |
+| `POST /api/admin/snapshots/{name}/restore` | Load a snapshot as the new collection named in `as` |
+| `DELETE /api/admin/snapshots/{name}` | Delete a snapshot |
+| `GET /api/admin/status` | Version, uptime, memory, data directory size, requests and timings per route |
+| `GET` `DELETE /api/admin/slow` | The slowest recent searches; clear them |
+| `GET` `POST /api/admin/settings` | Read or set `slow_query_ms` |
+| `GET /api/admin/audit?limit=100` | Admin actions, newest first |
 
-Errors are `{"error": "..."}` with status 400, 401, 404, 409, 413, 429 or 500.
+Errors are `{"error": "..."}` with status 400, 401, 403, 404, 409, 413, 429 or 500.
 
 Settings when creating a collection (only `name` is required; they cannot be changed afterwards):
 
@@ -138,6 +153,59 @@ Settings when creating a collection (only `name` is required; they cannot be cha
 | `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
 
 Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` up to 1 MB per document. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used.
+
+## Administration
+
+The console has an Admin page, and everything on it is an API call you can make yourself.
+
+![Admin page: request counts and timings by route, memory and storage](docs/admin.png)
+
+### Keys and roles
+
+```bash
+# The first key must be read-write. The reply holds the key: it is shown this once.
+curl localhost:7700/api/admin/keys -d '{"name": "ops", "role": "write"}'
+# {"id": "5b0c27e1", "name": "ops", "role": "write", "prefix": "qk_3f9a1c", "secret": "qk_3f9a1c..."}
+
+curl localhost:7700/api/admin/keys -H 'Authorization: Bearer qk_3f9a1c...' \
+  -d '{"name": "website search", "role": "read"}'
+```
+
+- With **no keys**, the API is open to anyone who can reach it, and the Admin page says so.
+- With **at least one key** (one made here, or the one given with `--key`), every call under `/api/` except `/api/meta` needs `Authorization: Bearer <key>`. Without a valid key the answer is `401`.
+- A **read-only** key may use every `GET` on collections, plus search and the benchmark. Anything that writes, deletes or manages, and everything under `/api/admin/`, answers `403`.
+- A **read-write** key may do everything. The key given with `--key` is one of these.
+- Only the SHA-256 of a key is stored (in `.quarry/keys.json` in the data directory, readable by its owner only). A key sent with a call is hashed and compared with every stored hash in constant time.
+- Revoking a key stops it at once. The last read-write key cannot be revoked while read-only keys remain, so the server is never left with nobody able to manage it. Revoke the last key of all and the server is open again.
+- If the key file cannot be read, the server refuses to start rather than start open. To recover from a lost key, stop the server and delete `.quarry/keys.json`.
+
+The console asks for a key when the server needs one and keeps it for the browser tab. Signed in with a read-only key it searches as usual and explains why it cannot do the rest.
+
+### Maintenance
+
+For each collection the page shows documents, deleted entries still in the graph, the size of the log and the graph file, memory in use and the graph settings.
+
+- **Compact** rewrites the log and rebuilds the graph and keyword index without deleted entries, then reports the figures before and after. Keyword scores and exact scans are identical afterwards; graph search runs on the rebuilt graph.
+- **Verify** checks, without changing anything: that the tables in memory agree; that every vector is finite (and of length one for cosine); that every link in the graph points at a node on that level, with no node linked to itself or twice to a neighbour, and how many nodes the entry point can reach; that the keyword statistics match the live documents; that every record in the log passes its checksum and replaying them gives the documents in memory; and that the saved graph and the settings file are intact. Each check comes back as passed or failed with the reason.
+
+### Snapshots
+
+```bash
+curl localhost:7700/api/admin/snapshots -d '{"collection": "articles", "name": "before-reindex"}'
+curl localhost:7700/api/admin/snapshots/before-reindex/restore -d '{"as": "articles-old"}'
+```
+
+A snapshot is a folder under `.quarry/snapshots` in the data directory holding the collection's settings, its log up to the last acknowledged write, its graph, and a manifest with the size and checksum of each file. Searches go on while it is taken; writes wait until it is done, so the files describe one moment. It is written under a temporary name and renamed when complete.
+
+Restoring checks every file against the manifest, refuses a snapshot that does not match, and always loads into a new collection name, so nothing is overwritten. The restored collection answers exactly as the original did when the snapshot was taken, graph search included, because the graph is copied rather than rebuilt.
+
+Snapshot names use `a-z`, `0-9`, `-` and `_` (1 to 80 characters), the same letters as collection names. Anything else, such as `..` or a name with a slash, is refused before a path is built from it. A server started with `--memory` has nowhere to keep snapshots.
+
+### Status, slow queries and the audit trail
+
+- **Status** reports the version, uptime, memory held by the process now and at its peak, memory accounted for by vectors, graph and text, the size of the data directory, and for each route the number of requests and errors with median, 95th and 99th percentile and slowest handling time since the start. Calls turned away with 401 or 403 are counted.
+- **Slow queries**: a search that takes at least `slow_query_ms` (20 by default, kept across restarts) is noted with its text, filter, mode, plan, how many documents it searched and how long it spent in the engine. The latest 200 are kept in memory and listed slowest first. Set the threshold to 0 to note every search.
+- **Audit trail**: creating or deleting a collection, compaction, verification, graph saves, snapshots, key changes and setting changes are each appended to `.quarry/audit.log` with the time, who did it (the key's name, never its value), the details and whether it worked or was refused. The file uses the same checksummed record format as the document log and is read back on start. Searches and document writes are not recorded.
 
 ## Measured
 
@@ -166,15 +234,16 @@ src/
   text.hpp        tokeniser, BM25 index and its per-word explanation, built-in embedder
   filter.hpp      metadata filter parsing and matching
   wal.hpp         checksummed write-ahead log
-  collection.hpp  ties the above together: query planning, fusion, explanations, snapshots, compaction
+  collection.hpp  ties the above together: query planning, fusion, explanations, compaction, integrity checks
   db.hpp          collections on disk
-  server.hpp      HTTP API and the embedded console
+  admin.hpp       API keys, audit trail, snapshots, request timings, slow query log
+  server.hpp      HTTP API, access control and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
-tests/tests.cpp   8,376 checks, including the HTTP API end to end
+tests/tests.cpp   9,080 checks, including the HTTP API end to end
 ```
 
-On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start).
+On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, the audit log and snapshots live in a `.quarry` folder beside the collections.
 
 ## Tests
 
@@ -182,14 +251,15 @@ On disk, a collection is a folder holding `config.json`, `docs.log` (records of 
 ctest --test-dir build --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction, facets, the collection map, and the HTTP API's status codes.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and the slow query log, and an audit trail that survives a restart and a torn write.
 
 ## Limits
 
 - **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, compute embeddings with a model and send them as `vector`.
 - One process, one machine, everything in memory. No replication or sharding.
 - Writes to a collection are serialised; searches run concurrently with each other.
-- The key is a single shared secret sent in clear text; put TLS in front of it for anything beyond a private network.
+- Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
+- Request timings and the slow query log start again from nothing at each restart. The audit log grows without limit.
 - Vectors are stored as 32-bit floats with no quantisation.
 
 ## Licence

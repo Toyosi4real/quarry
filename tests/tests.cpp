@@ -1451,11 +1451,13 @@ void testSnapshots() {
     std::thread searcher([&] {
       while (!stop) { if (answer(shop->search(queries[0])) != atSnapshot[0]) ++wrong; ++answered; }
     });
-    const size_t beforeSnap = answered;
+    while (answered == 0) std::this_thread::yield();
     json made = admin.snapshots.create(*shop, "before-sale");
+    const size_t afterSnap = answered;
+    while (answered == afterSnap) std::this_thread::yield();   // and after it
     stop = true;
     searcher.join();
-    CHECK(wrong == 0 && answered > beforeSnap);
+    CHECK(wrong == 0 && answered > afterSnap);
     CHECK(made["name"] == "before-sale" && made["collection"] == "shop" && made["documents"] == 711 && made["deleted"] == 89);
     CHECK(made["bytes"].get<uint64_t>() > fs::file_size(dir + "/shop/docs.log") && made["created"].get<long long>() > 1600000000000LL);
     const std::string folder = dir + "/.quarry/snapshots/before-sale";
