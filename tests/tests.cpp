@@ -163,6 +163,21 @@ void testText() {
   CHECK(idx.explain(tokenize("apple"), 3).score == 0 && idx.explain(tokenize("apple"), 99).score == 0);
   CHECK(Bm25().explain(tokenize("apple"), 0).terms.empty());
 
+  // A removed document stops counting towards how common a word is, so the
+  // index scores exactly as one that never held it.
+  Bm25 kept, never;
+  const char* texts[] = {"red apple pie", "green apple", "blue sky over the sea", "apple orchard in the long green valley"};
+  for (uint32_t i = 0; i < 4; ++i) kept.add(i, tokenize(texts[i]));
+  kept.remove(3, tokenize(texts[3]));
+  kept.remove(3, tokenize(texts[3]));   // a second removal changes nothing
+  for (uint32_t i = 0; i < 3; ++i) never.add(i, tokenize(texts[i]));
+  auto withGone = kept.search(tokenize("green apple valley"), 10, nullptr), without = never.search(tokenize("green apple valley"), 10, nullptr);
+  CHECK(withGone == without && withGone.size() == 2);
+  Bm25::Explanation eg = kept.explain(tokenize("green apple valley"), 1), en = never.explain(tokenize("green apple valley"), 1);
+  CHECK(eg.score == en.score && eg.documents == 3 && eg.averageLength == en.averageLength);
+  CHECK(eg.terms[0].df == 2 && eg.terms[2].term == "valley" && eg.terms[2].df == 0 && eg.terms[2].score == 0);
+  CHECK(kept.explain(tokenize("apple"), 3).score == 0);
+
   const size_t dim = 256;
   std::vector<float> a(dim), b(dim), c(dim), d(dim);
   CHECK(hashEmbed("wireless noise cancelling headphones", a.data(), dim));
@@ -735,6 +750,50 @@ void testPersistence() {
   fs::remove_all(dir);
 }
 
+// Everything in a response except how long it took.
+json answer(json r) { r.erase("took_us"); return r; }
+
+void testCompactionKeepsResults() {
+  std::string dir = tempDir("compact");
+  Config cfg;
+  cfg.name = "c"; cfg.dim = 96;
+  const std::vector<json> queries = {
+    {{"text", "ergonomic office chair with lumbar support"}, {"k", 10}, {"mode", "keyword"}, {"explain", true}},
+    {{"text", "wireless noise cancelling headphones"}, {"k", 10}, {"mode", "vector"}, {"exact", true}, {"explain", true}},
+    {{"text", "quiet mechanical keyboard"}, {"k", 10}, {"mode", "hybrid"}, {"alpha", 0.3}, {"exact", true}, {"explain", true}},
+    {{"text", "stainless steel water bottle"}, {"k", 20}, {"mode", "hybrid"}, {"exact", true}, {"filter", {{"in_stock", true}}}},
+    {{"text", "robot vacuum"}, {"k", 5}, {"mode", "keyword"}, {"filter", {{"price", {{"lte", 200}}}}}, {"explain", true}},
+    {{"text", "standing desk bamboo"}, {"k", 10}, {"mode", "hybrid"}, {"ef", 2000}},
+    {{"text", "4K monitor with USB-C"}, {"k", 10}, {"mode", "vector"}, {"ef", 2000}},
+  };
+  std::vector<json> before;
+  {
+    Collection c(cfg, dir);
+    json docs = json::array();
+    for (uint64_t i = 0; i < 900; ++i) docs.push_back(demo::product(i));
+    c.upsert(docs);
+    // Delete a third, and replace some of the rest with different text.
+    for (uint64_t i = 0; i < 900; i += 3) CHECK(c.remove((*c.get(demo::product(i)["id"]))["id"]));
+    json changed = json::array();
+    for (uint64_t i = 1; i < 900; i += 45) { json d = demo::product(i + 5000); d["id"] = demo::product(i)["id"]; changed.push_back(d); }
+    c.upsert(changed);
+    const json stats = c.stats();
+    CHECK(stats["count"] == 600 && stats["deleted"] == 320);
+    for (const json& q : queries) before.push_back(answer(c.search(q)));
+    CHECK(before[0]["hits"].size() == 10 && before[0]["hits"][0]["explain"]["keyword"]["documents"] == 600);
+    CHECK(c.compact() == 320);
+    CHECK(c.stats()["deleted"] == 0 && c.count() == 600);
+    // The same hits, scores and explanations, number for number.
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(c.search(queries[i])) == before[i]);
+  }
+  {
+    Collection c(cfg, dir);
+    CHECK(c.count() == 600 && c.stats()["deleted"] == 0);
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(c.search(queries[i])) == before[i]);
+  }
+  fs::remove_all(dir);
+}
+
 void testBenchAndRecallOnText() {
   Config cfg;
   cfg.name = "b"; cfg.dim = 128;
@@ -940,6 +999,7 @@ int main() {
     {"collections with client vectors only", testCollectionVectorsOnly},
     {"facets and the collection map", testFacetsAndMap},
     {"restart, snapshot, crash recovery and compaction", testPersistence},
+    {"compaction leaves every search result exactly as it was", testCompactionKeepsResults},
     {"benchmark and filtered search plans", testBenchAndRecallOnText},
     {"database of collections", testDatabase},
     {"HTTP API end to end", testHttp},

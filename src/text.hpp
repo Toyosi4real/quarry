@@ -34,7 +34,7 @@ class Bm25 {
  public:
   using Hit = std::pair<float, uint32_t>;  // (score, doc), larger score is better
 
-  void clear() { postings_.clear(); lengths_.clear(); totalLength_ = 0; withText_ = 0; }
+  void clear() { postings_.clear(); lengths_.clear(); gone_.clear(); goneIn_.clear(); totalLength_ = 0; withText_ = 0; }
 
   // Documents are numbered in the order they are added; pass an empty token
   // list for a document with no text.
@@ -50,6 +50,21 @@ class Bm25 {
       postings_[std::string(term)].push_back({doc, uint16_t(std::min<uint32_t>(n, 65535))});
   }
 
+  // Takes a deleted or replaced document out of the statistics, given the
+  // tokens it was added with. Its entries stay in the lists until the index is
+  // rebuilt, but it no longer counts towards how common a word is or how long
+  // an average text is, so scores are the same before and after compaction.
+  void remove(uint32_t doc, const std::vector<std::string>& tokens) {
+    if (doc >= lengths_.size() || (doc < gone_.size() && gone_[doc])) return;
+    if (gone_.size() <= doc) gone_.resize(size_t(doc) + 1, 0);
+    gone_[doc] = 1;
+    if (tokens.empty()) return;
+    totalLength_ -= lengths_[doc];
+    --withText_;
+    std::vector<std::string> terms = uniqueTerms(tokens);
+    for (const auto& term : terms) ++goneIn_[term];
+  }
+
   std::vector<Hit> search(const std::vector<std::string>& query, size_t k,
                           const std::vector<uint8_t>* allow) const {
     std::vector<Hit> out;
@@ -60,9 +75,11 @@ class Bm25 {
       auto it = postings_.find(term);
       if (it == postings_.end()) continue;
       const auto& list = it->second;
-      const double idf = termWeight(list.size());
+      const size_t df = documentsWith(term, list.size());
+      if (df == 0) continue;
+      const double idf = termWeight(df);
       for (const Posting& p : list) {
-        if (allow && !(*allow)[p.doc]) continue;
+        if ((allow && !(*allow)[p.doc]) || (p.doc < gone_.size() && gone_[p.doc])) continue;
         scores[p.doc] += float(idf * occurrenceWeight(p.tf, lengths_[p.doc], avg));
       }
     }
@@ -110,11 +127,11 @@ class Bm25 {
       auto it = postings_.find(term);
       if (it != postings_.end()) {
         const auto& list = it->second;
-        part.df = uint32_t(list.size());
-        part.idf = termWeight(list.size());
+        part.df = uint32_t(documentsWith(term, list.size()));
+        part.idf = part.df ? termWeight(part.df) : 0.0;
         // Documents are added in increasing order, so each list is sorted.
         auto at = std::lower_bound(list.begin(), list.end(), doc, [](const Posting& p, uint32_t d) { return p.doc < d; });
-        if (at != list.end() && at->doc == doc) {
+        if (at != list.end() && at->doc == doc && !(doc < gone_.size() && gone_[doc])) {
           part.tf = at->tf;
           part.tfWeight = occurrenceWeight(at->tf, e.length, e.averageLength);
           part.score = float(part.idf * part.tfWeight);
@@ -141,6 +158,12 @@ class Bm25 {
     terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
     return terms;
   }
+  // Documents containing the term, leaving out those since removed.
+  size_t documentsWith(const std::string& term, size_t listed) const {
+    if (goneIn_.empty()) return listed;
+    auto it = goneIn_.find(term);
+    return it == goneIn_.end() ? listed : listed - std::min<size_t>(listed, it->second);
+  }
   double averageLength() const { return double(totalLength_) / double(withText_); }
   double termWeight(size_t df) const {
     return std::log(1.0 + (double(withText_) - double(df) + 0.5) / (double(df) + 0.5));
@@ -152,6 +175,8 @@ class Bm25 {
   }
   std::unordered_map<std::string, std::vector<Posting>> postings_;
   std::vector<uint32_t> lengths_;
+  std::vector<uint8_t> gone_;                          // per document: removed
+  std::unordered_map<std::string, uint32_t> goneIn_;   // per term: removed documents that contain it
   uint64_t totalLength_ = 0;
   uint32_t withText_ = 0;
 };

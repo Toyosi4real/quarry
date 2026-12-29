@@ -662,7 +662,7 @@ class Collection {
 
   uint32_t addDoc(Doc&& d, const float* v, bool indexNow) {
     auto it = idmap_.find(d.id);
-    if (it != idmap_.end()) { live_[it->second] = 0; --liveCount_; ++dead_; }
+    if (it != idmap_.end()) { retire(it->second); }
     uint32_t iid = uint32_t(docs_.size());
     arena_.insert(arena_.end(), v, v + cfg_.dim);
     bm25_.add(iid, tokenize(d.text));
@@ -677,10 +677,17 @@ class Collection {
   void removeDoc(const std::string& id) {
     auto it = idmap_.find(id);
     if (it == idmap_.end()) return;
-    live_[it->second] = 0;
+    retire(it->second);
     idmap_.erase(it);
+  }
+
+  // Marks a stored document as deleted. It stays in the graph as a bridge
+  // until compaction, but stops counting towards keyword statistics at once.
+  void retire(uint32_t iid) {
+    live_[iid] = 0;
     --liveCount_;
     ++dead_;
+    bm25_.remove(iid, tokenize(docs_[iid].text));
   }
 
   void applyRecord(std::string_view payload, bool indexNow) {
