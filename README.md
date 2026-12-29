@@ -16,10 +16,11 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Keyword search** with BM25.
 - **Hybrid search**: both result lists merged by reciprocal rank fusion, with a weight you can slide between them.
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, combined with AND). A field that holds a list, such as tags, matches a value the list contains. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
+- **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
 - **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. The graph is saved as a snapshot so a restart does not rebuild it.
 - **Deletes and compaction**: deleted documents stop appearing immediately; compaction reclaims the space.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
-- **Console**: search with live filters, a 2D map of the collection, index statistics, the benchmark, and API examples. Light and dark themes; works on a phone.
+- **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a 2D map of the collection, index statistics, the benchmark, and API examples. Light and dark themes; works on a phone.
 
 ![Benchmark page: accuracy against query time at each effort setting](docs/benchmark.png)
 
@@ -72,6 +73,43 @@ A hit reports its fused score and where it ranked in each list:
  "meta": {"brand": "Marlowe", "price": 128.99, "in_stock": true}}
 ```
 
+### Why this result?
+
+Add `"explain": true` to a search and each hit carries the working behind its score. Nothing is computed for it unless you ask.
+
+```bash
+curl localhost:7700/api/collections/catalogue/search -d '{
+  "text": "quiet mechanical keyboard", "k": 1, "alpha": 0.7, "explain": true
+}'
+```
+
+```json
+{"id": "sku-007003", "score": 0.9815,
+ "explain": {
+   "summary": "ranked 1st by vector similarity, 5th by keywords",
+   "fusion": {"alpha": 0.7,
+     "vector":  {"rank": 1, "reciprocal": 1.0,    "weight": 0.7, "contribution": 0.7},
+     "keyword": {"rank": 5, "reciprocal": 0.9385, "weight": 0.3, "contribution": 0.2815}},
+   "vector": {"rank": 1, "similarity": 0.5853, "distance": 0.4147, "metric": "cosine", "candidates": 50},
+   "keyword": {"rank": 5, "score": 10.62, "matched_terms": 3, "candidates": 50,
+     "length": 21, "average_length": 25.16, "length_norm": 0.876, "documents": 12000,
+     "terms": [
+       {"term": "keyboard",   "tf": 1, "df": 1560, "idf": 2.040, "tf_weight": 1.073, "score": 2.19},
+       {"term": "mechanical", "tf": 1, "df": 192,  "idf": 4.133, "tf_weight": 1.073, "score": 4.43},
+       {"term": "quiet",      "tf": 1, "df": 288,  "idf": 3.728, "tf_weight": 1.073, "score": 4.00}]}}}
+```
+
+(Numbers shortened here.) Reading it:
+
+- **Score.** Each list gives a hit `61 / (60 + rank)`, so first place is worth 1 and a hit missing from a list gets 0. `alpha` weights the vector side and `1 - alpha` the keyword side. The two `contribution` values add up to `score`: 0.7 + 0.2815 = 0.9815.
+- **Keywords.** Each query word adds `idf * tf_weight`. `idf` is larger the fewer documents contain the word (`df` of `documents`). `tf_weight` grows with how often the word occurs in this text (`tf`) and shrinks for a text longer than average (`length_norm` above 1). The `score` values of the words add up to the keyword score. A query word the text does not contain is listed with `tf` 0.
+- **Vector.** The distance to the query, the similarity shown to people, and the hit's place among the candidates fetched. In hybrid mode only the place counts.
+- A hit found by one list only has a `null` rank in the other, and is still measured against it so you can see how far outside it fell.
+
+In vector mode the score is the similarity; in keyword mode it is the sum of the words. The response also gets a top-level `explain` with the plan and the reason for it, for example `"the filter keeps 300 of 12000 documents, within the 2000 an exact scan is used for, so the query was compared with each of them"`.
+
+In the console, every result has a "Why this result?" panel showing the same breakdown with the matched words marked in the text, and "Compare" puts any two results side by side.
+
 | Method and path | Purpose |
 |---|---|
 | `GET /api/meta` | Version, uptime, whether a key is needed |
@@ -79,7 +117,7 @@ A hit reports its fused score and where it ranked in each list:
 | `GET` `DELETE /api/collections/{name}` | Statistics, drop |
 | `POST /api/collections/{name}/docs` | Add or replace documents |
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch, delete one |
-| `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan) |
+| `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |
@@ -125,15 +163,15 @@ These are small collections that fit in memory on one machine; the numbers say n
 src/
   vecmath.hpp     distances
   hnsw.hpp        graph index: insert, search with a filter bitmap, save/load
-  text.hpp        tokeniser, BM25 index, built-in embedder
+  text.hpp        tokeniser, BM25 index and its per-word explanation, built-in embedder
   filter.hpp      metadata filter parsing and matching
   wal.hpp         checksummed write-ahead log
-  collection.hpp  ties the above together: query planning, fusion, snapshots, compaction
+  collection.hpp  ties the above together: query planning, fusion, explanations, snapshots, compaction
   db.hpp          collections on disk
   server.hpp      HTTP API and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
-tests/tests.cpp   2,292 checks, including the HTTP API end to end
+tests/tests.cpp   8,376 checks, including the HTTP API end to end
 ```
 
 On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start).
@@ -144,7 +182,7 @@ On disk, a collection is a folder holding `config.json`, `docs.log` (records of 
 ctest --test-dir build --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, log recovery from torn and corrupted tails, snapshot restore, compaction, facets, the collection map, and the HTTP API's status codes.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction, facets, the collection map, and the HTTP API's status codes.
 
 ## Limits
 
