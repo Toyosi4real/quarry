@@ -33,6 +33,7 @@ const state = {
   key: sessionStorage.getItem('quarry-key') || '',
   q: { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {} },
   facets: null, map: null, result: null, group: -1, hot: null, facetsFor: '', lastError: '',
+  open: new Set(), compare: [],
 };
 
 async function api(path, opts = {}) {
@@ -106,7 +107,7 @@ function filterJson() {
 }
 function requestBody() {
   const q = state.q;
-  const body = { text: q.text.trim(), mode: q.mode, k: q.k };
+  const body = { text: q.text.trim(), mode: q.mode, k: q.k, explain: true };
   if (q.mode !== 'keyword') body.ef = q.ef;
   if (q.mode === 'hybrid') body.alpha = q.alpha;
   const f = filterJson();
@@ -167,7 +168,7 @@ function viewSearch() {
       h('div', { class: 'query-row' }, h('div', { class: 'box' }, icon(['M21 21l-4.3-4.3', 'M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15z']), input), h('button', { class: 'primary', type: 'button', onclick: () => scheduleSearch(0) }, 'Search')),
       controls, examples,
       filterEls.length ? h('div', { class: 'filters' }, filterEls, anyFilter && h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
-    h('div', { id: 'status', class: 'status' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
+    h('div', { id: 'status', class: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
 
   const groups = (state.map && state.map.groups) || [];
   const side = h('aside', { class: 'side' },
@@ -182,9 +183,10 @@ function viewSearch() {
 }
 
 function paintResults() {
-  const status = $('#status'), hits = $('#hits'), req = $('#request');
+  const status = $('#status'), hits = $('#hits'), req = $('#request'), cmp = $('#compare');
   if (!status) return;
   const r = state.result;
+  cmp.replaceChildren();
   if (state.lastError) {
     status.replaceChildren(h('span', { class: 'error' }, state.lastError)); hits.replaceChildren(); req.replaceChildren(); drawMap(); return;
   }
@@ -193,7 +195,7 @@ function paintResults() {
     hits.replaceChildren(h('div', { class: 'card empty' }, h('b', {}, 'Type a query to search'), 'Hybrid mode blends two rankings: one by closeness of vectors, one by exact keywords.'));
     req.replaceChildren(); drawMap(); return;
   }
-  const planText = { graph: 'graph search', exact: 'exact scan of filtered documents', keyword: 'keyword index', none: 'nothing to search' }[r.plan] || r.plan;
+  const planText = planName(r.plan);
   status.replaceChildren(h('b', {}, `${r.hits.length} result${r.hits.length === 1 ? '' : 's'}`),
     h('span', {}, r.matched < r.total ? `from ${int(r.matched)} of ${int(r.total)} that pass the filters` : `from ${int(r.total)} documents`),
     h('span', { class: 'pill plain', title: 'How the engine answered this query' }, planText), h('span', { class: 'pill mono' }, micros(r.took_us)));
@@ -202,26 +204,165 @@ function paintResults() {
   } else {
     const sig = r.hits.map((x) => x.id).join('|'), fresh = sig !== paintResults.last;
     paintResults.last = sig;
+    // Panels and the comparison follow a result while it stays on the page.
+    const present = new Set(r.hits.map((x) => x.id));
+    for (const id of [...state.open]) if (!present.has(id)) state.open.delete(id);
+    state.compare = state.compare.filter((id) => present.has(id));
+    const toggle = (i, kind, change) => () => { change(); paintResults(); const b = document.querySelector(`[data-${kind}="${i}"]`); if (b) b.focus(); };
+    const picked = state.compare.map((id) => r.hits.findIndex((x) => x.id === id));
+    if (picked.length) cmp.replaceChildren(compareCard(r, picked, toggle));
     hits.replaceChildren(...r.hits.map((hit, i) => {
-      const v = hit.vector, k = hit.keyword;
-      const vw = v ? Math.max(6, 100 - (v.rank - 1) * 2) : 0, kw = k ? Math.max(6, 100 - (k.rank - 1) * 2) : 0;
+      const v = hit.vector, k = hit.keyword, e = hit.explain, f = e && e.fusion;
+      const vw = f ? f.vector.contribution : 0, kw = f ? f.keyword.contribution : 0;
       const tot = (vw + kw) || 1;
-      return h('article', { class: `card hit${fresh ? ' fresh' : ''}`, style: `animation-delay:${Math.min(i, 12) * 18}ms`, onmouseenter: () => { state.hot = hit.id; drawMap(); }, onmouseleave: () => { state.hot = null; drawMap(); } },
+      const open = !!e && state.open.has(hit.id), comparing = state.compare.includes(hit.id);
+      const words = open && e.keyword ? new Map(e.keyword.terms.filter((t) => t.tf > 0).map((t) => [t.term, t.score])) : null;
+      return h('article', { class: `card hit${fresh ? ' fresh' : ''}${open ? ' open' : ''}${comparing ? ' picked' : ''}`, style: `animation-delay:${Math.min(i, 12) * 18}ms`, onmouseenter: () => { state.hot = hit.id; drawMap(); }, onmouseleave: () => { state.hot = null; drawMap(); } },
         h('div', { class: 'n' }, String(i + 1).padStart(2, '0')),
         h('div', {},
-          h('div', { class: 'text' }, hit.text || h('span', { class: 'muted' }, '(no text stored)')),
+          h('div', { class: 'text' }, hit.text ? (words && words.size ? markWords(hit.text, words) : hit.text) : h('span', { class: 'muted' }, '(no text stored)')),
           h('div', { class: 'meta' }, Object.entries(hit.meta || {}).map(([key, val]) => h('span', { class: 'tag' }, `${label(key)} `, h('b', {}, shown(key, val))))),
           h('div', { class: 'why' },
-            r.mode === 'hybrid' && h('span', { class: 'bar', title: 'Share of this result\'s score from each ranking' }, h('i', { class: 'v', style: `width:${100 * vw / tot}%` }), h('i', { class: 'k', style: `width:${100 * kw / tot}%` })),
+            f && h('span', { class: 'bar', title: `Share of this result's score from each ranking: ${Math.round(100 * vw / tot)}% vector, ${Math.round(100 * kw / tot)}% keyword` }, h('i', { class: 'v', style: `width:${100 * vw / tot}%` }), h('i', { class: 'k', style: `width:${100 * kw / tot}%` })),
             v ? h('span', { class: 'pill vec' }, `Vector #${v.rank} · ${v.similarity.toFixed(3)}`) : r.mode === 'hybrid' && h('span', { class: 'muted' }, 'not in vector top list'),
             k ? h('span', { class: 'pill kw' }, `Keyword #${k.rank} · ${k.score.toFixed(2)}`) : r.mode === 'hybrid' && h('span', { class: 'muted' }, 'no keyword match'),
-            h('span', { class: 'id' }, hit.id))));
+            h('span', { class: 'id' }, hit.id)),
+          e && h('div', { class: 'acts' },
+            h('button', { type: 'button', class: `link${open ? ' on' : ''}`, 'data-why': i, 'aria-expanded': String(open), 'aria-controls': `why-${i}`,
+              onclick: toggle(i, 'why', () => { if (open) state.open.delete(hit.id); else state.open.add(hit.id); }) },
+              icon(['M6 9l6 6 6-6']), open ? 'Hide explanation' : 'Why this result?'),
+            r.hits.length > 1 && h('button', { type: 'button', class: `link${comparing ? ' on' : ''}`, 'data-cmp': i, 'aria-pressed': String(comparing), title: 'Put two results side by side',
+              onclick: toggle(i, 'cmp', () => { state.compare = comparing ? state.compare.filter((id) => id !== hit.id) : [...state.compare, hit.id].slice(-2); }) },
+              icon(['M8 4v16', 'M16 4v16', 'M4 8h4', 'M16 16h4']), comparing ? 'Comparing' : 'Compare')),
+          open && explainPanel(r, hit, i)));
     }));
   }
   const c = currentStats();
   const curl = `curl -s ${location.origin}/api/collections/${c ? c.name : ''}/search \\\n  -H 'Content-Type: application/json'${state.key ? " \\\n  -H 'Authorization: Bearer <key>'" : ''} \\\n  -d '${JSON.stringify(requestBody()).replace(/'/g, "'\\''")}'`;
   req.replaceChildren(h('details', {}, h('summary', {}, 'Show this search as an API request'), h('pre', {}, curl)));
   drawMap();
+}
+
+// ---------- why this result ----------
+const planName = (plan) => ({ graph: 'graph search', exact: 'exact scan of filtered documents', keyword: 'keyword index', none: 'nothing to search' }[plan] || plan);
+const ordinal = (n) => { const t = n % 100, o = n % 10; return `${n}${t >= 11 && t <= 13 ? 'th' : o === 1 ? 'st' : o === 2 ? 'nd' : o === 3 ? 'rd' : 'th'}`; };
+const sentence = (t) => `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
+const share = (x, of) => `${Math.max(0, Math.min(100, 100 * x / (of || 1))).toFixed(1)}%`;
+// Splits text the way the engine does, so the words marked are the words scored.
+function markWords(text, words) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(/[0-9A-Za-z\u0080-\uffff]+/g)) {
+    const term = m[0].replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+    if (!words.has(term)) continue;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(h('mark', { title: `"${term}" adds ${words.get(term).toFixed(2)} to the keyword score` }, m[0]));
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+const meter = (cls, fraction) => h('span', { class: 'meter' }, h('i', { class: cls, style: `width:${share(fraction, 1)}` }));
+
+function explainPanel(r, hit, i) {
+  const e = hit.explain, f = e.fusion, v = e.vector, k = e.keyword, x = r.explain || {};
+  const tot = f ? (f.vector.contribution + f.keyword.contribution) || 1 : 1;
+  const part = (name, cls, p) => h('div', { class: `sum-row ${cls}` },
+    h('span', { class: 'who' }, h('i', { class: 'dot' }), name),
+    h('span', { class: `how${p.rank ? ' mono' : ''}` }, p.rank ? [`61 ÷ (60 + ${p.rank}) = ${p.reciprocal.toFixed(3)}`, h('span', { class: 'x' }, ` × ${p.weight.toFixed(2)}`)] : 'Not in this list, so it adds nothing.'),
+    meter(cls, p.contribution),
+    h('b', { class: 'mono', title: String(p.contribution) }, p.contribution.toFixed(4)));
+  const sum = f && h('div', { class: 'sum' },
+    h('div', { class: 'section-title' }, 'How the score adds up'),
+    part('Vector rank', 'v', f.vector), part('Keyword rank', 'k', f.keyword),
+    h('div', { class: 'sum-row total' },
+      h('span', { class: 'who' }, 'Score'),
+      h('span', { class: 'how muted' }, `${Math.round(100 * f.vector.contribution / tot)}% from vectors, ${Math.round(100 * f.keyword.contribution / tot)}% from keywords`),
+      h('span', { class: 'meter' }, h('i', { class: 'v', style: `width:${share(f.vector.contribution, 1)}` }), h('i', { class: 'k', style: `width:${share(f.keyword.contribution, 1)}` })),
+      h('b', { class: 'mono', title: String(hit.score) }, hit.score.toFixed(4))),
+    h('p', { class: 'muted small' }, `Each ranking gives 61 ÷ (60 + rank), so first place is worth 1. The balance weights the two: ${f.vector.weight.toFixed(2)} for vectors, ${f.keyword.weight.toFixed(2)} for keywords.`));
+
+  const how = x.plan === 'exact' ? 'exact scan' : 'graph search';
+  const vec = v && h('section', { class: 'ex-box' },
+    h('div', { class: 'ex-head' }, h('span', { class: 'pill vec' }, 'Vector'), h('b', { class: 'mono' }, v.similarity.toFixed(4)), h('span', { class: 'muted small' }, `${v.metric} similarity`)),
+    v.metric === 'cosine' && meter('v', v.similarity),
+    h('p', {}, v.rank ? [h('b', {}, ordinal(v.rank)), ` closest of the ${int(v.candidates)} candidates the ${how} returned.`] : `Not among the ${int(v.candidates)} closest the ${how} returned.`),
+    h('p', { class: 'muted small' }, `Distance from the query ${v.distance.toFixed(4)}. ${f ? 'Only the position counts towards the score, not the distance itself.' : 'In vector mode this similarity is the score.'}`));
+
+  const top = k ? Math.max(...k.terms.map((t) => t.score), 1e-9) : 1;
+  const kw = k && h('section', { class: 'ex-box' },
+    h('div', { class: 'ex-head' }, h('span', { class: 'pill kw' }, 'Keywords'), h('b', { class: 'mono' }, k.score.toFixed(2)), h('span', { class: 'muted small' }, k.rank ? `BM25 · ${ordinal(k.rank)} of ${int(k.candidates)}` : k.matched_terms ? `BM25 · outside the top ${int(k.candidates)}` : 'BM25'),
+      h('span', { class: 'muted small count' }, `${k.matched_terms} of ${k.terms.length} query words found`)),
+    h('div', { class: 'terms' }, k.terms.slice().sort((a, b) => b.score - a.score || (a.term < b.term ? -1 : 1)).map((t) => h('div', { class: `term${t.tf ? '' : ' miss'}` },
+      h('span', { class: 'qword mono' }, t.term),
+      h('span', { class: 'muted small' }, t.tf ? `${t.tf}× here · in ${int(t.df)} of ${int(k.documents)} documents` : t.df ? `not in this document · in ${int(t.df)} others` : 'in no document'),
+      t.tf ? meter('k', t.score / top) : h('span', { class: 'meter' }),
+      h('b', { class: 'mono', title: t.tf ? `rarity weight ${t.idf.toFixed(3)} × occurrence weight ${t.tf_weight.toFixed(3)}` : null }, t.tf ? `+${t.score.toFixed(2)}` : '0')))),
+    h('p', { class: 'muted small' }, k.matched_terms
+      ? `A word counts for more the fewer documents contain it. This text has ${int(k.length)} words against an average of ${k.average_length.toFixed(1)}, which ${k.length_norm < 1 ? 'raises' : k.length_norm > 1 ? 'lowers' : 'leaves'} each word's weight (length factor ${k.length_norm.toFixed(2)}).${f ? ' Only the position counts towards the score.' : ' The sum is the score.'}`
+      : 'None of the query words appear in this text exactly. Vector search still finds it through shared letters and word pieces.'));
+
+  return h('div', { class: 'explain', id: `why-${i}` },
+    h('p', { class: 'ex-lead' }, sentence(e.summary)),
+    sum,
+    h('div', { class: 'ex-cols' }, vec, kw),
+    x.reason && h('p', { class: 'ex-plan muted small' }, h('span', { class: 'pill plain' }, planName(x.plan)), sentence(x.reason)));
+}
+
+// Two results side by side: every number that ranked them, and which way it leans.
+function compareCard(r, picked, toggle) {
+  const [a, b] = picked.map((i) => r.hits[i]);
+  const clear = h('button', { type: 'button', class: 'ghost', onclick: () => { state.compare = []; paintResults(); } }, 'Clear');
+  const head = (hit, i) => h('th', { scope: 'col' }, h('span', { class: 'n mono' }, `#${i + 1}`), h('span', { class: 'clip' }, hit.text || hit.id));
+  if (!b) {
+    return h('section', { class: 'card compare' }, h('div', { class: 'card-head' }, h('h2', {}, 'Compare two results'), clear),
+      h('p', { class: 'cmp-hint muted' }, `Result ${picked[0] + 1} is selected. Choose Compare on one more to see them side by side.`));
+  }
+  const ea = a.explain, eb = b.explain, hybrid = !!ea.fusion;
+  const rows = [];
+  // kind: 'high' when the larger number is better, 'low' when the smaller is, null when neither.
+  const row = (name, va, vb, fmt, kind, cls) => {
+    const na = va == null ? null : va, nb = vb == null ? null : vb;
+    const better = kind && na !== nb ? ((na == null ? false : nb == null ? true : kind === 'high' ? na > nb : na < nb) ? 0 : 1) : -1;
+    const max = Math.max(Math.abs(na || 0), Math.abs(nb || 0)) || 1;
+    const cell = (val, mine) => h('td', { class: `num${better === mine ? ' win' : ''}` }, h('span', { class: 'mono' }, val == null ? '–' : fmt(val)),
+      kind === 'high' && h('span', { class: 'meter' }, h('i', { class: cls || 'a', style: `width:${share(Math.abs(val || 0), max)}` })));
+    rows.push(h('tr', {}, h('th', { scope: 'row' }, name), cell(na, 0), cell(nb, 1)));
+  };
+  const group = (name) => rows.push(h('tr', { class: 'group' }, h('th', { colspan: 3, scope: 'colgroup' }, name)));
+  const f4 = (n) => n.toFixed(4), f2 = (n) => n.toFixed(2);
+  row('Score', a.score, b.score, f4, 'high', 'a');
+  if (ea.vector) {
+    group('Vector');
+    row('Rank', ea.vector.rank, eb.vector.rank, ordinal, 'low');
+    row('Similarity', ea.vector.similarity, eb.vector.similarity, f4, 'high', 'v');
+    if (hybrid) row('Adds to score', ea.fusion.vector.contribution, eb.fusion.vector.contribution, f4, 'high', 'v');
+  }
+  if (ea.keyword) {
+    group('Keywords');
+    row('Rank', ea.keyword.rank, eb.keyword.rank, ordinal, 'low');
+    row('BM25 score', ea.keyword.score, eb.keyword.score, f2, 'high', 'k');
+    if (hybrid) row('Adds to score', ea.fusion.keyword.contribution, eb.fusion.keyword.contribution, f4, 'high', 'k');
+    ea.keyword.terms.forEach((t, j) => { const u = eb.keyword.terms[j]; if (t.df) row(h('span', { class: 'qword mono' }, t.term), t.score, u.score, (n) => n ? `+${n.toFixed(2)}` : '0', 'high', 'k'); });
+    row('Words in text', ea.keyword.length, eb.keyword.length, int, null);
+  }
+  const lead = a.score >= b.score ? [a, b, picked[0], picked[1]] : [b, a, picked[1], picked[0]];
+  const [w, l, wi, li] = lead, gap = w.score - l.score;
+  const reasons = [];
+  if (hybrid) {
+    const dv = w.explain.fusion.vector.contribution - l.explain.fusion.vector.contribution, dk = w.explain.fusion.keyword.contribution - l.explain.fusion.keyword.contribution;
+    const rank = (hit, side) => hit.explain[side].rank ? ordinal(hit.explain[side].rank) : 'unranked';
+    const say = (d, side, name) => `${d >= 0 ? 'gains' : 'gives back'} ${Math.abs(d).toFixed(4)} on ${name} (${rank(w, side)} against ${rank(l, side)})`;
+    if (dv !== 0) reasons.push(say(dv, 'vector', 'vectors'));
+    if (dk !== 0) reasons.push(say(dk, 'keyword', 'keywords'));
+  }
+  const verdict = gap === 0 ? `Results ${wi + 1} and ${li + 1} have the same score.`
+    : `Result ${wi + 1} scores ${gap.toFixed(4)} higher than result ${li + 1}${reasons.length ? `: it ${reasons.join(' and ')}` : r.mode === 'vector' ? ': its vector is closer to the query' : ': its words carry more weight for this query'}.`;
+  return h('section', { class: 'card compare' },
+    h('div', { class: 'card-head' }, h('h2', {}, 'Compare two results'), clear),
+    h('p', { class: 'cmp-lead' }, verdict),
+    h('div', { class: 'cmp-scroll' }, h('table', { class: 'cmp' },
+      h('thead', {}, h('tr', {}, h('th', {}), head(a, picked[0]), head(b, picked[1]))), h('tbody', {}, rows))));
 }
 
 // ---------- vector map ----------
@@ -424,7 +565,7 @@ function viewApi() {
     h('p', { class: 'lead' }, 'Everything the console does goes through this HTTP API. Requests and responses are JSON.'),
     block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
     block('POST', '/api/collections/{name}/docs', 'Add or replace up to 10,000 documents. A document has an id, and text, a vector, or both. The batch is checked first: one bad document rejects all of it.', `curl -s ${o}/api/collections/${name}/docs${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"docs":[{"id":"a1","text":"Refund policy for annual plans","meta":{"team":"billing","year":2026}}]}'`),
-    block('POST', '/api/collections/{name}/search', 'Search by text, by vector, or both. "mode" is hybrid, vector, keyword or auto. Filters accept a value, or lt, lte, gt, gte, ne and in.', `curl -s ${o}/api/collections/${name}/search${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"refund annual plan","k":5,"mode":"hybrid","filter":{"team":"billing","year":{"gte":2025}}}'`),
+    block('POST', '/api/collections/{name}/search', 'Search by text, by vector, or both. "mode" is hybrid, vector, keyword or auto. Filters accept a value, or lt, lte, gt, gte, ne and in. With "explain": true every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, and the two parts that add up to its score.', `curl -s ${o}/api/collections/${name}/search${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"refund annual plan","k":5,"mode":"hybrid","explain":true,"filter":{"team":"billing","year":{"gte":2025}}}'`),
     block('GET', '/api/collections/{name}/docs/{id}', 'Fetch one document.', `curl -s ${o}/api/collections/${name}/docs/a1${auth}`),
     block('DELETE', '/api/collections/{name}/docs/{id}', 'Delete one document. Space is reclaimed by the next compaction.', `curl -s -X DELETE ${o}/api/collections/${name}/docs/a1${auth}`),
     block('POST', '/api/collections/{name}/bench', 'Measure accuracy and speed of the graph against an exact scan on this collection.', `curl -s ${o}/api/collections/${name}/bench${auth} \\\n  -H 'Content-Type: application/json' -d '{"queries":200,"k":10,"efs":[16,64,256]}'`),

@@ -297,13 +297,13 @@ class Collection {
     if (useVector) out["ef"] = ef;
     if (explain) {
       const std::string kept = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
-      const std::string limit = "the " + std::to_string(exactLimit) + " at which every survivor is compared";
+      const std::string limit = "the " + std::to_string(exactLimit) + " an exact scan is used for";
       std::string reason;
       if (matched == 0) reason = "no document passes the filter, so nothing was searched";
       else if (plan == "keyword") reason = filter.empty() ? "keyword mode reads the word index only"
                                                           : "keyword mode reads the word index only; " + kept;
       else if (plan == "exact" && wantExact) reason = "'exact' was set, so the query was compared with every document" + std::string(filter.empty() ? "" : " that passes the filter");
-      else if (plan == "exact") reason = kept + ", no more than " + limit + ", so the query was compared with each of them";
+      else if (plan == "exact") reason = kept + ", within " + limit + ", so the query was compared with each of them";
       else if (!filter.empty()) reason = kept + ", more than " + limit + ", so the filter was applied inside the graph search";
       else reason = "no filter, so the graph was searched at effort " + std::to_string(ef);
       json x = {{"plan", plan}, {"reason", reason}, {"filtered", !filter.empty()}, {"matched", matched},

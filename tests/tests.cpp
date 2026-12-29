@@ -529,7 +529,7 @@ void testExplain() {
   r = c.search({{"text", "headphones"}, {"filter", {{"category", "headphones"}}}, {"explain", true}});
   CHECK(r["plan"] == "exact" && r["explain"]["plan"] == "exact" && r["explain"]["filtered"] == true);
   CHECK(r["explain"]["matched"] == 300 && r["explain"]["total"] == 3000 && r["explain"]["exact_limit"] == 2000);
-  CHECK(r["explain"]["reason"].get<std::string>().find("the filter keeps 300 of 3000 documents, no more than") == 0);
+  CHECK(r["explain"]["reason"].get<std::string>().find("the filter keeps 300 of 3000 documents, within the 2000 an exact scan is used for") == 0);
   for (auto& h : r["hits"])
     CHECK(h["explain"]["fusion"]["vector"]["contribution"].get<double>() + h["explain"]["fusion"]["keyword"]["contribution"].get<double>() == h["score"].get<double>());
   r = c.search({{"text", "headphones"}, {"filter", {{"price", {{"gt", 0}}}}}, {"explain", true}});
