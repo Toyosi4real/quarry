@@ -1,5 +1,7 @@
 // Tests for every layer, from distance functions to the HTTP API.
 // No framework: each test is a function, CHECK records failures and carries on.
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -1330,6 +1332,278 @@ void testAudit() {
   fs::remove_all(dir);
 }
 
+// Flips one byte of a file in place.
+void flipByte(const std::string& path, std::uintmax_t at) {
+  std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+  f.seekg(std::streamoff(at));
+  char c = 0;
+  f.get(c);
+  f.seekp(std::streamoff(at));
+  f.put(char(c ^ 0x5a));
+}
+
+std::string checkStatus(const json& report, const std::string& name) {
+  for (const json& c : report["checks"]) if (c["name"] == name) return c["status"];
+  return "missing";
+}
+
+void testVerify() {
+  const std::string root = tempDir("verify"), dir = root + "/v";
+  Config cfg;
+  cfg.name = "v"; cfg.dim = 64;
+  {
+    Database db(root);
+    auto held = db.create(cfg);
+    Collection& c = *held;
+    json docs = json::array();
+    for (uint64_t i = 0; i < 400; ++i) docs.push_back(demo::product(i));
+    c.upsert(docs);
+    for (uint64_t i = 0; i < 400; i += 7) c.remove(demo::product(i)["id"]);
+    json r = c.verify();
+    CHECK(r["status"] == "ok" && r["ok"] == true && r["checks"].size() == 7 && r["took_ms"].get<double>() >= 0);
+    for (const json& check : r["checks"]) CHECK(check["status"] == "ok" && !check["detail"].get<std::string>().empty());
+    CHECK(checkStatus(r, "Graph file") == "ok");   // none saved yet is not a fault
+    CHECK(c.snapshot());
+    r = c.verify();
+    CHECK(r["status"] == "ok" && checkStatus(r, "Graph file") == "ok");
+    const json stats = c.stats();
+    CHECK(stats["graph_nodes"] == 400 && stats["deleted"] == 58 && stats["graph_file_bytes"].get<uint64_t>() == fs::file_size(dir + "/graph.snap"));
+    CHECK(stats["disk_bytes"].get<uint64_t>() == fs::file_size(dir + "/docs.log") + fs::file_size(dir + "/graph.snap") + fs::file_size(dir + "/config.json"));
+
+    // One changed byte in the middle of the log is found, and nothing else is blamed.
+    const auto logSize = fs::file_size(dir + "/docs.log");
+    flipByte(dir + "/docs.log", logSize / 2);
+    r = c.verify();
+    CHECK(r["status"] == "fail" && r["ok"] == false && checkStatus(r, "Log file") == "fail");
+    CHECK(checkStatus(r, "Documents") == "ok" && checkStatus(r, "Graph") == "ok" && checkStatus(r, "Graph file") == "ok");
+    flipByte(dir + "/docs.log", logSize / 2);
+    CHECK(c.verify()["status"] == "ok");
+    // A log that lost its tail.
+    fs::resize_file(dir + "/docs.log", logSize - 11);
+    r = c.verify();
+    CHECK(r["status"] == "fail" && checkStatus(r, "Log file") == "fail");
+    // The same for the saved graph.
+    c.compact();   // rewrites the log, so the files are whole again
+    CHECK(c.verify()["status"] == "ok" && c.stats()["graph_nodes"] == 342);
+    flipByte(dir + "/graph.snap", fs::file_size(dir + "/graph.snap") - 9);
+    r = c.verify();
+    CHECK(r["status"] == "fail" && checkStatus(r, "Graph file") == "fail" && checkStatus(r, "Log file") == "ok");
+    CHECK(c.snapshot() && c.verify()["status"] == "ok");
+    { std::ofstream f(dir + "/config.json", std::ios::trunc); f << "{\"name\": \"other\"}"; }
+    r = c.verify();
+    CHECK(r["status"] == "fail" && checkStatus(r, "Settings file") == "fail");
+    // Checking changes nothing.
+    CHECK(c.count() == 342 && c.search({{"text", "office chair"}, {"k", 3}})["hits"].size() == 3);
+  }
+  Config mem;
+  mem.name = "m"; mem.dim = 32;
+  Collection inMemory(mem, "");
+  CHECK(inMemory.verify()["status"] == "ok");   // empty
+  inMemory.upsert(sampleDocs());
+  json r = inMemory.verify();
+  CHECK(r["status"] == "ok" && r["checks"].size() == 5 && checkStatus(r, "Files") == "ok");
+
+  // The graph walk on its own: every node of a freshly built graph is reached.
+  const size_t n = 300, dim = 16;
+  std::vector<float> arena = randomVectors(n, dim, 9, true);
+  Hnsw g(dim, Metric::Cosine, 8, 100, &arena);
+  CHECK(g.check().ok && g.check().reachable == 0);
+  for (uint32_t i = 0; i < n; ++i) g.insert(i);
+  const Hnsw::Health h = g.check();
+  CHECK(h.ok && h.problem.empty() && h.reachable == n && h.links >= n);
+  fs::remove_all(root);
+}
+
+void testSnapshots() {
+  // Names that could reach outside the snapshots folder are never accepted.
+  for (const char* bad : {"", ".", "..", "../x", "..\\x", "a/b", "/etc/passwd", "a..b", "x.y", "~", "UPPER", "a b", "a%2fb", "caf\xc3\xa9", "a\nb"})
+    CHECK(!validSnapshotName(bad));
+  CHECK(!validSnapshotName(std::string("a\0b", 3)) && !validSnapshotName(std::string(81, 'a')));
+  CHECK(validSnapshotName("catalogue-20261229-101500") && validSnapshotName(std::string(80, 'a')) && validSnapshotName("a_b-1"));
+
+  std::string dir = tempDir("snap");
+  const std::string outside = dir + "-outside";
+  fs::remove_all(outside);
+  const std::vector<json> queries = {
+    {{"text", "ergonomic office chair with lumbar support"}, {"k", 10}, {"explain", true}},
+    {{"text", "wireless noise cancelling headphones"}, {"k", 10}, {"mode", "vector"}, {"ef", 32}, {"explain", true}},
+    {{"text", "quiet mechanical keyboard"}, {"k", 10}, {"mode", "keyword"}, {"explain", true}},
+    {{"text", "stainless steel water bottle"}, {"k", 20}, {"mode", "hybrid"}, {"alpha", 0.8}, {"filter", {{"in_stock", true}}}},
+    {{"text", "robot vacuum"}, {"k", 5}, {"exact", true}},
+  };
+  std::vector<json> atSnapshot;
+  {
+    Database db(dir);
+    Admin admin(dir);
+    Config cfg;
+    cfg.name = "shop"; cfg.dim = 96; cfg.M = 12;
+    auto shop = db.create(cfg);
+    json docs = json::array();
+    for (uint64_t i = 0; i < 800; ++i) docs.push_back(demo::product(i));
+    shop->upsert(docs);
+    for (uint64_t i = 0; i < 800; i += 9) shop->remove(demo::product(i)["id"]);   // deleted entries travel with the snapshot
+    for (const json& q : queries) atSnapshot.push_back(answer(shop->search(q)));
+
+    CHECK(admin.snapshots.available() && admin.snapshots.list().empty());
+    // Searches keep being answered while the snapshot is written.
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> answered{0}, wrong{0};
+    std::thread searcher([&] {
+      while (!stop) { if (answer(shop->search(queries[0])) != atSnapshot[0]) ++wrong; ++answered; }
+    });
+    const size_t beforeSnap = answered;
+    json made = admin.snapshots.create(*shop, "before-sale");
+    stop = true;
+    searcher.join();
+    CHECK(wrong == 0 && answered > beforeSnap);
+    CHECK(made["name"] == "before-sale" && made["collection"] == "shop" && made["documents"] == 711 && made["deleted"] == 89);
+    CHECK(made["bytes"].get<uint64_t>() > fs::file_size(dir + "/shop/docs.log") && made["created"].get<long long>() > 1600000000000LL);
+    const std::string folder = dir + "/.quarry/snapshots/before-sale";
+    CHECK(fs::exists(folder + "/manifest.json") && fs::exists(folder + "/docs.log") && fs::exists(folder + "/graph.snap") && fs::exists(folder + "/config.json"));
+    CHECK(fs::file_size(folder + "/docs.log") == fs::file_size(dir + "/shop/docs.log"));
+    CHECK_THROWS(admin.snapshots.create(*shop, "before-sale"));   // taken
+    json unnamed = admin.snapshots.create(*shop, "");
+    CHECK(unnamed["name"].get<std::string>().rfind("shop-20", 0) == 0 && validSnapshotName(unnamed["name"]));
+    CHECK(admin.snapshots.list().size() == 2);
+
+    // Unsafe names are refused by every operation, and nothing is written outside.
+    for (const char* bad : {"..", "../../" , "../shop", "a/b", ".", "/tmp/x", "x/../../y"}) {
+      CHECK_THROWS(admin.snapshots.create(*shop, bad));
+      CHECK_THROWS(admin.snapshots.restore(db, bad, "copy"));
+      CHECK_THROWS(admin.snapshots.restore(db, "before-sale", bad));
+      CHECK_THROWS(admin.snapshots.remove(bad));
+    }
+    CHECK_THROWS(admin.snapshots.create(*shop, "../../../" + fs::path(outside).filename().string()));
+    CHECK(!fs::exists(outside) && admin.snapshots.list().size() == 2 && db.list().size() == 1);
+    CHECK(fs::exists(dir + "/shop/docs.log") && fs::exists(dir + "/.quarry/keys.json") == false);
+
+    // The collection moves on after the snapshot.
+    json later = json::array();
+    for (uint64_t i = 2000; i < 2100; ++i) later.push_back(demo::product(i));
+    shop->upsert(later);
+    for (uint64_t i = 1; i < 800; i += 4) shop->remove(demo::product(i)["id"]);
+    shop->compact();
+    CHECK(answer(shop->search(queries[0])) != atSnapshot[0]);
+
+    // Restoring gives back exactly what was there: same hits, scores and
+    // explanations, through the graph as well as by exact scan.
+    CHECK_THROWS(admin.snapshots.restore(db, "before-sale", "shop"));       // would overwrite
+    CHECK_THROWS(admin.snapshots.restore(db, "no-such-snapshot", "copy"));
+    auto copy = admin.snapshots.restore(db, "before-sale", "shop-restored");
+    CHECK(copy->config().name == "shop-restored" && copy->config().dim == 96 && copy->config().M == 12);
+    CHECK(copy->count() == 711 && copy->stats()["deleted"] == 89 && copy->loadedFromSnapshot());
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(copy->search(queries[i])) == atSnapshot[i]);
+    CHECK(copy->verify()["status"] == "ok" && db.find("shop-restored") == copy);
+    CHECK_THROWS(admin.snapshots.restore(db, "before-sale", "shop-restored"));
+    // The copy is its own collection: writing to it leaves the snapshot alone.
+    copy->upsert(json::array({demo::product(5000)}));
+    CHECK(copy->count() == 712);
+    auto again = admin.snapshots.restore(db, "before-sale", "second");
+    CHECK(again->count() == 711);
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(again->search(queries[i])) == atSnapshot[i]);
+    CHECK(!fs::exists(dir + "/.quarry/snapshots/.staging/second"));
+
+    // A snapshot whose files no longer match its manifest is refused whole.
+    flipByte(folder + "/docs.log", fs::file_size(folder + "/docs.log") / 3);
+    CHECK_THROWS(admin.snapshots.restore(db, "before-sale", "from-damaged"));
+    CHECK(!db.find("from-damaged") && !fs::exists(dir + "/from-damaged"));
+    flipByte(folder + "/docs.log", fs::file_size(folder + "/docs.log") / 3);
+
+    CHECK(!admin.snapshots.remove("no-such-snapshot"));
+    auto gone = admin.snapshots.remove(unnamed["name"]);
+    CHECK(gone && (*gone)["collection"] == "shop" && admin.snapshots.list().size() == 1 && !fs::exists(dir + "/.quarry/snapshots/" + unnamed["name"].get<std::string>()));
+  }
+  {
+    // After a restart: the snapshot is still listed, the restored collections
+    // load like any other, and the snapshot folder is not taken for one.
+    Database db(dir);
+    Admin admin(dir);
+    CHECK(db.skipped().empty() && db.list().size() == 3);
+    CHECK(admin.snapshots.list().size() == 1 && admin.snapshots.list()[0]["name"] == "before-sale" && admin.snapshots.list()[0]["documents"] == 711);
+    auto second = db.get("second");
+    CHECK(second->count() == 711);
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(second->search(queries[i])) == atSnapshot[i]);
+    // A snapshot of the restored copy restores to the same answers again.
+    admin.snapshots.create(*second, "second-generation");
+    auto third = admin.snapshots.restore(db, "second-generation", "third");
+    for (size_t i = 0; i < queries.size(); ++i) CHECK(answer(third->search(queries[i])) == atSnapshot[i]);
+
+    // The same over HTTP, including the names a URL could smuggle in.
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    auto r = cli.Get("/api/admin/snapshots");
+    CHECK(r && r->status == 200 && json::parse(r->body)["snapshots"].size() == 2 && json::parse(r->body)["available"] == true);
+    r = post("/api/admin/snapshots", {{"collection", "third"}, {"name", "over-http"}});
+    CHECK(r && r->status == 201 && json::parse(r->body)["documents"] == 711 && json::parse(r->body)["name"] == "over-http");
+    r = post("/api/admin/snapshots", {{"collection", "third"}, {"name", "over-http"}});
+    CHECK(r && r->status == 409);
+    r = post("/api/admin/snapshots", {{"collection", "nothing"}});
+    CHECK(r && r->status == 404);
+    r = post("/api/admin/snapshots", json::object());
+    CHECK(r && r->status == 400);
+    for (const char* bad : {"..", "../escape", "a/b", "x.y", "Bad"}) {
+      r = post("/api/admin/snapshots", {{"collection", "third"}, {"name", bad}});
+      CHECK(r && r->status == 400);
+      r = post("/api/admin/snapshots/over-http/restore", {{"as", bad}});
+      CHECK(r && r->status == 400);
+    }
+    for (const char* bad : {"..", "%2e%2e", "..%2f..%2fshop", "x.y", "Bad", "a%20b"}) {
+      r = cli.Delete(std::string("/api/admin/snapshots/") + bad);
+      CHECK(r && (r->status == 400 || r->status == 404));
+      r = post(std::string("/api/admin/snapshots/") + bad + "/restore", {{"as", "escaped"}});
+      CHECK(r && (r->status == 400 || r->status == 404));
+    }
+    CHECK(!db.find("escaped") && fs::exists(dir + "/shop/docs.log") && fs::exists(dir + "/.quarry/snapshots/before-sale/manifest.json") && !fs::exists(outside));
+    r = post("/api/admin/snapshots/over-http/restore", {{"as", "fourth"}});
+    CHECK(r && r->status == 201 && json::parse(r->body)["count"] == 711 && json::parse(r->body)["name"] == "fourth");
+    r = post("/api/admin/snapshots/over-http/restore", {{"as", "fourth"}});
+    CHECK(r && r->status == 409);
+    r = post("/api/admin/snapshots/missing/restore", {{"as", "fifth"}});
+    CHECK(r && r->status == 404);
+    r = post("/api/admin/snapshots/over-http/restore", json::object());
+    CHECK(r && r->status == 400);
+    r = post("/api/collections/fourth/search", queries[1]);
+    CHECK(r && r->status == 200 && answer(json::parse(r->body)) == atSnapshot[1]);
+    r = cli.Delete("/api/admin/snapshots/over-http");
+    CHECK(r && r->status == 200);
+    r = cli.Delete("/api/admin/snapshots/over-http");
+    CHECK(r && r->status == 404);
+
+    // Compaction reports the figures either side, and verification its checks.
+    r = post("/api/collections/fourth/compact", json::object());
+    CHECK(r && r->status == 200);
+    json c = json::parse(r->body);
+    CHECK(c["dropped"] == 89 && c["before"]["deleted"] == 89 && c["after"]["deleted"] == 0 && c["before"]["count"] == 711 && c["after"]["count"] == 711);
+    CHECK(c["before"]["graph_nodes"] == 800 && c["after"]["graph_nodes"] == 711 && c["after"]["log_bytes"].get<uint64_t>() < c["before"]["log_bytes"].get<uint64_t>());
+    CHECK(c["after"]["vector_bytes"].get<uint64_t>() < c["before"]["vector_bytes"].get<uint64_t>() && c["took_ms"].get<double>() > 0);
+    r = post("/api/collections/fourth/verify", json::object());
+    CHECK(r && r->status == 200 && json::parse(r->body)["status"] == "ok" && json::parse(r->body)["checks"].size() == 7);
+    r = post("/api/collections/nothing/verify", json::object());
+    CHECK(r && r->status == 404);
+    // Every one of those admin actions is in the trail.
+    size_t creates = 0, restores = 0, refused = 0;
+    for (const json& e : admin.audit.recent(200)) {
+      creates += e["action"] == "snapshot.create" ? 1 : 0;
+      restores += e["action"] == "snapshot.restore" && e["ok"] == true ? 1 : 0;
+      refused += e["ok"] == false ? 1 : 0;
+    }
+    CHECK(creates >= 2 && restores == 1 && refused > 5 && admin.audit.recent(1)[0]["action"] == "collection.verify");
+  }
+  // Without a data directory there is nowhere to keep snapshots, and it says so.
+  Database memDb("");
+  Admin memAdmin("");
+  Config m;
+  m.name = "m"; m.dim = 32;
+  auto mc = memDb.create(m);
+  CHECK(!memAdmin.snapshots.available() && memAdmin.snapshots.list().empty());
+  CHECK_THROWS(memAdmin.snapshots.create(*mc, "x"));
+  CHECK_THROWS(memAdmin.snapshots.restore(memDb, "x", "y"));
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1353,6 +1627,8 @@ int main() {
     {"API keys: hashing, matching and persistence", testKeyStore},
     {"keys and roles enforced over HTTP", testAccess},
     {"audit trail survives restarts and torn writes", testAudit},
+    {"integrity check walks the graph and finds damaged files", testVerify},
+    {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

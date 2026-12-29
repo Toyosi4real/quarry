@@ -12,6 +12,7 @@
 #include <ostream>
 #include <queue>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "vecmath.hpp"
@@ -105,6 +106,59 @@ class Hnsw {
     s.linkBytes += links0_.size() * sizeof(uint32_t);
     s.avgDegree = s.nodes ? double(total) / s.nodes : 0;
     return s;
+  }
+
+  // What a walk over every node and link found.
+  struct Health {
+    bool ok = true;
+    std::string problem;     // the first inconsistency, when not ok
+    uint64_t links = 0;      // links on all levels
+    uint32_t reachable = 0;  // nodes reached from the entry point along base-layer links
+  };
+
+  // Checks that the graph is one a search can walk safely: every link points
+  // at a node that exists on that level, no node links to itself or twice to
+  // the same neighbour, and no list is over its limit. Then counts the nodes
+  // the entry point can reach.
+  Health check() const {
+    Health h;
+    const uint32_t n = size();
+    auto bad = [&h](const std::string& what) { if (h.ok) { h.ok = false; h.problem = what; } };
+    if (links0_.size() != size_t(n) * (size_t(M0_) + 1) || upper_.size() != n) { bad("the link tables do not match the number of nodes"); return h; }
+    if (n == 0) { if (maxLevel_ != -1) bad("an empty graph has a top level"); return h; }
+    if (entry_ >= n || maxLevel_ < 0 || int(levels_[entry_]) != maxLevel_) { bad("the entry point is not a node on the top level"); return h; }
+    std::vector<uint32_t> stamp(n, 0);
+    uint32_t round = 0;
+    for (uint32_t i = 0; i < n && h.ok; ++i) {
+      const std::string node = "node " + std::to_string(i);
+      if (int(levels_[i]) > maxLevel_) { bad(node + " is above the top level"); break; }
+      if (upper_[i].size() != size_t(levels_[i]) * (size_t(M_) + 1)) { bad(node + " has link lists for the wrong number of levels"); break; }
+      for (int l = 0; l <= int(levels_[i]) && h.ok; ++l) {
+        const uint32_t* list = links(i, l);
+        if (list[0] > cap(l)) { bad(node + " has more links than level " + std::to_string(l) + " allows"); break; }
+        if (++round == 0) { std::fill(stamp.begin(), stamp.end(), 0u); round = 1; }
+        for (uint32_t j = 0; j < list[0]; ++j) {
+          const uint32_t to = list[j + 1];
+          if (to >= n) { bad(node + " links to a node that does not exist"); break; }
+          if (to == i) { bad(node + " links to itself"); break; }
+          if (int(levels_[to]) < l) { bad(node + " links on level " + std::to_string(l) + " to a node that is not on it"); break; }
+          if (stamp[to] == round) { bad(node + " links twice to the same neighbour"); break; }
+          stamp[to] = round;
+          ++h.links;
+        }
+      }
+    }
+    if (!h.ok) return h;
+    std::vector<uint8_t> seen(n, 0);
+    std::vector<uint32_t> queue{entry_};
+    seen[entry_] = 1;
+    for (size_t at = 0; at < queue.size(); ++at) {
+      const uint32_t* list = links(queue[at], 0);
+      for (uint32_t j = 0; j < list[0]; ++j)
+        if (!seen[list[j + 1]]) { seen[list[j + 1]] = 1; queue.push_back(list[j + 1]); }
+    }
+    h.reachable = uint32_t(queue.size());
+    return h;
   }
 
   void save(std::ostream& os) const {

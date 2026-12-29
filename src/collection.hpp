@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "filter.hpp"
@@ -335,6 +336,10 @@ class Collection {
     out["text_bytes"] = textBytes;
     out["terms"] = bm25_.terms();
     out["log_bytes"] = wal_.size();
+    out["graph_nodes"] = hs.nodes;   // live documents plus deleted entries still in the graph
+    const uint64_t graphFile = dir_.empty() ? 0 : fileSize(snapshotPath());
+    out["graph_file_bytes"] = graphFile;
+    out["disk_bytes"] = dir_.empty() ? 0 : wal_.size() + graphFile + fileSize(dir_ + "/config.json");
     out["persistent"] = !dir_.empty();
     out["recovered_from_snapshot"] = loadedSnapshot_;
     out["torn_bytes_dropped"] = tornBytes_;
@@ -503,6 +508,205 @@ class Collection {
     return out;
   }
 
+  // Checks the collection against itself and against its files, changing
+  // nothing: the tables in memory, every vector, a walk of the whole graph, the
+  // keyword statistics, every record checksum in the log, and the saved graph.
+  // Searches go on while it runs; writes wait.
+  json verify() const {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_lock lk(mu_);
+    json checks = json::array();
+    bool failed = false, warned = false;
+    auto note = [&](const char* name, const char* status, const std::string& detail) {
+      checks.push_back({{"name", name}, {"status", status}, {"detail", detail}});
+      if (std::string(status) == "fail") failed = true;
+      if (std::string(status) == "warn") warned = true;
+    };
+    auto plural = [](uint64_t n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); };
+    const size_t n = docs_.size();
+
+    // The tables that describe each stored document must agree with each other.
+    {
+      std::string problem;
+      size_t liveSeen = 0;
+      for (uint8_t l : live_) liveSeen += l ? 1 : 0;
+      if (live_.size() != n || arena_.size() != n * size_t(cfg_.dim)) problem = "the document, vector and deletion tables have different lengths";
+      else if (liveSeen != liveCount_ || liveCount_ + dead_ != n) problem = "the count of live documents does not match the deletion table";
+      else if (idmap_.size() != liveCount_) problem = "the id table has " + std::to_string(idmap_.size()) + " entries for " + std::to_string(liveCount_) + " live documents";
+      else for (const auto& [id, iid] : idmap_)
+        if (iid >= n || !live_[iid] || docs_[iid].id != id) { problem = "the id table points '" + id + "' at the wrong entry"; break; }
+      note("Documents", problem.empty() ? "ok" : "fail", problem.empty()
+        ? plural(liveCount_, "document", "documents") + " and " + plural(dead_, "deleted entry", "deleted entries") + "; every id leads to its own live document"
+        : problem);
+      if (!problem.empty()) return finishVerify(std::move(checks), "fail", t0);
+    }
+
+    // Every stored number must be finite, and of length one where the metric assumes it.
+    {
+      size_t notFinite = 0, notUnit = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const float* v = vec(uint32_t(i));
+        bool finite = true;
+        for (size_t j = 0; j < cfg_.dim; ++j) finite = finite && std::isfinite(v[j]);
+        if (!finite) { ++notFinite; continue; }
+        if (cfg_.metric == Metric::Cosine && std::fabs(dot(v, v, cfg_.dim) - 1.0f) > 1e-3f) ++notUnit;
+      }
+      const std::string shape = plural(n, "vector", "vectors") + " of " + std::to_string(cfg_.dim) + " dimensions";
+      if (notFinite) note("Vectors", "fail", plural(notFinite, "vector holds", "vectors hold") + " a value that is not a finite number");
+      else if (notUnit) note("Vectors", "fail", plural(notUnit, "vector is", "vectors are") + " not of length one, which cosine distance assumes");
+      else note("Vectors", "ok", shape + ", all finite" + (cfg_.metric == Metric::Cosine ? " and of length one" : ""));
+    }
+
+    // Walk the whole graph.
+    {
+      const Hnsw::Health h = hnsw_.check();
+      if (!h.ok) note("Graph", "fail", h.problem);
+      else if (hnsw_.size() != n) note("Graph", "fail", "the graph has " + std::to_string(hnsw_.size()) + " nodes for " + std::to_string(n) + " stored entries");
+      else if (h.reachable < n)
+        note("Graph", "warn", std::to_string(n - h.reachable) + " of " + plural(n, "node", "nodes") + " cannot be reached from the entry point along base-layer links; compaction rebuilds the graph");
+      else note("Graph", "ok", plural(n, "node", "nodes") + " and " + plural(h.links, "link", "links") + " walked: every link is valid and every node can be reached from the entry point");
+    }
+
+    // The keyword statistics must be those of the live documents.
+    {
+      uint64_t words = 0;
+      uint32_t withText = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (!live_[i]) continue;
+        const size_t len = tokenize(docs_[i].text).size();
+        words += len;
+        withText += len ? 1 : 0;
+      }
+      if (withText != bm25_.documents() || words != bm25_.totalLength())
+        note("Keyword index", "fail", "it counts " + std::to_string(bm25_.documents()) + " texts and " + std::to_string(bm25_.totalLength()) +
+             " words, but the live documents hold " + std::to_string(withText) + " and " + std::to_string(words));
+      else note("Keyword index", "ok", plural(bm25_.terms(), "distinct word", "distinct words") + " across " + plural(withText, "text", "texts") + "; word counts match the live documents");
+    }
+
+    if (dir_.empty()) {
+      note("Files", "ok", "this collection is kept in memory and has no files");
+      return finishVerify(std::move(checks), failed ? "fail" : warned ? "warn" : "ok", t0);
+    }
+
+    // Read the log back from disk: every record must pass its checksum, and
+    // replaying them must give exactly the documents held in memory.
+    {
+      std::unordered_set<std::string> replayed;
+      uint64_t malformed = 0;
+      const Wal::Scan s = Wal::scan(walPath(), [&](std::string_view payload, uint64_t) {
+        Reader r{payload};
+        const uint8_t op = r.u8();
+        if (op == 1) {
+          std::string id(r.str());
+          r.str(); r.str();
+          if (!r.ok || !r.raw(size_t(cfg_.dim) * sizeof(float)) || r.pos != payload.size()) { ++malformed; return; }
+          replayed.insert(std::move(id));
+        } else if (op == 2) {
+          std::string id(r.str());
+          if (!r.ok) { ++malformed; return; }
+          replayed.erase(id);
+        } else {
+          ++malformed;
+        }
+      });
+      std::string problem;
+      if (!s.exists) problem = "docs.log is missing";
+      else if (s.good != s.fileSize) problem = "the record at byte " + std::to_string(s.good) + " is cut short or fails its checksum; " + std::to_string(s.fileSize - s.good) + " bytes after it cannot be read";
+      else if (s.fileSize != wal_.size()) problem = "docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
+      else if (malformed) problem = plural(malformed, "record passes its checksum but does", "records pass their checksums but do") + " not describe a document";
+      else if (replayed.size() != idmap_.size()) problem = "replaying the log gives " + std::to_string(replayed.size()) + " documents, but " + std::to_string(idmap_.size()) + " are held in memory";
+      else for (const auto& entry : idmap_)
+        if (!replayed.count(entry.first)) { problem = "document '" + entry.first + "' is in memory but not in the log"; break; }
+      note("Log file", problem.empty() ? "ok" : "fail", problem.empty()
+        ? plural(s.records, "record", "records") + " in " + std::to_string(s.fileSize) + " bytes, every checksum matches, and replaying them gives the " + plural(idmap_.size(), "document", "documents") + " in memory"
+        : problem);
+    }
+
+    // The saved graph, if there is one.
+    {
+      std::ifstream f(snapshotPath(), std::ios::binary);
+      char magic[8];
+      uint64_t offset = 0;
+      uint32_t count = 0, crc = 0;
+      if (!f) {
+        note("Graph file", "ok", "none saved yet; the graph is rebuilt from the log at the next start, and saved when the server stops");
+      } else if (!(f.read(magic, 8) && std::memcmp(magic, "QRYSNAP1", 8) == 0 && f.read(reinterpret_cast<char*>(&offset), 8) &&
+                   f.read(reinterpret_cast<char*>(&count), 4) && f.read(reinterpret_cast<char*>(&crc), 4))) {
+        note("Graph file", "fail", "graph.snap does not start with a valid header");
+      } else {
+        std::ostringstream rest;
+        rest << f.rdbuf();
+        const std::string graph = rest.str();
+        std::istringstream is(graph);
+        Hnsw saved(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena_);
+        if (crc32(graph.data(), graph.size()) != crc) note("Graph file", "fail", "graph.snap fails its checksum");
+        else if (offset > wal_.size()) note("Graph file", "fail", "graph.snap covers " + std::to_string(offset) + " bytes of log, more than the log holds");
+        else if (!saved.load(is) || saved.size() != count) note("Graph file", "fail", "graph.snap passes its checksum but does not hold a graph for this collection");
+        else if (offset == wal_.size() && count != n) note("Graph file", "fail", "graph.snap holds " + std::to_string(count) + " nodes for " + std::to_string(n) + " stored entries");
+        else if (offset < wal_.size())
+          note("Graph file", "ok", "checksum matches; it covers the first " + std::to_string(offset) + " of " + std::to_string(wal_.size()) + " log bytes, and the rest is replayed at the next start");
+        else note("Graph file", "ok", "checksum matches and it is up to date with the log (" + plural(count, "node", "nodes") + ")");
+      }
+    }
+
+    // The settings file must describe this collection.
+    {
+      std::ifstream f(dir_ + "/config.json");
+      const json j = f ? json::parse(f, nullptr, false) : json(json::value_t::discarded);
+      if (!f) note("Settings file", "fail", "config.json is missing");
+      else if (j.is_discarded()) note("Settings file", "fail", "config.json is not valid JSON");
+      else if (j != cfg_.toJson()) note("Settings file", "fail", "config.json does not match the settings in use");
+      else note("Settings file", "ok", "config.json matches the settings in use");
+    }
+    return finishVerify(std::move(checks), failed ? "fail" : warned ? "warn" : "ok", t0);
+  }
+
+  // Copies the collection as it stands into the folder `dest`: its settings,
+  // the log up to the last acknowledged write, and the graph. The three files
+  // describe one moment, because writes wait while it runs; searches do not.
+  // Returns what was written, with a checksum for each file.
+  json exportTo(const std::string& dest) const {
+    std::shared_lock lk(mu_);
+    if (dir_.empty()) throw std::invalid_argument("'" + cfg_.name + "' is kept in memory and has no files to copy");
+    const uint64_t logBytes = wal_.size();
+    json files = json::array();
+    auto wrote = [&](const std::string& name) {
+      uint64_t bytes = 0;
+      uint32_t crc = 0;
+      if (!fileChecksum(dest + "/" + name, bytes, crc)) throw std::runtime_error("cannot read back " + dest + "/" + name);
+      files.push_back({{"name", name}, {"bytes", bytes}, {"crc32", crc}});
+      return bytes;
+    };
+    {
+      std::ifstream in(walPath(), std::ios::binary);
+      std::ofstream out(dest + "/docs.log", std::ios::binary | std::ios::trunc);
+      std::vector<char> buf(1u << 20);
+      uint64_t left = logBytes;
+      while (left > 0 && in) {
+        in.read(buf.data(), std::streamsize(std::min<uint64_t>(buf.size(), left)));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        out.write(buf.data(), got);
+        left -= uint64_t(got);
+      }
+      out.flush();
+      if (left > 0 || !out) throw std::runtime_error("cannot copy " + walPath() + " to " + dest);
+    }
+    if (wrote("docs.log") != logBytes) throw std::runtime_error("the copy of " + walPath() + " is incomplete");
+    std::ostringstream os;
+    hnsw_.save(os);
+    if (!writeGraphFile(dest + "/graph.snap", logBytes, hnsw_.size(), os.str())) throw std::runtime_error("cannot write " + dest + "/graph.snap");
+    wrote("graph.snap");
+    {
+      std::ofstream f(dest + "/config.json", std::ios::trunc);
+      f << cfg_.toJson().dump(2) << "\n";
+      f.flush();
+      if (!f) throw std::runtime_error("cannot write " + dest + "/config.json");
+    }
+    wrote("config.json");
+    return {{"documents", liveCount_}, {"deleted", dead_}, {"config", cfg_.toJson()}, {"files", std::move(files)}};
+  }
+
   // Writes the graph beside the log so the next start can skip rebuilding it.
   // Returns false for a collection kept in memory, which has nowhere to save
   // to, and throws if the file cannot be written.
@@ -606,6 +810,31 @@ class Collection {
     const int tens = n % 100, ones = n % 10;
     const char* suffix = (tens >= 11 && tens <= 13) ? "th" : ones == 1 ? "st" : ones == 2 ? "nd" : ones == 3 ? "rd" : "th";
     return std::to_string(n) + suffix;
+  }
+
+  static uint64_t fileSize(const std::string& path) {
+    std::error_code ec;
+    const auto n = fs::file_size(path, ec);
+    return ec ? 0 : uint64_t(n);
+  }
+
+  static json finishVerify(json checks, const char* status, std::chrono::steady_clock::time_point t0) {
+    const double ms = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) / 1000.0;
+    return {{"status", status}, {"ok", std::string(status) != "fail"}, {"checks", std::move(checks)}, {"took_ms", ms}};
+  }
+
+  // A graph file: a header saying how much of the log the graph covers and
+  // how many nodes it has, a checksum, then the graph.
+  static bool writeGraphFile(const std::string& path, uint64_t offset, uint32_t count, const std::string& graph) {
+    const uint32_t crc = crc32(graph.data(), graph.size());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write("QRYSNAP1", 8);
+    f.write(reinterpret_cast<const char*>(&offset), 8);
+    f.write(reinterpret_cast<const char*>(&count), 4);
+    f.write(reinterpret_cast<const char*>(&crc), 4);
+    f.write(graph.data(), std::streamsize(graph.size()));
+    f.flush();
+    return bool(f);
   }
 
   std::string walPath() const { return dir_ + "/docs.log"; }
@@ -757,20 +986,8 @@ class Collection {
     if (dir_.empty()) { snapshotVersion_ = version_; return true; }
     std::ostringstream os;
     hnsw_.save(os);
-    std::string graph = os.str();
-    uint64_t offset = wal_.size();
-    uint32_t count = hnsw_.size(), crc = crc32(graph.data(), graph.size());
     std::string tmp = snapshotPath() + ".tmp";
-    {
-      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-      f.write("QRYSNAP1", 8);
-      f.write(reinterpret_cast<const char*>(&offset), 8);
-      f.write(reinterpret_cast<const char*>(&count), 4);
-      f.write(reinterpret_cast<const char*>(&crc), 4);
-      f.write(graph.data(), std::streamsize(graph.size()));
-      f.flush();
-      if (!f) { f.close(); std::error_code ec; fs::remove(tmp, ec); return false; }
-    }
+    if (!writeGraphFile(tmp, wal_.size(), hnsw_.size(), os.str())) { std::error_code ec; fs::remove(tmp, ec); return false; }
     std::error_code ec;
     fs::rename(tmp, snapshotPath(), ec);
     if (ec) { fs::remove(tmp, ec); return false; }

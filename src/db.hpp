@@ -2,6 +2,7 @@
 #pragma once
 #include <map>
 #include <memory>
+#include <set>
 
 #include "collection.hpp"
 
@@ -78,7 +79,7 @@ class Database {
 
   std::shared_ptr<Collection> create(const Config& cfg) {
     std::lock_guard lk(mu_);
-    if (collections_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
+    if (collections_.count(cfg.name) || arriving_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
     std::string path;
     if (!dir_.empty()) {
       path = dir_ + "/" + cfg.name;
@@ -92,6 +93,44 @@ class Database {
       if (!f) throw std::runtime_error("cannot write " + path + "/config.json");
     }
     auto c = std::make_shared<Collection>(cfg, path);
+    collections_[cfg.name] = c;
+    return c;
+  }
+
+  const std::string& dir() const { return dir_; }
+
+  // Takes over a folder prepared elsewhere on the same disk (a restored
+  // snapshot) as the collection `cfg.name`: moves it into the data directory
+  // and loads it. The name is held while it loads, which can take a moment,
+  // without making every other request wait.
+  std::shared_ptr<Collection> adopt(const Config& cfg, const std::string& staged) {
+    if (dir_.empty()) throw std::invalid_argument("this server keeps everything in memory, so there is nowhere to restore to");
+    const std::string path = dir_ + "/" + cfg.name;
+    {
+      std::lock_guard lk(mu_);
+      if (collections_.count(cfg.name) || arriving_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
+      if (fs::exists(path)) throw Conflict("the data directory already has a '" + cfg.name + "' folder; repair or remove it first");
+      arriving_.insert(cfg.name);
+    }
+    std::shared_ptr<Collection> c;
+    try {
+      {
+        std::ofstream f(staged + "/config.json", std::ios::trunc);
+        f << cfg.toJson().dump(2) << "\n";
+        f.flush();
+        if (!f) throw std::runtime_error("cannot write " + staged + "/config.json");
+      }
+      fs::rename(staged, path);
+      c = std::make_shared<Collection>(cfg, path);
+    } catch (...) {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+      std::lock_guard lk(mu_);
+      arriving_.erase(cfg.name);
+      throw;
+    }
+    std::lock_guard lk(mu_);
+    arriving_.erase(cfg.name);
     collections_[cfg.name] = c;
     return c;
   }
@@ -134,6 +173,7 @@ class Database {
   std::string dir_;
   mutable std::mutex mu_;
   std::map<std::string, std::shared_ptr<Collection>> collections_;
+  std::set<std::string> arriving_;   // names being restored: taken, not yet loaded
   std::vector<std::pair<std::string, std::string>> skipped_;
 };
 

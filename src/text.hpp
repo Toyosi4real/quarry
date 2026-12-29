@@ -146,6 +146,8 @@ class Bm25 {
   static constexpr double k1 = 1.2, b = 0.75;
 
   size_t terms() const { return postings_.size(); }
+  uint32_t documents() const { return withText_; }      // documents with text, not counting removed ones
+  uint64_t totalLength() const { return totalLength_; } // words across those documents
 
  private:
   struct Posting { uint32_t doc; uint16_t tf; };

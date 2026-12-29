@@ -2,6 +2,7 @@
 // endian. A record cut short by a crash fails its length or checksum and the
 // file is truncated back to the last whole record when it is next opened.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -18,7 +19,8 @@
 
 namespace quarry {
 
-inline uint32_t crc32(const void* data, size_t n) {
+// Pass the result of one call as `seed` to the next to checksum data in pieces.
+inline uint32_t crc32(const void* data, size_t n, uint32_t seed = 0) {
   static const auto table = [] {
     std::vector<uint32_t> t(256);
     for (uint32_t i = 0; i < 256; ++i) {
@@ -28,10 +30,29 @@ inline uint32_t crc32(const void* data, size_t n) {
     }
     return t;
   }();
-  uint32_t c = 0xFFFFFFFFu;
+  uint32_t c = seed ^ 0xFFFFFFFFu;
   const unsigned char* p = static_cast<const unsigned char*>(data);
   for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
   return c ^ 0xFFFFFFFFu;
+}
+
+// Size and checksum of the first `limit` bytes of a file (all of it by
+// default). Returns false if it cannot be read that far.
+inline bool fileChecksum(const std::string& path, uint64_t& bytes, uint32_t& crc, uint64_t limit = UINT64_MAX) {
+  bytes = 0; crc = 0;
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::vector<char> buf(1u << 20);
+  while (bytes < limit) {
+    const size_t want = size_t(std::min<uint64_t>(buf.size(), limit - bytes));
+    const size_t got = std::fread(buf.data(), 1, want, f);
+    if (got == 0) break;
+    crc = crc32(buf.data(), got, crc);
+    bytes += got;
+  }
+  const bool ok = !std::ferror(f) && (limit == UINT64_MAX || bytes == limit);
+  std::fclose(f);
+  return ok;
 }
 
 // Little helpers for building and reading record payloads.
@@ -62,14 +83,17 @@ class Wal {
   Wal& operator=(const Wal&) = delete;
   ~Wal() { close(); }
 
-  // Replays every whole record through `onRecord(payload, offsetAfterRecord)`,
-  // drops a torn tail, then leaves the log open for appending. Returns the
-  // number of bytes dropped.
-  uint64_t open(const std::string& path, const std::function<void(std::string_view, uint64_t)>& onRecord) {
-    close();
-    path_ = path;
-    uint64_t good = 0, fileSize = 0;
+  // What reading a log file found: how many whole records, how many bytes
+  // they cover, and how long the file is.
+  struct Scan { bool exists = false; uint64_t good = 0, fileSize = 0, records = 0; };
+
+  // Reads a log without changing it, passing every whole record to
+  // `onRecord(payload, offsetAfterRecord)` and stopping at the first that is
+  // cut short or fails its checksum.
+  static Scan scan(const std::string& path, const std::function<void(std::string_view, uint64_t)>& onRecord) {
+    Scan s;
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
+      s.exists = true;
       std::string payload;
       for (;;) {
         uint32_t head[2];
@@ -78,13 +102,25 @@ class Wal {
         payload.resize(head[0]);
         if (head[0] && std::fread(payload.data(), 1, head[0], f) != head[0]) break;
         if (crc32(payload.data(), payload.size()) != head[1]) break;
-        good += 8 + uint64_t(head[0]);
-        onRecord(payload, good);
+        s.good += 8 + uint64_t(head[0]);
+        ++s.records;
+        onRecord(payload, s.good);
       }
       std::fseek(f, 0, SEEK_END);
-      fileSize = uint64_t(std::ftell(f));
+      s.fileSize = uint64_t(std::ftell(f));
       std::fclose(f);
     }
+    return s;
+  }
+
+  // Replays every whole record through `onRecord(payload, offsetAfterRecord)`,
+  // drops a torn tail, then leaves the log open for appending. Returns the
+  // number of bytes dropped.
+  uint64_t open(const std::string& path, const std::function<void(std::string_view, uint64_t)>& onRecord) {
+    close();
+    path_ = path;
+    const Scan found = scan(path, onRecord);
+    const uint64_t good = found.good, fileSize = found.fileSize;
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT, 0644);
     if (fd_ < 0) throw std::runtime_error("cannot open log " + path + ": " + std::strerror(errno));
     if (fileSize > good && ::ftruncate(fd_, off_t(good)) != 0)

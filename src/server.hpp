@@ -245,9 +245,32 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post(one + "/compact", api([&db, audited](const Request& req, Response&) {
     auto c = db.get(req.matches[1]);
     return audited(req, "collection.compact", c->config().name, [&](json& detail) {
+      // The figures either side, so the caller can see what was reclaimed.
+      auto figures = [&c] {
+        const json s = c->stats();
+        json f = json::object();
+        for (const char* k : {"count", "deleted", "graph_nodes", "log_bytes", "graph_file_bytes", "disk_bytes",
+                              "vector_bytes", "graph_bytes", "text_bytes"}) f[k] = s[k];
+        return f;
+      };
+      const json before = figures();
+      const auto t0 = std::chrono::steady_clock::now();
       size_t dropped = c->compact();
-      detail = {{"dropped", dropped}, {"documents", c->count()}};
-      return json{{"dropped", dropped}, {"count", c->count()}};
+      const double ms = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) / 1000.0;
+      const json after = figures();
+      detail = {{"dropped", dropped}, {"documents", c->count()}, {"log_bytes_before", before["log_bytes"]}, {"log_bytes_after", after["log_bytes"]}};
+      return json{{"dropped", dropped}, {"count", c->count()}, {"before", before}, {"after", after}, {"took_ms", ms}};
+    });
+  }));
+
+  svr.Post(one + "/verify", api([&db, audited](const Request& req, Response&) {
+    auto c = db.get(req.matches[1]);
+    return audited(req, "collection.verify", c->config().name, [&](json& detail) {
+      json out = c->verify();
+      detail = {{"status", out["status"]}};
+      for (const json& check : out["checks"])
+        if (check["status"] != "ok") detail["problems"].push_back(check["name"]);
+      return out;
     });
   }));
 
@@ -303,6 +326,67 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
         throw Conflict("this is the last read-write key: revoke the read-only keys first, or make another read-write key");
       if (!admin->keys.revoke(id)) throw NotFound("no key with id '" + id + "'");
       return json{{"revoked", true}, {"keys", admin->keys.size()}};
+    });
+  }));
+
+  // ---- administration: snapshots ----
+
+  svr.Get("/api/admin/snapshots", api([admin](const Request&, Response&) {
+    return json{{"snapshots", admin->snapshots.list()}, {"available", admin->snapshots.available()}};
+  }));
+
+  svr.Post("/api/admin/snapshots", api([&db, admin, body, audited](const Request& req, Response& res) {
+    const json b = body(req);
+    if (!b.is_object() || !b.contains("collection") || !b["collection"].is_string()) throw std::invalid_argument("'collection' is required");
+    std::string name;
+    if (b.contains("name") && !b["name"].is_null()) {
+      if (!b["name"].is_string()) throw std::invalid_argument("'name' must be a string");
+      name = b["name"].get<std::string>();
+      if (!validSnapshotName(name)) throw std::invalid_argument("a snapshot name must be 1 to 80 characters from a-z, 0-9, '-' and '_'");
+    }
+    auto c = db.get(b["collection"].get<std::string>());
+    return audited(req, "snapshot.create", name.empty() ? c->config().name : name, [&](json& detail) {
+      detail = {{"collection", c->config().name}};
+      const auto t0 = std::chrono::steady_clock::now();
+      json out = admin->snapshots.create(*c, name);
+      out["took_ms"] = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) / 1000.0;
+      detail["snapshot"] = out["name"];
+      detail["documents"] = out["documents"];
+      detail["bytes"] = out["bytes"];
+      res.status = 201;
+      return out;
+    });
+  }));
+
+  // The name is checked by the handler, not the pattern, so an unsafe one is
+  // answered with a reason rather than "no such endpoint".
+  const std::string snap = R"(/api/admin/snapshots/([^/]+))";
+
+  svr.Post(snap + "/restore", api([&db, admin, body, audited](const Request& req, Response& res) {
+    const std::string name = req.matches[1];
+    const json b = body(req);
+    if (!b.is_object() || !b.contains("as") || !b["as"].is_string()) throw std::invalid_argument("send {\"as\": \"<new collection name>\"}");
+    const std::string as = b["as"].get<std::string>();
+    return audited(req, "snapshot.restore", validSnapshotName(name) ? name : "(refused name)", [&](json& detail) {
+      detail = {{"as", validName(as) ? as : "(refused name)"}};
+      const auto t0 = std::chrono::steady_clock::now();
+      auto c = admin->snapshots.restore(db, name, as);
+      json out = c->stats();
+      out["restored_from"] = name;
+      out["took_ms"] = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) / 1000.0;
+      detail["documents"] = c->count();
+      res.status = 201;
+      return out;
+    });
+  }));
+
+  svr.Delete(snap, api([admin, audited](const Request& req, Response&) {
+    const std::string name = req.matches[1];
+    return audited(req, "snapshot.delete", validSnapshotName(name) ? name : "(refused name)", [&](json& detail) {
+      const std::optional<json> was = admin->snapshots.remove(name);
+      if (!was) throw NotFound("no snapshot named '" + name + "'");
+      detail = {{"collection", was->value("collection", std::string())}, {"bytes", was->value("bytes", 0ULL)}};
+      return json{{"deleted", true}};
     });
   }));
 

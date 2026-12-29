@@ -1,11 +1,14 @@
 // Server administration: API keys with roles, and the audit trail of admin
-// actions. State lives in a ".quarry" folder inside the data directory, a name
-// no collection can have, so it never collides with one.
+// actions, and snapshots of collections. State lives in a ".quarry" folder
+// inside the data directory, a name no collection can have, so it never
+// collides with one.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -326,6 +329,190 @@ class AuditLog {
   uint64_t total_ = 0;
 };
 
+// A snapshot name becomes a folder name, so it is held to the same letters as
+// a collection name: no dots, slashes or anything else a path could be built
+// from.
+inline bool validSnapshotName(const std::string& s) {
+  if (s.empty() || s.size() > 80) return false;
+  for (char c : s) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+  return true;
+}
+
+// Snapshots: whole copies of a collection (settings, log and graph) kept in
+// their own folder, each with a manifest listing the files and their
+// checksums. A snapshot is written under a temporary name and renamed when
+// complete, so a half-written one is never listed or restored.
+class Snapshots {
+ public:
+  // An empty `dir` means there is no data directory and so no snapshots.
+  explicit Snapshots(std::string dir) : dir_(std::move(dir)) {
+    if (dir_.empty()) return;
+    fs::create_directories(dir_);
+    // Anything left by a snapshot or restore that a crash interrupted.
+    std::error_code ec;
+    fs::remove_all(staging(), ec);
+    for (const auto& entry : fs::directory_iterator(dir_, ec))
+      if (entry.path().filename().string().rfind(".partial-", 0) == 0) { std::error_code e2; fs::remove_all(entry.path(), e2); }
+  }
+
+  bool available() const { return !dir_.empty(); }
+  const std::string& dir() const { return dir_; }
+
+  // Newest first.
+  json list() const {
+    json out = json::array();
+    if (dir_.empty()) return out;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir_, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (!entry.is_directory() || !validSnapshotName(name)) continue;
+      const json m = manifest(name);
+      if (m.is_object()) out.push_back(summary(name, m));
+    }
+    std::sort(out.begin(), out.end(), [](const json& a, const json& b) {
+      return a["created"] != b["created"] ? a["created"].get<long long>() > b["created"].get<long long>() : a["name"] < b["name"];
+    });
+    return out;
+  }
+
+  // Copies `c` into a new snapshot. With no name given, one is made from the
+  // collection's name and the time.
+  json create(const Collection& c, std::string name) {
+    require();
+    std::lock_guard lk(mu_);
+    if (name.empty()) {
+      const std::string base = c.config().name + "-" + stamp();
+      name = base;
+      for (int i = 2; fs::exists(dir_ + "/" + name); ++i) name = base + "-" + std::to_string(i);
+    }
+    if (!validSnapshotName(name)) throw std::invalid_argument("a snapshot name must be 1 to 80 characters from a-z, 0-9, '-' and '_'");
+    const std::string target = dir_ + "/" + name, partial = dir_ + "/.partial-" + name;
+    if (fs::exists(target)) throw Conflict("a snapshot named '" + name + "' already exists");
+    std::error_code ec;
+    fs::remove_all(partial, ec);
+    fs::create_directories(partial);
+    try {
+      json m = c.exportTo(partial);
+      m["format"] = 1;
+      m["name"] = name;
+      m["collection"] = c.config().name;
+      m["created"] = nowMs();
+      writeFileAtomically(partial + "/manifest.json", m.dump(2) + "\n");
+      fs::rename(partial, target);
+      return summary(name, m);
+    } catch (...) {
+      fs::remove_all(partial, ec);
+      throw;
+    }
+  }
+
+  // Loads snapshot `name` as a new collection called `as`. Every file is
+  // checked against the manifest first, so a damaged snapshot is refused.
+  std::shared_ptr<Collection> restore(Database& db, const std::string& name, const std::string& as) {
+    require();
+    if (!validSnapshotName(name)) throw std::invalid_argument("a snapshot name must be 1 to 80 characters from a-z, 0-9, '-' and '_'");
+    if (!validName(as)) throw std::invalid_argument("'as' must be 1 to 48 characters from a-z, 0-9, '-' and '_'");
+    std::lock_guard lk(mu_);
+    const json m = manifest(name);
+    if (!m.is_object()) throw NotFound("no snapshot named '" + name + "'");
+    if (db.find(as)) throw Conflict("a collection named '" + as + "' already exists");
+    json settings = m.contains("config") ? m["config"] : json();
+    if (!settings.is_object()) throw Conflict("snapshot '" + name + "' has no collection settings in its manifest");
+    settings["name"] = as;
+    Config cfg;
+    try { cfg = Database::parseConfig(settings); }
+    catch (const std::exception& e) { throw Conflict("snapshot '" + name + "' has settings that cannot be used: " + e.what()); }
+
+    // Only these two files are ever read, by these names: nothing in the
+    // manifest decides which paths are opened.
+    const std::string from = dir_ + "/" + name;
+    for (const char* file : {"docs.log", "graph.snap"}) {
+      const json* listed = nullptr;
+      if (m.contains("files") && m["files"].is_array())
+        for (const json& f : m["files"]) if (f.is_object() && f.value("name", std::string()) == file) listed = &f;
+      uint64_t bytes = 0;
+      uint32_t crc = 0;
+      if (!listed || !(*listed).contains("bytes") || !(*listed).contains("crc32") || !(*listed)["bytes"].is_number_unsigned() ||
+          !(*listed)["crc32"].is_number_unsigned() || !fileChecksum(from + "/" + file, bytes, crc) ||
+          bytes != (*listed)["bytes"].get<uint64_t>() || crc != (*listed)["crc32"].get<uint32_t>())
+        throw Conflict("snapshot '" + name + "' is damaged: " + file + " does not match the size and checksum in its manifest");
+    }
+
+    std::error_code ec;
+    fs::create_directories(staging());
+    const std::string staged = staging() + "/" + as;
+    fs::remove_all(staged, ec);
+    fs::create_directories(staged);
+    try {
+      fs::copy_file(from + "/docs.log", staged + "/docs.log");
+      fs::copy_file(from + "/graph.snap", staged + "/graph.snap");
+      auto c = db.adopt(cfg, staged);
+      fs::remove_all(staged, ec);
+      return c;
+    } catch (...) {
+      fs::remove_all(staged, ec);
+      throw;
+    }
+  }
+
+  // Deletes a snapshot. Returns what it was, or nothing if there is none.
+  std::optional<json> remove(const std::string& name) {
+    require();
+    if (!validSnapshotName(name)) throw std::invalid_argument("a snapshot name must be 1 to 80 characters from a-z, 0-9, '-' and '_'");
+    std::lock_guard lk(mu_);
+    const std::string path = dir_ + "/" + name;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return std::nullopt;
+    const json m = manifest(name);
+    json was = m.is_object() ? summary(name, m) : json{{"name", name}};
+    fs::remove_all(path, ec);
+    if (ec) throw std::runtime_error("cannot remove " + path);
+    return was;
+  }
+
+ private:
+  void require() const {
+    if (dir_.empty()) throw std::invalid_argument("this server keeps everything in memory, so it has nowhere to keep snapshots");
+  }
+  std::string staging() const { return dir_ + "/.staging"; }
+
+  static std::string stamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y%m%d-%H%M%S", &utc);
+    return buf;
+  }
+
+  json manifest(const std::string& name) const {
+    std::ifstream f(dir_ + "/" + name + "/manifest.json");
+    if (!f) return json();
+    json m = json::parse(f, nullptr, false);
+    return m.is_object() ? m : json();
+  }
+
+  // What a listing shows. The size is what the files take on disk now.
+  json summary(const std::string& name, const json& m) const {
+    uint64_t bytes = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir_ + "/" + name, ec)) {
+      std::error_code e2;
+      if (entry.is_regular_file(e2)) { const auto n = entry.file_size(e2); if (!e2) bytes += uint64_t(n); }
+    }
+    if (bytes == 0 && m.contains("files") && m["files"].is_array())
+      for (const json& f : m["files"]) if (f.is_object() && f.contains("bytes") && f["bytes"].is_number_unsigned()) bytes += f["bytes"].get<uint64_t>();
+    auto whole = [&m](const char* key) { return m.contains(key) && m[key].is_number_integer() ? m[key].get<long long>() : 0LL; };
+    const json cfg = m.contains("config") && m["config"].is_object() ? m["config"] : json::object();
+    return {{"name", name}, {"collection", m.value("collection", std::string())}, {"created", whole("created")},
+            {"documents", whole("documents")}, {"deleted", whole("deleted")}, {"bytes", bytes},
+            {"dim", cfg.value("dim", 0)}, {"metric", cfg.value("metric", std::string())}};
+  }
+
+  std::string dir_;
+  std::mutex mu_;
+};
+
 // Everything the admin endpoints keep between requests.
 class Admin {
  public:
@@ -333,7 +520,8 @@ class Admin {
   explicit Admin(const std::string& dataDir)
       : dir_(prepare(dataDir)),
         keys(dir_.empty() ? std::string() : dir_ + "/keys.json"),
-        audit(dir_.empty() ? std::string() : dir_ + "/audit.log") {}
+        audit(dir_.empty() ? std::string() : dir_ + "/audit.log"),
+        snapshots(dir_.empty() ? std::string() : dir_ + "/snapshots") {}
 
   const std::string& dir() const { return dir_; }
   bool persistent() const { return !dir_.empty(); }
@@ -351,6 +539,7 @@ class Admin {
  public:
   KeyStore keys;
   AuditLog audit;
+  Snapshots snapshots;
 };
 
 }  // namespace quarry
