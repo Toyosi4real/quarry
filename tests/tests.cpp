@@ -1751,6 +1751,41 @@ void testStatusAndSlowQueries() {
 
 }  // namespace
 
+// Requests built to hurt the server rather than to use it.
+void testHostileRequests() {
+  CHECK(jsonDepth("") == 0 && jsonDepth("7") == 0 && jsonDepth("{}") == 1 && jsonDepth(R"({"a":[1,[2]],"b":{}})") == 3);
+  // Brackets inside strings are text, including after an escaped quote.
+  CHECK(jsonDepth(R"(["[[[[", "\"[[[", "\\", [1]])") == 2);
+
+  Database db("");
+  ServerOptions opt;
+  opt.version = "test";
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  auto send = [&](const std::string& path, const std::string& b) { return cli.Post(path, b, "application/json"); };
+  auto r = send("/api/collections", R"({"name": "h", "dim": 16})");
+  CHECK(r && r->status == 201);
+  r = send("/api/collections/h/docs", R"({"docs": [{"id": 1, "text": "hello world", "meta": {"a": [[1]]}}]})");
+  CHECK(r && r->status == 200);
+
+  // A value nested a hundred thousand deep used to overflow the stack of the
+  // thread that handled it, taking the whole server down with one request.
+  const size_t n = 100000;
+  const std::string deep = std::string(n, '[') + std::string(n, ']');
+  r = send("/api/collections/h/search", R"({"text": "hello", "filter": {"a": {"eq": )" + deep + "}}}");
+  CHECK(r && r->status == 400 && json::parse(r->body)["error"].get<std::string>().find("more than 64 deep") != std::string::npos);
+  r = send("/api/collections/h/docs", R"({"docs": [{"id": 2, "text": "deep", "meta": {"a": )" + deep + "}}]}");
+  CHECK(r && r->status == 400);
+  r = send("/api/collections", deep);
+  CHECK(r && r->status == 400);
+  // The limit itself is generous, and the server is still answering.
+  const std::string fine = std::string(60, '[') + std::string(60, ']');
+  r = send("/api/collections/h/docs", R"({"docs": [{"id": 3, "text": "nested", "meta": {"a": )" + fine + "}}]}");
+  CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 2);
+  r = send("/api/collections/h/search", R"({"text": "hello world", "k": 1})");
+  CHECK(r && r->status == 200 && json::parse(r->body)["hits"][0]["id"] == "1");
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1769,6 +1804,7 @@ int main() {
     {"benchmark and filtered search plans", testBenchAndRecallOnText},
     {"database of collections", testDatabase},
     {"HTTP API end to end", testHttp},
+    {"requests built to crash the server are refused", testHostileRequests},
     {"API keys: hashing, matching and persistence", testKeyStore},
     {"keys and roles enforced over HTTP", testAccess},
     {"audit trail survives restarts and torn writes", testAudit},

@@ -27,6 +27,26 @@ struct ServerOptions {
 
 struct TooBusy : std::runtime_error { using std::runtime_error::runtime_error; };
 
+// How deeply lists and objects are nested in a JSON text, found by counting
+// brackets outside strings. Copying, comparing and writing a JSON value all
+// recurse once per level, so a body of a hundred thousand '[' would run a
+// request thread out of stack; this is checked before the body is parsed.
+inline size_t jsonDepth(std::string_view text) {
+  size_t depth = 0, deepest = 0;
+  bool inString = false;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (inString) {
+      if (c == '\\') ++i;
+      else if (c == '"') inString = false;
+    } else if (c == '"') inString = true;
+    else if (c == '[' || c == '{') deepest = std::max(deepest, ++depth);
+    else if ((c == ']' || c == '}') && depth > 0) --depth;
+  }
+  return deepest;
+}
+constexpr size_t kMaxJsonDepth = 64;
+
 inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions& opt) {
   using httplib::Request;
   using httplib::Response;
@@ -72,7 +92,12 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
       } catch (const std::exception& e) { fail(res, 500, e.what()); }
     };
   };
-  auto body = [](const Request& req) { return req.body.empty() ? json::object() : json::parse(req.body); };
+  auto body = [](const Request& req) {
+    if (req.body.empty()) return json(json::object());
+    if (jsonDepth(req.body) > kMaxJsonDepth)
+      throw std::invalid_argument("the request body nests lists and objects more than " + std::to_string(kMaxJsonDepth) + " deep");
+    return json::parse(req.body);
+  };
 
   const std::string key = opt.key;
 
