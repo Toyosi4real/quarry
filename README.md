@@ -25,7 +25,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Server status and a slow query log**: uptime, memory, data size, request counts and timing percentiles for every route, and the slowest recent searches with the plan that answered them.
 - **Audit trail**: every admin action, who did it and whether it worked, kept across restarts.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
-- **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a 2D map of the collection, index statistics, the benchmark, API examples, and an Admin page for everything in the last five points. Light and dark themes; works on a phone.
+- **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a "More like this" button, a 2D map of the collection, index statistics, the benchmark, API examples, and an Admin page for everything in the last five points. Light and dark themes; works on a phone.
 
 ![Benchmark page: accuracy against query time at each effort setting](docs/benchmark.png)
 

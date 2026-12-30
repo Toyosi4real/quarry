@@ -31,7 +31,7 @@ const shown = (k, v) => typeof v === 'number' ? (k === 'price' ? `$${v.toLocaleS
 const state = {
   meta: null, collections: [], current: localStorage.getItem('quarry-collection') || '',
   key: sessionStorage.getItem('quarry-key') || '',
-  q: { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {} },
+  q: { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {}, like: null },
   facets: null, map: null, result: null, group: -1, hot: null, facetsFor: '', lastError: '',
   open: new Set(), compare: [],
 };
@@ -110,18 +110,25 @@ function filterJson() {
 }
 function requestBody() {
   const q = state.q;
-  const body = { text: q.text.trim(), mode: q.mode, k: q.k, explain: true };
-  if (q.mode !== 'keyword') body.ef = q.ef;
-  if (q.mode === 'hybrid') body.alpha = q.alpha;
+  const body = q.like ? { like: q.like.id, k: q.k, explain: true } : { text: q.text.trim(), mode: q.mode, k: q.k, explain: true };
+  if (q.like || q.mode !== 'keyword') body.ef = q.ef;
+  if (!q.like && q.mode === 'hybrid') body.alpha = q.alpha;
   const f = filterJson();
   if (Object.keys(f).length) body.filter = f;
   return body;
+}
+const LIKE_ICON = ['M15 9a6 6 0 1 1-12 0 6 6 0 0 1 12 0z', 'M21 15a6 6 0 1 1-12 0 6 6 0 0 1 12 0z'];
+function likeThis(hit) {
+  state.q.like = { id: hit.id, text: (hit.text || '').length > 90 ? `${hit.text.slice(0, 90)}…` : hit.text };
+  render(); scheduleSearch(0);
+  scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  const back = document.querySelector('.liked button'); if (back) back.focus({ preventScroll: true });
 }
 function scheduleSearch(delay = 160) { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, delay); }
 async function runSearch() {
   const c = currentStats();
   const seq = ++searchSeq;
-  if (!c || !state.q.text.trim()) { state.result = null; state.lastError = ''; paintResults(); return; }
+  if (!c || !(state.q.like || state.q.text.trim())) { state.result = null; state.lastError = ''; paintResults(); return; }
   try {
     const r = await api(`/api/collections/${c.name}/search`, { body: requestBody() });
     if (seq !== searchSeq) return;
@@ -138,17 +145,18 @@ function viewSearch() {
   if (!c) return h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one on the Collections page, or start the server with --demo to load a sample catalogue.');
   const q = state.q;
   const input = h('input', { type: 'text', id: 'q', value: q.text, placeholder: `Search ${int(c.count)} documents in ${c.name}`, 'aria-label': 'Search text', autocomplete: 'off', spellcheck: 'false',
-    oninput: (e) => { q.text = e.target.value; scheduleSearch(); }, onkeydown: (e) => { if (e.key === 'Enter') scheduleSearch(0); } });
+    oninput: (e) => { q.text = e.target.value; if (q.like) { q.like = null; render(); } scheduleSearch(); }, onkeydown: (e) => { if (e.key === 'Enter') scheduleSearch(0); } });
+  const lit = q.like ? '' : q.mode;
   const modes = [['hybrid', 'Hybrid'], ['vector', 'Vector'], ['keyword', 'Keyword']];
-  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Search mode' }, modes.map(([m, name]) => h('button', { type: 'button', class: q.mode === m ? 'on' : '', 'aria-pressed': String(q.mode === m),
-    onclick: () => { q.mode = m; render(); scheduleSearch(0); } }, name)));
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Search mode' }, modes.map(([m, name]) => h('button', { type: 'button', class: lit === m ? 'on' : '', 'aria-pressed': String(lit === m),
+    onclick: () => { q.mode = m; q.like = null; render(); scheduleSearch(0); } }, name)));
   const slider = (name, min, max, step, value, show, set, title) => {
     const out = h('output', { class: 'mono' }, show(value));
     return h('label', { class: 'field', title }, name, h('input', { type: 'range', min, max, step, value, oninput: (e) => { const v = +e.target.value; set(v); out.textContent = show(v); scheduleSearch(60); } }), out);
   };
   const controls = h('div', { class: 'controls' }, seg,
-    q.mode === 'hybrid' && slider('Balance', 0, 1, 0.05, q.alpha, (v) => v === 0.5 ? 'even' : v > 0.5 ? `${Math.round(v * 100)}% vector` : `${Math.round((1 - v) * 100)}% keyword`, (v) => { q.alpha = v; }, 'How much the vector ranking counts against the keyword ranking'),
-    q.mode !== 'keyword' && slider('Effort (ef)', 8, 512, 8, q.ef, (v) => String(v), (v) => { q.ef = v; }, 'How many candidates the graph search keeps: higher is more accurate and slower'),
+    lit === 'hybrid' && slider('Balance', 0, 1, 0.05, q.alpha, (v) => v === 0.5 ? 'even' : v > 0.5 ? `${Math.round(v * 100)}% vector` : `${Math.round((1 - v) * 100)}% keyword`, (v) => { q.alpha = v; }, 'How much the vector ranking counts against the keyword ranking'),
+    lit !== 'keyword' && slider('Effort (ef)', 8, 512, 8, q.ef, (v) => String(v), (v) => { q.ef = v; }, 'How many candidates the graph search keeps: higher is more accurate and slower'),
     h('label', { class: 'field' }, 'Results', h('select', { onchange: (e) => { q.k = +e.target.value; scheduleSearch(0); } }, [5, 10, 20, 50].map((n) => h('option', { value: n, selected: q.k === n }, n)))));
 
   const facets = state.facets || {};
@@ -164,11 +172,13 @@ function viewSearch() {
       h('option', { value: '' }, 'Any'), f.values.map((v) => h('option', { value: v.value, selected: cur.eq === v.value }, f.type === 'boolean' ? (v.value === 'true' ? 'Yes' : 'No') : `${v.value} (${int(v.count)})`))));
   }).filter(Boolean);
   const anyFilter = Object.keys(filterJson()).length > 0;
-  const examples = c.name === 'catalogue' ? h('div', { class: 'chips' }, EXAMPLES.map((t) => h('button', { type: 'button', class: 'chip', onclick: () => { q.text = t; $('#q').value = t; scheduleSearch(0); } }, t))) : null;
+  const examples = c.name === 'catalogue' ? h('div', { class: 'chips' }, EXAMPLES.map((t) => h('button', { type: 'button', class: 'chip', onclick: () => { q.text = t; $('#q').value = t; if (q.like) { q.like = null; render(); } scheduleSearch(0); } }, t))) : null;
 
   const left = h('div', {},
     h('div', { class: 'card query' },
-      h('div', { class: 'query-row' }, h('div', { class: 'box' }, icon(['M21 21l-4.3-4.3', 'M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15z']), input), h('button', { class: 'primary', type: 'button', onclick: () => scheduleSearch(0) }, 'Search')),
+      h('div', { class: 'query-row' }, h('div', { class: 'box' }, icon(['M21 21l-4.3-4.3', 'M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15z']), input), h('button', { class: 'primary', type: 'button', onclick: () => { if (q.like) { q.like = null; render(); } scheduleSearch(0); } }, 'Search')),
+      q.like && h('div', { class: 'liked', role: 'status' }, icon(LIKE_ICON), h('span', {}, 'Documents like ', h('b', { class: 'mono' }, q.like.id), q.like.text && h('span', { class: 'muted' }, ` ${q.like.text}`)),
+        h('button', { type: 'button', class: 'link', onclick: () => { q.like = null; render(); scheduleSearch(0); $('#q').focus(); } }, q.text.trim() ? 'Back to the search' : 'Clear')),
       controls, examples,
       filterEls.length ? h('div', { class: 'filters' }, filterEls, anyFilter && h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
     h('div', { id: 'status', class: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
@@ -230,13 +240,14 @@ function paintResults() {
             v ? h('span', { class: 'pill vec' }, `Vector #${v.rank} · ${v.similarity.toFixed(3)}`) : r.mode === 'hybrid' && h('span', { class: 'muted' }, 'not in vector top list'),
             k ? h('span', { class: 'pill kw' }, `Keyword #${k.rank} · ${k.score.toFixed(2)}`) : r.mode === 'hybrid' && h('span', { class: 'muted' }, 'no keyword match'),
             h('span', { class: 'id' }, hit.id)),
-          e && h('div', { class: 'acts' },
-            h('button', { type: 'button', class: `link${open ? ' on' : ''}`, 'data-why': i, 'aria-expanded': String(open), 'aria-controls': `why-${i}`,
+          h('div', { class: 'acts' },
+            e && h('button', { type: 'button', class: `link${open ? ' on' : ''}`, 'data-why': i, 'aria-expanded': String(open), 'aria-controls': `why-${i}`,
               onclick: toggle(i, 'why', () => { if (open) state.open.delete(hit.id); else state.open.add(hit.id); }) },
               icon(['M6 9l6 6 6-6']), open ? 'Hide explanation' : 'Why this result?'),
             r.hits.length > 1 && h('button', { type: 'button', class: `link${comparing ? ' on' : ''}`, 'data-cmp': i, 'aria-pressed': String(comparing), title: 'Put two results side by side',
               onclick: toggle(i, 'cmp', () => { state.compare = comparing ? state.compare.filter((id) => id !== hit.id) : [...state.compare, hit.id].slice(-2); }) },
-              icon(['M8 4v16', 'M16 4v16', 'M4 8h4', 'M16 16h4']), comparing ? 'Comparing' : 'Compare')),
+              icon(['M8 4v16', 'M16 4v16', 'M4 8h4', 'M16 16h4']), comparing ? 'Comparing' : 'Compare'),
+            h('button', { type: 'button', class: 'link', title: 'Find the documents whose vectors are nearest to this one', onclick: () => likeThis(hit) }, icon(LIKE_ICON), 'More like this')),
           open && explainPanel(r, hit, i)));
     }));
   }
@@ -899,7 +910,7 @@ async function boot() {
 
 $('#collection').addEventListener('change', async (e) => {
   state.current = e.target.value; localStorage.setItem('quarry-collection', state.current);
-  state.q.filters = {}; state.result = null; state.group = -1; state.lastError = '';
+  state.q.filters = {}; state.q.like = null; state.result = null; state.group = -1; state.lastError = '';
   await loadFacetsAndMap(true); render(); scheduleSearch(0);
 });
 $('#theme').addEventListener('click', () => {
