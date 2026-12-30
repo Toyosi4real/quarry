@@ -183,7 +183,13 @@ class Bm25 {
     std::vector<Hit> out;
     if (withText_ == 0 || k == 0) return out;
     const double avg = averageLength();
-    std::unordered_map<uint32_t, float> scores;
+    // Scores are added up in a table with a slot per document, kept from one
+    // search to the next by each thread. Every score is above zero, so a slot
+    // that reads zero is a document not seen yet.
+    static thread_local std::vector<float> scores;
+    static thread_local std::vector<uint32_t> seen;
+    if (scores.size() < lengths_.size()) scores.resize(lengths_.size(), 0.0f);
+    seen.clear();
     for (const auto& term : uniqueTerms(query)) {
       auto it = postings_.find(term);
       if (it == postings_.end()) continue;
@@ -193,11 +199,13 @@ class Bm25 {
       const double idf = termWeight(df);
       for (const Posting& p : list) {
         if ((allow && !(*allow)[p.doc]) || (p.doc < gone_.size() && gone_[p.doc])) continue;
-        scores[p.doc] += float(idf * occurrenceWeight(p.tf, lengths_[p.doc], avg));
+        float& score = scores[p.doc];
+        if (score == 0.0f) seen.push_back(p.doc);
+        score += float(idf * occurrenceWeight(p.tf, lengths_[p.doc], avg));
       }
     }
-    out.reserve(scores.size());
-    for (const auto& [doc, s] : scores) out.push_back({s, doc});
+    out.reserve(seen.size());
+    for (const uint32_t doc : seen) { out.push_back({scores[doc], doc}); scores[doc] = 0.0f; }
     auto better = [](const Hit& a, const Hit& c) { return a.first != c.first ? a.first > c.first : a.second < c.second; };
     if (out.size() > k) {
       std::partial_sort(out.begin(), out.begin() + std::ptrdiff_t(k), out.end(), better);
