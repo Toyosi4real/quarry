@@ -79,8 +79,7 @@ class Filter {
         default: {
           int cmp = 0;
           if (v.is_number() && c.value.is_number()) {
-            double a = v.get<double>(), b = c.value.get<double>();
-            cmp = a < b ? -1 : (a > b ? 1 : 0);
+            cmp = compareNumbers(v, c.value);
           } else if (v.is_string() && c.value.is_string()) {
             cmp = v.get_ref<const std::string&>().compare(c.value.get_ref<const std::string&>());
             cmp = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
@@ -97,10 +96,25 @@ class Filter {
   }
 
  private:
+  // -1, 0 or 1. Whole numbers are compared as such: through a double, ids and
+  // timestamps above 2^53 that differ by one would count as the same number.
+  static int compareNumbers(const json& a, const json& b) {
+    auto order = [](auto x, auto y) { return x < y ? -1 : (x > y ? 1 : 0); };
+    if (!a.is_number_integer() || !b.is_number_integer()) return order(a.get<double>(), b.get<double>());
+    // Only a value stored as unsigned can be above the signed range.
+    auto negative = [](const json& v) { return !v.is_number_unsigned() && v.get<int64_t>() < 0; };
+    if (negative(a) != negative(b)) return negative(a) ? -1 : 1;
+    return negative(a) ? order(a.get<int64_t>(), b.get<int64_t>()) : order(a.get<uint64_t>(), b.get<uint64_t>());
+  }
+
+  static bool same(const json& a, const json& b) {
+    return a.is_number() && b.is_number() ? compareNumbers(a, b) == 0 : a == b;
+  }
+
   static bool equals(const json& field, const json& want) {
-    if (field == want) return true;
+    if (same(field, want)) return true;
     if (!field.is_array() || want.is_array()) return false;
-    for (const json& x : field) if (x == want) return true;
+    for (const json& x : field) if (same(x, want)) return true;
     return false;
   }
 

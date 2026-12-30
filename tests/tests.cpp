@@ -1921,6 +1921,21 @@ void testUnknownFields() {
   CHECK(r["hits"].size() == 1 && r["mode"] == "hybrid" && r["k"] == 10);
 }
 
+void testFilterNumbers() {
+  auto matches = [](const char* filter, const char* meta) { return Filter::parse(json::parse(filter)).matches(json::parse(meta)); };
+  // 2^53 and 2^53 + 1 are the same number as doubles.
+  CHECK(matches(R"({"n": {"gt": 9007199254740992}})", R"({"n": 9007199254740993})"));
+  CHECK(!matches(R"({"n": {"lte": 9007199254740992}})", R"({"n": 9007199254740993})"));
+  CHECK(!matches(R"({"n": 9007199254740992})", R"({"n": 9007199254740993})"));
+  // The largest unsigned number and -1 have the same bits.
+  CHECK(!matches(R"({"n": -1})", R"({"n": 18446744073709551615})"));
+  CHECK(!matches(R"({"n": {"in": [18446744073709551615]}})", R"({"n": [-1]})"));
+  CHECK(matches(R"({"n": {"gt": -1}})", R"({"n": 18446744073709551615})"));
+  CHECK(matches(R"({"n": {"lt": 0}})", R"({"n": -5})") && !matches(R"({"n": {"lt": -5}})", R"({"n": -5})"));
+  // Whole numbers and fractions still compare by value.
+  CHECK(matches(R"({"n": 2.0})", R"({"n": 2})") && matches(R"({"n": {"gte": 1.5, "lt": 2.5}})", R"({"n": 2})"));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1951,6 +1966,7 @@ int main() {
     {"whole numbers past the signed range are held to the limit", testLargeWholeNumbers},
     {"hits follow their rank when scores round to the same number", testRankOrder},
     {"misspelt fields are refused and nulls count as absent", testUnknownFields},
+    {"filters compare whole numbers exactly", testFilterNumbers},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
