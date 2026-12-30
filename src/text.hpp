@@ -12,9 +12,122 @@
 
 namespace quarry {
 
-// Lower-cased runs of ASCII letters and digits. Bytes above 127 are kept as
-// letters, so UTF-8 words stay whole (without case folding).
+// Reads one character of UTF-8 at `i` and moves past it. A byte that does not
+// belong to a valid sequence is returned as it is, with `raw` set.
+inline char32_t nextChar(std::string_view s, size_t& i, bool& raw) {
+  const auto byte = [&](size_t at) { return static_cast<unsigned char>(s[at]); };
+  const unsigned char c = byte(i++);
+  raw = false;
+  if (c < 0x80) return c;
+  const size_t more = c >= 0xF0 && c < 0xF5 ? 3 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xC2 && c < 0xE0 ? 1 : 0;
+  char32_t cp = more == 3 ? c & 0x07 : more == 2 ? c & 0x0F : c & 0x1F;
+  raw = more == 0 || i + more > s.size();
+  for (size_t j = 0; !raw && j < more; ++j) {
+    if ((byte(i + j) & 0xC0) != 0x80) raw = true;
+    cp = (cp << 6) | (byte(i + j) & 0x3F);
+  }
+  if (raw) return c;
+  i += more;
+  return cp;
+}
+
+inline void appendChar(std::string& out, char32_t c) {
+  if (c < 0x80) out.push_back(char(c));
+  else if (c < 0x800) { out.push_back(char(0xC0 | (c >> 6))); out.push_back(char(0x80 | (c & 0x3F))); }
+  else if (c < 0x10000) { out.push_back(char(0xE0 | (c >> 12))); out.push_back(char(0x80 | ((c >> 6) & 0x3F))); out.push_back(char(0x80 | (c & 0x3F))); }
+  else { out.push_back(char(0xF0 | (c >> 18))); out.push_back(char(0x80 | ((c >> 12) & 0x3F))); out.push_back(char(0x80 | ((c >> 6) & 0x3F))); out.push_back(char(0x80 | (c & 0x3F))); }
+}
+
+// Characters outside ASCII that separate words: punctuation, spaces, symbols.
+// Keep in step with WORD in ui/app.js.
+inline bool separates(char32_t c) {
+  return (c >= 0x80 && c < 0xC0 && c != 0xAA && c != 0xB2 && c != 0xB3 && c != 0xB5 && c != 0xB9 && c != 0xBA && !(c >= 0xBC && c <= 0xBE)) ||
+         c == 0xD7 || c == 0xF7 || (c >= 0x2000 && c <= 0x206F) || (c >= 0x20A0 && c <= 0x20CF) || (c >= 0x2190 && c <= 0x2BFF) ||
+         (c >= 0x3000 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || c == 0x3030 || c == 0x30FB || (c >= 0xFE10 && c <= 0xFE1F) ||
+         (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) ||
+         (c >= 0xFF5B && c <= 0xFF65) || c == 0xFFFD;
+}
+
+// Marks that sit inside a word without being seen: soft hyphens, joiners.
+inline bool invisible(char32_t c) { return c == 0xAD || c == 0x200C || c == 0x200D || c == 0x2060 || c == 0xFEFF || (c >= 0xFE00 && c <= 0xFE0F); }
+
+// Lower case for Latin, Greek and Cyrillic letters, and plain forms for the
+// full-width letters and digits of East Asian text.
+inline char32_t foldCase(char32_t c) {
+  if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+  if (c >= 0xC0 && c <= 0xDE) return c == 0xD7 ? c : c + 32;
+  if (c >= 0x100 && c <= 0x17F) {
+    if (c == 0x130) return 'i';
+    if (c == 0x178) return 0xFF;
+    if (c == 0x17F) return 's';
+    if (c == 0x131 || c == 0x138 || c == 0x149) return c;
+    const bool oddUpper = (c >= 0x139 && c <= 0x148) || c >= 0x179;
+    return (c & 1) == (oddUpper ? 1u : 0u) ? c + 1 : c;
+  }
+  if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
+  if (c == 0x386) return 0x3AC;
+  if (c >= 0x388 && c <= 0x38A) return c + 37;
+  if (c == 0x38C) return 0x3CC;
+  if (c == 0x38E || c == 0x38F) return c + 63;
+  if (c == 0x3C2) return 0x3C3;   // a sigma that ends a word
+  if (c >= 0x410 && c <= 0x42F) return c + 32;
+  if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F) || (c >= 0x1E00 && c <= 0x1E95) ||
+      (c >= 0x1EA0 && c <= 0x1EFF)) return c | 1;
+  if (c >= 0xFF21 && c <= 0xFF3A) return c - 0xFF21 + 'a';
+  if (c >= 0xFF41 && c <= 0xFF5A) return c - 0xFF41 + 'a';
+  if (c >= 0xFF10 && c <= 0xFF19) return c - 0xFF10 + '0';
+  return c;
+}
+
+// Chinese characters and Japanese kana, which are written without spaces.
+inline bool unspaced(char32_t c) {
+  return (c >= 0x3040 && c <= 0x30FF && c != 0x30FB) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) ||
+         (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3134F);
+}
+
+// The words of a text, for the keyword index: runs of letters and digits in
+// lower case. Text written without spaces is cut into overlapping pairs of
+// characters, so a word is found inside a sentence.
 inline std::vector<std::string> tokenize(std::string_view s) {
+  std::vector<std::string> out;
+  std::string cur, previous;   // the word being read; the last unspaced character
+  bool paired = false;         // whether `previous` is already part of a pair
+  auto endWord = [&] { if (!cur.empty()) { out.push_back(std::move(cur)); cur.clear(); } };
+  auto endRun = [&] {
+    if (!previous.empty() && !paired) out.push_back(previous);
+    previous.clear(); paired = false;
+  };
+  for (size_t i = 0; i < s.size();) {
+    bool raw = false;
+    const char32_t c = nextChar(s, i, raw);
+    if (raw) { endRun(); cur.push_back(char(c)); }
+    else if (c >= 0x80 && invisible(c)) continue;
+    else if (c < 0x80 ? !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) : separates(c)) { endWord(); endRun(); continue; }
+    else if (unspaced(c)) {
+      endWord();
+      std::string one;
+      appendChar(one, c);
+      if (!previous.empty()) { out.push_back(previous + one); paired = true; }
+      previous = std::move(one);
+      continue;
+    } else {
+      endRun();
+      if (cur.size() > 60 && c >= 0x80) endWord();   // never cut a character in two
+      appendChar(cur, foldCase(c));
+    }
+    if (cur.size() >= 64) endWord();
+  }
+  endWord();
+  endRun();
+  return out;
+}
+
+// The words the built-in embedder hashes: runs of ASCII letters and digits in
+// lower case, with every byte above 127 counted as a letter. It is simpler than
+// tokenize() and must stay as it is: vectors made with it are already stored,
+// and a query is only comparable with them if it is split the same way.
+inline std::vector<std::string> embedderWords(std::string_view s) {
   std::vector<std::string> out;
   std::string cur;
   for (unsigned char c : s) {
@@ -201,7 +314,7 @@ inline bool hashEmbed(std::string_view text, float* out, size_t dim) {
     uint64_t h = fnv1a(feature);
     out[h % dim] += ((h >> 63) ? -1.0f : 1.0f) * weight;
   };
-  std::vector<std::string> tokens = tokenize(text);
+  std::vector<std::string> tokens = embedderWords(text);
   std::string buf;
   for (size_t i = 0; i < tokens.size(); ++i) {
     const std::string& t = tokens[i];

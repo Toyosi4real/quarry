@@ -1962,6 +1962,34 @@ void testFilterOr() {
     CHECK_THROWS(Filter::parse(json::parse(bad)));
 }
 
+void testTokenizeUnicode() {
+  using Words = std::vector<std::string>;
+  // Typographic punctuation separates words as its plain form does.
+  CHECK((tokenize("a “quiet” keyboard—don’t… 5 µm") == Words{"a", "quiet", "keyboard", "don", "t", "5", "µm"}));
+  CHECK((tokenize("one\u00a0two\u3000three") == Words{"one", "two", "three"}));
+  // Capitals fold in Latin, Greek and Cyrillic, and full-width forms become plain.
+  CHECK((tokenize("CAFÉ Šárka ŻÓŁĆ") == Words{"café", "šárka", "żółć"}));
+  CHECK((tokenize("ΟΔΟΣ οδος Ёлка МОСКВА") == Words{"οδοσ", "οδοσ", "ёлка", "москва"}));
+  CHECK((tokenize("ＵＳＢ－Ｃ４") == Words{"usb", "c4"}));
+  CHECK(tokenize("co\u00adoperate") == Words{"cooperate"});   // a soft hyphen is not seen
+  // Text without spaces becomes pairs, and a lone character stands for itself.
+  CHECK((tokenize("東京都、駅 4K画質") == Words{"東京", "京都", "駅", "4k", "画質"}));
+  // Bytes that are not UTF-8 neither stop it nor swallow what follows.
+  CHECK((tokenize("abc\xff\xfe def \xe6\x9d") == Words{"abc\xff\xfe", "def", "\xe6\x9d"}));
+  // Long words are cut between characters, not inside one.
+  std::string accents;
+  for (int i = 0; i < 80; ++i) accents += "é";
+  for (const std::string& w : tokenize("x" + accents)) CHECK(json(w).dump().size() == w.size() + 2);
+  CHECK(tokenize(std::string(130, 'a')).size() == 3);
+
+  Config cfg;
+  cfg.name = "u"; cfg.dim = 64;
+  Collection c(cfg, "");
+  c.upsert(json::parse(R"([{"id": "1", "text": "a “quiet” keyboard"}, {"id": "2", "text": "静かなキーボードです"}, {"id": "3", "text": "CAFÉ"}])"));
+  auto found = [&](const char* q) { return ids(c.search({{"text", q}, {"mode", "keyword"}})); };
+  CHECK(found("quiet") == Words{"1"} && found("キーボード") == Words{"2"} && found("café") == Words{"3"});
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1995,6 +2023,7 @@ int main() {
     {"filters compare whole numbers exactly", testFilterNumbers},
     {"filters on what a document does not have", testFilterAbsence},
     {"filters combined with or", testFilterOr},
+    {"keywords in text beyond ASCII", testTokenizeUnicode},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

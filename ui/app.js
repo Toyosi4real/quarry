@@ -251,16 +251,41 @@ const planName = (plan) => ({ graph: 'graph search', exact: 'exact scan of filte
 const ordinal = (n) => { const t = n % 100, o = n % 10; return `${n}${t >= 11 && t <= 13 ? 'th' : o === 1 ? 'st' : o === 2 ? 'nd' : o === 3 ? 'rd' : 'th'}`; };
 const sentence = (t) => `${t.charAt(0).toUpperCase()}${t.slice(1)}.`;
 const share = (x, of) => `${Math.max(0, Math.min(100, 100 * x / (of || 1))).toFixed(1)}%`;
+// A run of letters and digits, then its stretches written with and without
+// spaces between words. Keep in step with separates() and unspaced() in src/text.hpp.
+const WORD = /[^\x00-\x2f\x3a-\x40\x5b-\x60\x7b-\xa9\xab\xac\xae-\xb1\xb4\xb6-\xb8\xbb\xbf\xd7\xf7\u2000-\u200b\u200e-\u205f\u2061-\u206f\u20a0-\u20cf\u2190-\u2bff\u3000-\u3004\u3008-\u3020\u3030\u30fb\ufe10-\ufe1f\ufe30-\ufe6f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\ufffd]+/gu;
+const STRETCH = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{3134f}]+|[^\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{3134f}]+/gu;
+const foldCase = (w) => w.replace(/[\u00ad\u200c\u200d\u2060\ufeff\ufe00-\ufe0f]/g, '').replace(/[\uff01-\uff5e]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+  .replace(/\u0130/g, 'i').toLowerCase().replace(/\u03c2/g, '\u03c3').replace(/\u017f/g, 's');
 // Splits text the way the engine does, so the words marked are the words scored.
 function markWords(text, words) {
   const out = [];
   let last = 0;
-  for (const m of text.matchAll(/[0-9A-Za-z\u0080-\uffff]+/g)) {
-    const term = m[0].replace(/[A-Z]/g, (ch) => ch.toLowerCase());
-    if (!words.has(term)) continue;
-    if (m.index > last) out.push(text.slice(last, m.index));
-    out.push(h('mark', { title: `"${term}" adds ${words.get(term).toFixed(2)} to the keyword score` }, m[0]));
-    last = m.index + m[0].length;
+  const mark = (from, to, terms) => {
+    if (from > last) out.push(text.slice(last, from));
+    const adds = terms.map((t) => `"${t}" adds ${words.get(t).toFixed(2)}`).join(', ');
+    out.push(h('mark', { title: `${adds} to the keyword score` }, text.slice(from, to)));
+    last = to;
+  };
+  for (const run of text.matchAll(WORD)) for (const m of run[0].matchAll(STRETCH)) {
+    const at = run.index + m.index, chars = [...m[0]];
+    if (!/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{3134f}]/u.test(chars[0])) {
+      const term = foldCase(m[0]);
+      if (words.has(term)) mark(at, at + m[0].length, [term]);
+      continue;
+    }
+    // Indexed as overlapping pairs: pairs that touch are marked as one stretch.
+    let pos = at, from = -1, to = -1, terms = [];
+    chars.forEach((ch, i) => {
+      const pair = chars.length === 1 ? ch : i + 1 < chars.length ? ch + chars[i + 1] : '';
+      if (pair && words.has(pair)) {
+        if (from < 0) from = pos;
+        to = pos + pair.length;
+        if (!terms.includes(pair)) terms.push(pair);
+      } else if (from >= 0 && pos + ch.length >= to) { mark(from, to, terms); from = -1; terms = []; }
+      pos += ch.length;
+    });
+    if (from >= 0) mark(from, to, terms);
   }
   out.push(text.slice(last));
   return out;

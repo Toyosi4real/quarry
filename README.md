@@ -13,7 +13,7 @@ Every product that puts a language model on top of private data needs retrieval:
 ## What it does
 
 - **Approximate nearest-neighbour search** with an HNSW graph index (cosine, dot product or Euclidean distance).
-- **Keyword search** with BM25.
+- **Keyword search** with BM25. Words are matched whatever their case in Latin, Greek and Cyrillic, typographic quotes and dashes separate them as plain ones do, and Chinese and Japanese text is indexed as pairs of characters.
 - **Hybrid search**: both result lists merged by reciprocal rank fusion, with a weight you can slide between them.
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `exists`, combined with AND, or with OR as `"$or": [filter, filter]`). A field that holds a list, such as tags, matches a value the list contains. A document without the field passes `ne`, `nin` and `"exists": false` only. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
