@@ -213,17 +213,17 @@ Snapshot names use `a-z`, `0-9`, `-` and `_` (1 to 80 characters), the same lett
 
 On an Apple M4, one core, release build.
 
-`quarry bench --n 20000 --dim 128`: 20,000 clustered vectors, 10 neighbours per query, indexed at about 5,400 vectors a second. An exact scan takes 271 µs per query.
+`quarry bench --n 20000 --dim 128`: 20,000 clustered vectors, 10 neighbours per query, indexed at about 9,000 vectors a second. An exact scan takes 167 µs per query.
 
 | Effort (`ef`) | Accuracy (recall@10) | Median query | Queries a second |
 |---:|---:|---:|---:|
-| 8 | 96.7% | 8 µs | 124,000 |
-| 16 | 99.2% | 10 µs | 94,000 |
-| 32 | 99.95% | 17 µs | 57,000 |
-| 64 | 100% | 28 µs | 35,000 |
-| 128 | 100% | 59 µs | 16,900 |
+| 8 | 96.7% | 7 µs | 145,000 |
+| 16 | 99.2% | 9 µs | 111,000 |
+| 32 | 99.95% | 14 µs | 68,600 |
+| 64 | 100% | 24 µs | 40,400 |
+| 128 | 100% | 51 µs | 19,300 |
 
-On the 12,000-product sample catalogue (256 dimensions), `ef` 16 finds 99.8% of true neighbours in 15 µs against 349 µs for an exact scan. A full hybrid search through the HTTP API, with filters, takes about 0.5 to 1.5 ms.
+On the 12,000-product sample catalogue (256 dimensions), `ef` 16 finds 99.9% of true neighbours in 11 µs against 182 µs for an exact scan. A full hybrid search through the HTTP API, with filters, takes about 0.5 to 1.5 ms.
 
 These are small collections that fit in memory on one machine; the numbers say nothing about behaviour at hundreds of millions of vectors.
 
