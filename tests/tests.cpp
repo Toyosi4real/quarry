@@ -2039,6 +2039,29 @@ void testCrc32() {
     CHECK(crc32(data.data() + cut, data.size() - cut, crc32(data.data(), cut)) == crc32(data.data(), data.size()));
 }
 
+void testOversizedMeta() {
+  const std::string dir = tempDir("meta");
+  Config cfg;
+  cfg.name = "m"; cfg.dim = 32;
+  {
+    Collection c(cfg, dir);
+    // 20 MB in a request, but over 64 MB once each number is written in full.
+    // It used to be accepted, and the next start dropped it and what followed.
+    json numbers = json::array();
+    for (int i = 0; i < 4000000; ++i) numbers.push_back(1e15);
+    CHECK_THROWS(c.upsert(json::array({{{"id", "big"}, {"text", "big"}, {"meta", {{"n", std::move(numbers)}}}}})));
+    c.upsert(json::array({{{"id", "ok"}, {"text", "fine"}, {"meta", {{"note", std::string(1000000, 'x')}}}}}));
+    CHECK(c.count() == 1);
+  }
+  { Collection c(cfg, dir); CHECK(c.tornBytes() == 0 && c.count() == 1); }
+  Wal w;
+  w.open(dir + "/other.log", [](std::string_view, uint64_t) {});
+  CHECK_THROWS(w.append(std::string(size_t(Wal::kMaxRecord) + 1, 'x')));
+  CHECK(w.size() == 0);
+  w.close();
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2075,6 +2098,7 @@ int main() {
     {"keywords in text beyond ASCII", testTokenizeUnicode},
     {"a repeated filter sees every write", testRepeatedFilter},
     {"checksums of every length and alignment", testCrc32},
+    {"metadata too large for a log record is refused, not lost later", testOversizedMeta},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

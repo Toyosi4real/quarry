@@ -80,7 +80,7 @@ class Collection {
     if (wal_.isOpen()) {
       for (const Prepared& p : batch) {
         Writer w;
-        w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.doc.meta.dump());
+        w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.meta);
         w.floats(p.vec.data(), p.vec.size());
         wal_.append(w.buf);
       }
@@ -799,7 +799,7 @@ class Collection {
   }
 
  private:
-  struct Prepared { Doc doc; std::vector<float> vec; };
+  struct Prepared { Doc doc; std::string meta; std::vector<float> vec; };   // `meta` is doc.meta as text, for the log
   // Which documents a filter keeps, as the collection stood at `version`.
   struct Kept { std::string filter; uint64_t version = 0; std::vector<uint8_t> bitmap; size_t count = 0; };
 
@@ -924,6 +924,10 @@ class Collection {
       if (!d["meta"].is_object()) throw std::invalid_argument(where + ".meta must be an object");
       p.doc.meta = d["meta"];
     }
+    // Measured as it is stored: written out in full, a number such as 1e15 is
+    // several times longer than it was in the request.
+    p.meta = p.doc.meta.dump();
+    if (p.meta.size() > (1u << 20)) throw std::invalid_argument(where + ".meta is longer than 1 MB");
     if (d.contains("vector") && !d["vector"].is_null()) {
       p.vec = readVector(d["vector"], where + ".vector");
     } else if (cfg_.embedder == "hash") {

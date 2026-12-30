@@ -144,6 +144,9 @@ class Wal {
   uint64_t size() const { return size_ + pending_.size(); }
 
   void append(std::string_view payload) {
+    // Reading stops at a record over the limit as if it were damage, which
+    // would lose it and everything after it at the next start.
+    if (payload.size() > kMaxRecord) throw std::length_error("a log record cannot be larger than 64 MB");
     uint32_t head[2] = {uint32_t(payload.size()), crc32(payload.data(), payload.size())};
     pending_.append(reinterpret_cast<const char*>(head), 8);
     pending_.append(payload);
