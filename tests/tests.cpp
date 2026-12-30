@@ -1823,6 +1823,9 @@ void testHnswDuplicates() {
     found += !got.empty() && got[0].second == i ? 1 : 0;
   }
   CHECK(found == 1000);
+  // The figures describe the nodes that carry links, and count the copies apart.
+  const Hnsw::Stats figures = g.stats();
+  CHECK(figures.nodes == n && figures.copies == 999 && figures.degreeHist[0] == 0 && figures.avgDegree > 10);
   // The copies come back in the order an exact scan gives them, and one kept
   // by a filter is found even when the first of them is not.
   auto got = g.search(arena.data(), 100, 100, nullptr);

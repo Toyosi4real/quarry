@@ -462,6 +462,7 @@ class Collection {
     out["max_level"] = hs.maxLevel;
     out["avg_degree"] = hs.avgDegree;
     out["degree_hist"] = hs.degreeHist;
+    out["repeated_vectors"] = hs.copies;   // entries whose vector is exactly that of an earlier one
     out["vector_bytes"] = arena_.size() * sizeof(float);
     out["graph_bytes"] = hs.linkBytes;
     out["text_bytes"] = textBytes;

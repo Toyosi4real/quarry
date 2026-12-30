@@ -36,7 +36,8 @@ class Hnsw {
     int maxLevel = -1;
     std::vector<uint32_t> perLevel;      // nodes whose top level is i
     std::vector<uint32_t> degreeHist;    // level-0 degree -> node count
-    double avgDegree = 0;
+    double avgDegree = 0;                // over the nodes that are linked, not their copies
+    uint32_t copies = 0;                 // nodes chained to an earlier one with the same vector
     size_t linkBytes = 0;
   };
 
@@ -116,8 +117,11 @@ class Hnsw {
     s.maxLevel = maxLevel_;
     s.perLevel.assign(size_t(std::max(maxLevel_, 0)) + 1, 0);
     s.degreeHist.assign(size_t(M0_) + 1, 0);
+    std::vector<uint8_t> copy(s.nodes, 0);
+    for (uint32_t t : nextTwin_) if (t != kNone) { copy[t] = 1; ++s.copies; }
     uint64_t total = 0;
     for (uint32_t i = 0; i < s.nodes; ++i) {
+      if (copy[i]) continue;
       if (levels_[i] < s.perLevel.size()) s.perLevel[levels_[i]]++;
       uint32_t deg = links(i, 0)[0];
       s.degreeHist[std::min<uint32_t>(deg, uint32_t(M0_))]++;
@@ -125,7 +129,7 @@ class Hnsw {
       s.linkBytes += upper_[i].size() * sizeof(uint32_t);
     }
     s.linkBytes += (links0_.size() + nextTwin_.size()) * sizeof(uint32_t);
-    s.avgDegree = s.nodes ? double(total) / s.nodes : 0;
+    s.avgDegree = s.nodes > s.copies ? double(total) / (s.nodes - s.copies) : 0;
     return s;
   }
 
