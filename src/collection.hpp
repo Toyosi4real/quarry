@@ -357,7 +357,7 @@ class Collection {
       efs.clear();
       for (const json& e : req["efs"]) {
         if (!e.is_number_integer()) throw std::invalid_argument("'efs' must be a list of whole numbers");
-        efs.push_back(size_t(std::clamp<long long>(e.get<long long>(), 1, 4000)));
+        efs.push_back(size_t(std::clamp<long long>(wholeNumber(e), 1, 4000)));
       }
     }
     std::shared_lock lk(mu_);
@@ -800,7 +800,14 @@ class Collection {
   static long long intField(const json& req, const char* name, long long fallback) {
     if (!req.is_object() || !req.contains(name) || req[name].is_null()) return fallback;
     if (!req[name].is_number_integer()) throw std::invalid_argument(std::string("'") + name + "' must be a whole number");
-    return req[name].get<long long>();
+    return wholeNumber(req[name]);
+  }
+  // Read as signed, a whole number above 2^63 would wrap to a negative one and
+  // then be raised to the smallest value allowed instead of held to the largest.
+  static long long wholeNumber(const json& v) {
+    if (v.is_number_unsigned() && v.get<unsigned long long>() > (unsigned long long)std::numeric_limits<long long>::max())
+      return std::numeric_limits<long long>::max();
+    return v.get<long long>();
   }
 
   // Reciprocal rank fusion, scaled so first place scores 1. A document

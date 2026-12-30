@@ -1876,6 +1876,19 @@ void testExtremeVectors() {
   }
 }
 
+void testLargeWholeNumbers() {
+  Config cfg;
+  cfg.name = "n"; cfg.dim = 32;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 260; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  const json r = c.search(json::parse(R"({"text": "keyboard", "mode": "vector", "k": 18446744073709551615, "ef": 18446744073709551615})"));
+  CHECK(r["k"] == 200 && r["hits"].size() == 200 && r["ef"] == 4000);
+  CHECK(c.search(json::parse(R"({"text": "keyboard", "k": -9223372036854775808})"))["k"] == 1);
+  CHECK(c.bench(json::parse(R"({"queries": 10, "k": 1, "efs": [18446744073709551615]})"))["runs"][0]["ef"] == 4000);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1903,6 +1916,7 @@ int main() {
     {"server status, request counts and the slow query log", testStatusAndSlowQueries},
     {"copies of one vector do not cut the graph apart", testHnswDuplicates},
     {"vectors with very large and very small values", testExtremeVectors},
+    {"whole numbers past the signed range are held to the limit", testLargeWholeNumbers},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
