@@ -2346,6 +2346,23 @@ void testBearerScheme() {
   for (const char* bad : {"", "Bearer", "Bearer S3CRET", "Basic s3cret", "s3cret", "Bearer s3cret2"}) CHECK(status(bad) == 401);
 }
 
+void testPageHeaders() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  auto r = cli.Get("/");
+  CHECK(r && r->status == 200 && r->get_header_value("X-Frame-Options") == "DENY");
+  const std::string policy = r->get_header_value("Content-Security-Policy");
+  CHECK(policy.find("frame-ancestors 'none'") != std::string::npos && policy.find("script-src 'self' 'sha256-") != std::string::npos);
+  // The policy names the page's one inline script; a second would be blocked.
+  size_t inlineScripts = 0;
+  for (size_t at = 0; (at = r->body.find("<script>", at)) != std::string::npos; ++at) ++inlineScripts;
+  CHECK(inlineScripts == 1);
+  r = cli.Get("/api/collections");
+  CHECK(r && r->get_header_value("Cache-Control") == "no-store");
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2395,6 +2412,7 @@ int main() {
     {"malformed requests say where they went wrong", testJsonErrors},
     {"pages on other sites cannot write to an open server", testCrossSite},
     {"the authorization scheme in any case", testBearerScheme},
+    {"the console cannot be framed or load anything from elsewhere", testPageHeaders},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

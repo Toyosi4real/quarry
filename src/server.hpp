@@ -59,6 +59,19 @@ inline std::string whereJsonBroke(const std::string& message) {
   return out;
 }
 
+// The one script written into the page itself, which sets the theme before
+// anything is drawn, named by its hash for the content security policy.
+inline const std::string& themeScriptHash() {
+  static const std::string hash = [] {
+    const Asset page = uiIndexHtml();
+    const std::string_view html(reinterpret_cast<const char*>(page.data), page.size);
+    const size_t from = html.find("<script>") + 8, to = html.find("</script>", from);
+    const auto digest = sha256(html.substr(from, to - from));
+    return "sha256-" + httplib::detail::base64_encode(std::string(digest.begin(), digest.end()));
+  }();
+  return hash;
+}
+
 inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions& opt) {
   using httplib::Request;
   using httplib::Response;
@@ -167,6 +180,15 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   svr.set_pre_routing_handler([ownAdmin, admin, enforced, identify, needsWrite, fromAnotherSite, fail](const Request& req, Response& res) {
     res.set_header("X-Content-Type-Options", "nosniff");
+    res.set_header("Referrer-Policy", "no-referrer");
+    if (req.path.rfind("/api/", 0) == 0) res.set_header("Cache-Control", "no-store");   // documents, and once a new key
+    else {
+      // The console loads only what this server sends, and no other site may
+      // show it in a frame, where a click could be lured onto its buttons.
+      res.set_header("Content-Security-Policy", "default-src 'self'; script-src 'self' '" + themeScriptHash() + "'; style-src 'self' 'unsafe-inline'; "
+                                                "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+      res.set_header("X-Frame-Options", "DENY");
+    }
     if (req.path.rfind("/api/", 0) == 0 && !enforced() && fromAnotherSite(req)) {
       admin->metrics.forbidden.fetch_add(1, std::memory_order_relaxed);
       fail(res, 403, "this request came from a page on another site (" + req.get_header_value("Origin") + "), which may not change this server");
