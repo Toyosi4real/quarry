@@ -2463,6 +2463,36 @@ void testSearchPages() {
   for (int bad : {-1, 991}) CHECK_THROWS(c.search({{"text", "robot vacuum"}, {"offset", bad}}));
 }
 
+void testSearchLike() {
+  Config cfg;
+  cfg.name = "l"; cfg.dim = 64; cfg.embedder = "none";
+  Collection c(cfg, "");
+  const std::vector<float> vs = randomVectors(500, 64, 31, true);
+  json docs = json::array();
+  for (int i = 0; i < 500; ++i)
+    docs.push_back({{"id", i}, {"text", i % 2 ? "odd one" : "even one"}, {"vector", std::vector<float>(vs.begin() + i * 64, vs.begin() + (i + 1) * 64)}, {"meta", {{"half", i < 250}}}});
+  c.upsert(docs);
+  for (bool exact : {false, true}) {
+    // The same as searching with its vector, without the document itself.
+    const json r = c.search({{"like", 42}, {"k", 5}, {"ef", 200}, {"exact", exact}});
+    const auto withItself = ids(c.search({{"vector", docs[42]["vector"]}, {"k", 6}, {"ef", 200}, {"exact", exact}}));
+    CHECK(r["mode"] == "vector" && withItself[0] == "42");
+    CHECK(ids(r) == std::vector<std::string>(withItself.begin() + 1, withItself.end()));
+    CHECK(r["hits"][0]["vector"]["rank"] == 1);
+  }
+  // With a filter it does not have to pass itself, and with text both lists leave it out.
+  json r = c.search({{"like", "42"}, {"filter", {{"half", false}}}, {"k", 5}});
+  CHECK(r["hits"].size() == 5 && r["matched"] == 250);
+  r = c.search({{"like", 42}, {"text", "even"}, {"k", 200}});
+  const auto found = ids(r);
+  CHECK(r["mode"] == "hybrid" && found.size() == 200 && std::count(found.begin(), found.end(), "42") == 0);
+  bool missing = false;
+  try { c.search({{"like", "nope"}}); } catch (const NotFound&) { missing = true; }
+  CHECK(missing);
+  CHECK_THROWS(c.search({{"like", 1}, {"vector", docs[1]["vector"]}}));
+  CHECK_THROWS(c.search({{"like", 1.5}}));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2516,6 +2546,7 @@ int main() {
     {"walking over every document", testListDocuments},
     {"deleting many documents at once", testDeleteMany},
     {"pages of results fit together", testSearchPages},
+    {"documents like a stored one", testSearchLike},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

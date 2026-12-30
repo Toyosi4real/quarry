@@ -124,7 +124,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET /api/collections/{name}/docs?limit=100&after=` | Documents in order of id, up to 1,000 a page. `next` in the answer is the `after` of the following page, or `null` at the end. `vector=true` includes the stored vectors |
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch (with `?vector=true`, its vector too), delete one |
 | `POST /api/collections/{name}/docs/delete` | Delete many at once: `{"ids": [...]}`, or `{"filter": {...}}` for every document that passes. Answers how many were `deleted` |
-| `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages) |
+| `POST /api/collections/{name}/search` | `text` and/or `vector`, or `like` (the id of a stored document, to find others near it), `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |

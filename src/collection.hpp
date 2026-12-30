@@ -205,13 +205,21 @@ class Collection {
   json search(const json& req) const {
     auto t0 = std::chrono::steady_clock::now();
     if (!req.is_object()) throw std::invalid_argument("search request must be an object");
-    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain", "offset"});
+    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain", "offset", "like"});
     std::string text;
     if (req.contains("text") && !req["text"].is_null()) {
       if (!req["text"].is_string()) throw std::invalid_argument("'text' must be a string");
       text = req["text"].get<std::string>();
     }
     bool hasVec = req.contains("vector") && !req["vector"].is_null();
+    // "like" asks for documents near one that is stored, leaving that one out.
+    std::string like;
+    if (req.contains("like") && !req["like"].is_null()) {
+      if (hasVec) throw std::invalid_argument("send 'like' or 'vector', not both");
+      like = idOf(req["like"], "'like'");
+      hasVec = true;
+    }
+    const bool byLike = req.contains("like") && !req["like"].is_null();
     size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 200));
     const bool paged = req.contains("offset") && !req["offset"].is_null();
     const long long offsetAsked = intField(req, "offset", 0);
@@ -245,7 +253,7 @@ class Collection {
       if (canVector && canKeyword) mode = "hybrid";
       else if (canVector) mode = "vector";
       else if (canKeyword) mode = "keyword";
-      else throw std::invalid_argument("search needs 'text' or 'vector'");
+      else throw std::invalid_argument("search needs 'text', 'vector' or 'like'");
     } else if (mode == "vector") {
       if (!canVector) throw std::invalid_argument(text.empty() ? "vector search needs 'vector' or 'text'"
                                                                : "this collection has no embedder: send 'vector'");
@@ -260,7 +268,8 @@ class Collection {
 
     std::vector<float> q;
     if (useVector) {
-      if (hasVec) q = readVector(req["vector"], "vector");
+      if (byLike) {}   // copied below, with the collection locked
+      else if (hasVec) q = readVector(req["vector"], "vector");
       else {
         q.resize(cfg_.dim);
         if (!hashEmbed(text, q.data(), cfg_.dim)) throw std::invalid_argument("'text' has no searchable words");
@@ -269,6 +278,13 @@ class Collection {
 
     auto lk = reading();
     const size_t n = docs_.size();
+    uint32_t itself = UINT32_MAX;
+    if (byLike) {
+      const auto it = idmap_.find(like);
+      if (it == idmap_.end()) throw NotFound("no document with id '" + like + "'");
+      itself = it->second;
+      if (useVector) q.assign(vec(itself), vec(itself) + cfg_.dim);
+    }
     const std::vector<uint8_t>* allow = nullptr;
     std::shared_ptr<const Kept> kept;
     size_t matched = liveCount_;
@@ -297,12 +313,19 @@ class Collection {
     // a graph where almost every node is rejected.
     const size_t exactLimit = std::max<size_t>(2000, n / 20);
     if (matched > 0) {
+      // One more than needed when the document asked about will be taken out.
+      const size_t want = fetch + (byLike ? 1 : 0);
+      auto leaveOut = [&](auto& list) {
+        if (byLike) list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& h) { return h.second == itself; }), list.end());
+        if (list.size() > fetch) list.resize(fetch);
+      };
       if (useVector) {
         bool exact = wantExact || (!filter.empty() && matched <= exactLimit);
-        if (exact) { vhits = exactScan(q.data(), fetch, allow); plan = "exact"; }
-        else { vhits = hnsw_.search(q.data(), fetch, ef, allow); plan = "graph"; }
+        if (exact) { vhits = exactScan(q.data(), want, allow); plan = "exact"; }
+        else { vhits = hnsw_.search(q.data(), want, std::max(ef, want), allow); plan = "graph"; }
+        leaveOut(vhits);
       }
-      if (useKeyword) khits = bm25_.search(terms, fetch, allow);
+      if (useKeyword) { khits = bm25_.search(terms, want, allow); leaveOut(khits); }
       if (!useVector) plan = "keyword";
     }
 

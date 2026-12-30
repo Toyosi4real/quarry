@@ -356,7 +356,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
                 {"mode", out["mode"]}, {"plan", out["plan"]}, {"k", out["k"]}, {"hits", out["hits"].size()},
                 {"matched", out["matched"]}, {"total", out["total"]}, {"ef", out.contains("ef") ? out["ef"] : json()},
                 {"text", b.contains("text") && b["text"].is_string() ? json(clipped(b["text"].get<std::string>(), 200)) : json()},
-                {"has_vector", b.contains("vector") && !b["vector"].is_null()},
+                {"has_vector", b.contains("vector") && !b["vector"].is_null()}, {"like", b.contains("like") ? b["like"] : json()},
                 {"exact", b.contains("exact") && b["exact"].is_boolean() && b["exact"].get<bool>()},
                 {"filter", b.contains("filter") && !b["filter"].is_null() ? json(clipped(b["filter"].dump(-1, ' ', false, json::error_handler_t::replace), 300)) : json()}};
       admin->slow.add(std::move(e));
