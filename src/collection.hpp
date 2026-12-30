@@ -132,12 +132,41 @@ class Collection {
     return true;
   }
 
-  std::optional<json> get(const std::string& id) const {
+  std::optional<json> get(const std::string& id, bool withVector = false) const {
     auto lk = reading();
     auto it = idmap_.find(id);
     if (it == idmap_.end()) return std::nullopt;
-    const Doc& d = docs_[it->second];
-    return json{{"id", d.id}, {"text", d.text}, {"meta", d.meta}};
+    return document(it->second, withVector);
+  }
+
+  // Up to `limit` documents in order of id, starting after `after`. `next` is
+  // what to pass as `after` for the page that follows, or null at the end. The
+  // order does not depend on when documents were written, so a walk over all
+  // pages meets every document that is there throughout, exactly once.
+  json list(const std::string& after, size_t limit, bool withVectors) const {
+    auto lk = reading();
+    limit = std::clamp<size_t>(limit, 1, 1000);
+    // The smallest ids past `after`, with one spare to tell whether more follow.
+    std::vector<std::pair<std::string_view, uint32_t>> page;
+    for (const auto& [id, iid] : idmap_) {
+      if (id <= after) continue;
+      if (page.size() > limit) {
+        if (page.front().first <= id) continue;
+        std::pop_heap(page.begin(), page.end());
+        page.pop_back();
+      }
+      page.emplace_back(id, iid);
+      std::push_heap(page.begin(), page.end());
+    }
+    std::sort_heap(page.begin(), page.end());
+    json out = {{"docs", json::array()}, {"total", liveCount_}, {"next", nullptr}};
+    size_t bytes = 0;
+    for (size_t i = 0; i < page.size(); ++i) {
+      if (i == limit || bytes > (16u << 20)) { out["next"] = std::string(page[i - 1].first); break; }
+      bytes += docs_[page[i].second].text.size() + (withVectors ? size_t(cfg_.dim) * 12 : 0);
+      out["docs"].push_back(document(page[i].second, withVectors));
+    }
+    return out;
   }
 
   json search(const json& req) const {
@@ -1000,6 +1029,13 @@ class Collection {
       throw std::invalid_argument(where + " has no 'vector' and this collection has no embedder");
     }
     return p;
+  }
+
+  json document(uint32_t iid, bool withVector) const {
+    const Doc& d = docs_[iid];
+    json out = {{"id", d.id}, {"text", d.text}, {"meta", d.meta}};
+    if (withVector) out["vector"] = std::vector<float>(vec(iid), vec(iid) + cfg_.dim);
+    return out;
   }
 
   // Whether the collection already holds this document, to the last digit.

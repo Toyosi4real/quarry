@@ -239,6 +239,13 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return size_t(std::stoul(s));
   };
 
+  auto flagParam = [](const Request& req, const char* name) {
+    if (!req.has_param(name)) return false;
+    const std::string s = req.get_param_value(name);
+    if (s != "true" && s != "false") throw std::invalid_argument(std::string("'") + name + "' must be true or false");
+    return s == "true";
+  };
+
   auto asset = [](Asset (*get)(), const char* type) {
     return [get, type](const Request&, Response& res) {
       Asset a = get();
@@ -307,9 +314,13 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return json{{"upserted", n}, {"unchanged", unchanged}, {"count", c->count()}};
   }));
 
+  svr.Get(one + "/docs", api("GET /api/collections/{name}/docs", [&db, wholeParam, flagParam](const Request& req, Response&) {
+    return db.get(req.matches[1])->list(req.get_param_value("after"), wholeParam(req, "limit", 100), flagParam(req, "vector"));
+  }));
+
   // Not (.+), which stops at a line break: an id may hold any character.
-  svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
-    auto d = db.get(req.matches[1])->get(req.matches[2]);
+  svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db, flagParam](const Request& req, Response&) {
+    auto d = db.get(req.matches[1])->get(req.matches[2], flagParam(req, "vector"));
     if (!d) throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return *d;
   }));

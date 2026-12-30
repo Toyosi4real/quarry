@@ -2363,6 +2363,48 @@ void testPageHeaders() {
   CHECK(r && r->get_header_value("Cache-Control") == "no-store");
 }
 
+void testListDocuments() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  auto c = db.create(Database::parseConfig({{"name", "all"}, {"dim", 32}}));
+  const std::string base = "/api/collections/all/docs";
+  auto page = [&](const std::string& query) { auto r = cli.Get(base + query); return r && r->status == 200 ? json::parse(r->body) : json(); };
+  CHECK(page("")["docs"].empty() && page("")["next"].is_null());
+  json docs = json::array();
+  for (uint64_t i = 0; i < 250; ++i) docs.push_back(demo::product(i));
+  c->upsert(docs);
+  std::vector<std::string> seen;
+  std::string after;
+  for (int pages = 0; pages < 10; ++pages) {
+    const json p = page("?limit=100&after=" + after);
+    CHECK(p["total"] == 250);
+    for (const json& d : p["docs"]) seen.push_back(d["id"]);
+    // Writing meanwhile does not make the walk skip or repeat documents.
+    json changed = demo::product(30);
+    changed["text"] = "changed on page " + std::to_string(pages);
+    c->upsert(json::array({changed}));
+    if (p["next"].is_null()) break;
+    after = p["next"];
+  }
+  CHECK(seen.size() == 250 && std::is_sorted(seen.begin(), seen.end()) && std::set<std::string>(seen.begin(), seen.end()).size() == 250);
+  CHECK(page("?limit=250")["next"].is_null() && page("?limit=249")["next"] == "sku-000249");
+  CHECK(page("?after=sku-000250")["docs"].empty());
+
+  // What it lists with vectors can be sent to another collection as it is.
+  const json full = page("?limit=1000&vector=true");
+  CHECK(full["docs"].size() == 250 && full["docs"][0]["vector"].size() == 32);
+  auto copy = db.create(Database::parseConfig({{"name", "copy"}, {"dim", 32}, {"embedder", "none"}}));
+  copy->upsert(full["docs"]);
+  const json query = {{"vector", full["docs"][7]["vector"]}, {"k", 5}};
+  CHECK(ids(copy->search(query)) == ids(c->search(query)));
+  auto r = cli.Get(base + "/sku-000001?vector=true");
+  CHECK(r && json::parse(r->body)["vector"] == full["docs"][0]["vector"]);
+  CHECK(!page("?limit=1")["docs"][0].contains("vector"));
+  for (const char* bad : {"?limit=ten", "?limit=-1", "?vector=yes"}) CHECK(cli.Get(base + bad)->status == 400);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2413,6 +2455,7 @@ int main() {
     {"pages on other sites cannot write to an open server", testCrossSite},
     {"the authorization scheme in any case", testBearerScheme},
     {"the console cannot be framed or load anything from elsewhere", testPageHeaders},
+    {"walking over every document", testListDocuments},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
