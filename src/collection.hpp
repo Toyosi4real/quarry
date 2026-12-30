@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -852,6 +853,10 @@ class Collection {
     }
     if (cfg_.metric == Metric::Cosine && !normalize(out.data(), cfg_.dim))
       throw std::invalid_argument(where + " is all zeros, which has no direction for cosine similarity");
+    // Any two vectors within this length have a finite distance. Beyond it a
+    // score could be infinite or not a number, which has no place in a ranking.
+    if (cfg_.metric != Metric::Cosine && !(dot(out.data(), out.data(), cfg_.dim) < std::numeric_limits<float>::max() / 4))
+      throw std::invalid_argument(where + " is too long: its values are too large to compare as 32-bit floats");
     return out;
   }
 

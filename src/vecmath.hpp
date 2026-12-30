@@ -52,7 +52,14 @@ inline float l2sq(const float* a, const float* b, size_t n) {
 // Returns false for a zero vector, which has no direction to normalise.
 inline bool normalize(float* v, size_t n) {
   float s = std::sqrt(dot(v, v, n));
-  if (!(s > 0.0f) || !std::isfinite(s)) return false;
+  if (!(s > 1e-15f) || !std::isfinite(s)) {
+    // The squares overflowed or vanished. Bring the largest value to 1 first.
+    float top = 0;
+    for (size_t i = 0; i < n; ++i) top = std::fmax(top, std::fabs(v[i]));
+    if (!(top > 0.0f) || !std::isfinite(top)) return false;
+    for (size_t i = 0; i < n; ++i) v[i] /= top;
+    s = std::sqrt(dot(v, v, n));
+  }
   float inv = 1.0f / s;
   for (size_t i = 0; i < n; ++i) v[i] *= inv;
   return true;

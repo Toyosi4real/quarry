@@ -1854,6 +1854,28 @@ void testHnswDuplicates() {
   CHECK(from.load(old) && from.check().reachable == 50);
 }
 
+void testExtremeVectors() {
+  float big[] = {3e30f, 4e30f}, tiny[] = {3e-30f, 4e-30f}, denormal[] = {0, 1e-45f};
+  for (float* v : {big, tiny}) {
+    CHECK(normalize(v, 2));
+    CHECK(std::fabs(v[0] - 0.6f) < 1e-6f && std::fabs(v[1] - 0.8f) < 1e-6f);
+  }
+  CHECK(normalize(denormal, 2) && denormal[1] == 1.0f);
+  // Under dot product and distance, lengths whose squares overflow are refused:
+  // they used to give scores that were not numbers.
+  for (Metric m : {Metric::Dot, Metric::L2}) {
+    Config cfg;
+    cfg.name = "x"; cfg.dim = 2; cfg.metric = m; cfg.embedder = "none";
+    Collection c(cfg, "");
+    CHECK_THROWS(c.upsert(json::parse(R"([{"id": "a", "vector": [3e38, 3e38]}])")));
+    c.upsert(json::parse(R"([{"id": "a", "vector": [5e18, 5e18]}, {"id": "b", "vector": [-5e18, -5e18]}])"));
+    CHECK_THROWS(c.search(json::parse(R"({"vector": [3e38, -3e38]})")));
+    const json hits = c.search(json::parse(R"({"vector": [5e18, 5e18]})"))["hits"];
+    CHECK(hits.size() == 2 && hits[0]["id"] == "a");
+    for (const json& h : hits) CHECK(std::isfinite(h["score"].get<double>()));
+  }
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1880,6 +1902,7 @@ int main() {
     {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
     {"server status, request counts and the slow query log", testStatusAndSlowQueries},
     {"copies of one vector do not cut the graph apart", testHnswDuplicates},
+    {"vectors with very large and very small values", testExtremeVectors},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
