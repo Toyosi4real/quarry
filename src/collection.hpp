@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -170,14 +171,12 @@ class Collection {
     std::shared_lock lk(mu_);
     const size_t n = docs_.size();
     const std::vector<uint8_t>* allow = nullptr;
-    std::vector<uint8_t> bitmap;
+    std::shared_ptr<const Kept> kept;
     size_t matched = liveCount_;
     if (!filter.empty()) {
-      bitmap.assign(n, 0);
-      matched = 0;
-      for (size_t i = 0; i < n; ++i)
-        if (live_[i] && filter.matches(docs_[i].meta)) { bitmap[i] = 1; ++matched; }
-      allow = &bitmap;
+      kept = evaluate(filter, req["filter"].dump(-1, ' ', false, json::error_handler_t::replace));
+      matched = kept->count;
+      allow = &kept->bitmap;
     } else if (dead_ > 0) {
       allow = &live_;
     }
@@ -303,15 +302,15 @@ class Collection {
                 {"matched", matched}, {"total", liveCount_}};
     if (useVector) out["ef"] = ef;
     if (explain) {
-      const std::string kept = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
+      const std::string keeps = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
       const std::string limit = "the " + std::to_string(exactLimit) + " an exact scan is used for";
       std::string reason;
       if (matched == 0) reason = "no document passes the filter, so nothing was searched";
       else if (plan == "keyword") reason = filter.empty() ? "keyword mode reads the word index only"
-                                                          : "keyword mode reads the word index only; " + kept;
+                                                          : "keyword mode reads the word index only; " + keeps;
       else if (plan == "exact" && wantExact) reason = "'exact' was set, so the query was compared with every document" + std::string(filter.empty() ? "" : " that passes the filter");
-      else if (plan == "exact") reason = kept + ", within " + limit + ", so the query was compared with each of them";
-      else if (!filter.empty()) reason = kept + ", more than " + limit + ", so the filter was applied inside the graph search";
+      else if (plan == "exact") reason = keeps + ", within " + limit + ", so the query was compared with each of them";
+      else if (!filter.empty()) reason = keeps + ", more than " + limit + ", so the filter was applied inside the graph search";
       else reason = "no filter, so the graph was searched at effort " + std::to_string(ef);
       json x = {{"plan", plan}, {"reason", reason}, {"filtered", !filter.empty()}, {"matched", matched},
                 {"total", liveCount_}, {"exact_limit", exactLimit}, {"candidates", fetch}};
@@ -801,6 +800,35 @@ class Collection {
 
  private:
   struct Prepared { Doc doc; std::vector<float> vec; };
+  // Which documents a filter keeps, as the collection stood at `version`.
+  struct Kept { std::string filter; uint64_t version = 0; std::vector<uint8_t> bitmap; size_t count = 0; };
+
+  // Applications tend to send the same few filters again and again (one
+  // customer's documents, what is in stock), and checking every document is
+  // most of the cost of a filtered search, so the latest answers are kept
+  // until the next write. Call with the collection locked.
+  std::shared_ptr<const Kept> evaluate(const Filter& filter, std::string text) const {
+    {
+      std::lock_guard fl(filtersMu_);
+      for (size_t i = 0; i < filters_.size(); ++i) {
+        if (filters_[i]->version != version_ || filters_[i]->filter != text) continue;
+        std::rotate(filters_.begin(), filters_.begin() + std::ptrdiff_t(i), filters_.begin() + std::ptrdiff_t(i) + 1);
+        return filters_.front();
+      }
+    }
+    auto kept = std::make_shared<Kept>();
+    kept->filter = std::move(text);
+    kept->version = version_;
+    kept->bitmap.assign(docs_.size(), 0);
+    for (size_t i = 0; i < docs_.size(); ++i)
+      if (live_[i] && filter.matches(docs_[i].meta)) { kept->bitmap[i] = 1; ++kept->count; }
+    std::lock_guard fl(filtersMu_);
+    if (filters_.size() >= kKeptFilters) filters_.pop_back();
+    filters_.insert(filters_.begin(), kept);
+    return kept;
+  }
+  static constexpr size_t kKeptFilters = 16;
+
   struct Basis { bool ok = false; size_t at = 0; std::vector<float> mean, c1, c2; };
 
   static long long intField(const json& req, const char* name, long long fallback) {
@@ -1118,6 +1146,8 @@ class Collection {
   uint64_t tornBytes_ = 0;
   bool loadedSnapshot_ = false;
   uint64_t version_ = 0, snapshotVersion_ = 0;
+  mutable std::mutex filtersMu_;
+  mutable std::vector<std::shared_ptr<const Kept>> filters_;   // most recently used first
   mutable std::mutex basisMu_;
   mutable Basis basis_;
 };

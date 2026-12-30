@@ -1990,6 +1990,35 @@ void testTokenizeUnicode() {
   CHECK(found("quiet") == Words{"1"} && found("キーボード") == Words{"2"} && found("café") == Words{"3"});
 }
 
+void testRepeatedFilter() {
+  Config cfg;
+  cfg.name = "f"; cfg.dim = 32;
+  Collection c(cfg, "");
+  auto doc = [](int id, const char* team) { return json{{"id", id}, {"text", "note"}, {"meta", {{"team", team}}}}; };
+  auto matched = [&](const char* team) { return c.search({{"text", "note"}, {"filter", {{"team", team}}}})["matched"].get<int>(); };
+  c.upsert({doc(1, "ops"), doc(2, "ops"), doc(3, "legal")});
+  CHECK(matched("ops") == 2 && matched("ops") == 2 && matched("legal") == 1);
+  c.upsert(json::array({doc(4, "ops")}));
+  CHECK(matched("ops") == 3);
+  c.upsert(json::array({doc(1, "legal")}));
+  CHECK(matched("ops") == 2 && matched("legal") == 2);
+  c.remove("2");
+  CHECK(matched("ops") == 1);
+  c.compact();
+  CHECK(matched("ops") == 1 && matched("legal") == 2);
+  // More filters than are remembered, used from several threads at once.
+  std::vector<std::thread> threads;
+  std::atomic<int> wrong{0};
+  for (int t = 0; t < 4; ++t) threads.emplace_back([&, t] {
+    for (int i = 0; i < 200; ++i) {
+      const json r = c.search({{"text", "note"}, {"filter", {{"team", {{"nin", {"legal", std::to_string((i + t) % 40)}}}}}}});
+      if (r["matched"] != 1) ++wrong;
+    }
+  });
+  for (auto& t : threads) t.join();
+  CHECK(wrong == 0);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2024,6 +2053,7 @@ int main() {
     {"filters on what a document does not have", testFilterAbsence},
     {"filters combined with or", testFilterOr},
     {"keywords in text beyond ASCII", testTokenizeUnicode},
+    {"a repeated filter sees every write", testRepeatedFilter},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
