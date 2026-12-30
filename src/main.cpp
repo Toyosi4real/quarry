@@ -33,7 +33,9 @@ const char* kHelp =
     "  --data <dir>     where collections are stored (default ./quarry-data)\n"
     "  --memory         keep everything in memory, write nothing\n"
     "  --key <secret>   a read-write key: require 'Authorization: Bearer <secret>'\n"
-    "                   on the API (more keys can be made on the Admin page)\n"
+    "                   on the API (more keys can be made on the Admin page).\n"
+    "                   QUARRY_KEY in the environment does the same without\n"
+    "                   showing the key in the list of running programs\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -84,6 +86,12 @@ int serve(Args& a) {
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
+  }
+
+  const bool keyFromFlag = !key.empty();
+  if (const char* fromEnvironment = std::getenv("QUARRY_KEY"); fromEnvironment && key.empty()) {
+    key = fromEnvironment;
+    if (key.empty()) { std::fprintf(stderr, "quarry: QUARRY_KEY is set but empty (unset it to run without a key)\n"); return 2; }
   }
 
   std::unique_ptr<Database> db;
@@ -165,7 +173,7 @@ int serve(Args& a) {
 
   std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, host.c_str(), bound,
               memory ? "in memory" : ("data in " + data).c_str());
-  if (!key.empty()) std::printf("the API requires the key given with --key\n");
+  if (!key.empty()) std::printf("the API requires the key given %s\n", keyFromFlag ? "with --key" : "in QUARRY_KEY");
   if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");
   std::fflush(stdout);
   svr.listen_after_bind();

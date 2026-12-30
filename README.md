@@ -47,7 +47,7 @@ quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
 quarry bench [--n 50000] [--dim 128] [--k 10]
 ```
 
-`--key` gives the server a read-write key from the start: every API call then needs `Authorization: Bearer <secret>`. More keys, including read-only ones, are made on the Admin page (see [Administration](#administration)). Ctrl-C saves each graph and exits cleanly.
+`--key` gives the server a read-write key from the start: every API call then needs `Authorization: Bearer <secret>`. Setting `QUARRY_KEY` in the environment does the same and keeps the key out of the list of running programs. More keys, including read-only ones, are made on the Admin page (see [Administration](#administration)). Ctrl-C saves each graph and exits cleanly.
 
 ## API
 
