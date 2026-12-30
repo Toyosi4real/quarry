@@ -19,3 +19,20 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Benchmark
         run: ./build/quarry bench --n 10000 --dim 64
+  sanitize:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", "thread"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=${{ matrix.sanitizer }}
+      # The thread sanitizer cannot place its tables when addresses are more random than this.
+      - name: Limit address randomisation
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Build
+        run: cmake --build build -j 4 --target quarry_tests
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

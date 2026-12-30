@@ -8,6 +8,14 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Checks for memory errors, undefined behaviour or data races while running:
+# -DQUARRY_SANITIZE=address,undefined or -DQUARRY_SANITIZE=thread.
+set(QUARRY_SANITIZE "" CACHE STRING "Sanitizers to build with, as given to -fsanitize")
+if(QUARRY_SANITIZE)
+  add_compile_options(-fsanitize=${QUARRY_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=${QUARRY_SANITIZE})
+endif()
+
 find_package(Threads REQUIRED)
 
 # The console (ui/) is compiled into the binary so there is one file to ship.

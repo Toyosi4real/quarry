@@ -253,6 +253,13 @@ On disk, a collection is a folder holding `config.json`, `docs.log` (records of 
 ctest --test-dir build --output-on-failure
 ```
 
+To run them with checks for memory errors and undefined behaviour, or for data races, as CI does on every push:
+
+```bash
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=address,undefined   # or thread
+cmake --build build-asan --target quarry_tests && ctest --test-dir build-asan --output-on-failure
+```
+
 They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and the slow query log, and an audit trail that survives a restart and a torn write.
 
 ## Limits
