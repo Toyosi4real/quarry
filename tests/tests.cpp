@@ -2261,6 +2261,34 @@ void testUnchangedDocuments() {
   fs::remove_all(dir);
 }
 
+void testUnusualIds() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  db.create(Database::parseConfig({{"name", "ids"}, {"dim", 16}}));
+  const std::vector<std::string> strange = {"line\nbreak\r\n", "a+b", "c/d e", "50%", "naïve", "?q=1#x", "..", "\"quoted\""};
+  json docs = json::array();
+  for (const auto& id : strange) docs.push_back({{"id", id}, {"text", "hello"}});
+  CHECK(cli.Post("/api/collections/ids/docs", json{{"docs", docs}}.dump(), "application/json")->status == 200);
+  auto escaped = [](const std::string& id) {
+    std::string out;
+    for (unsigned char c : id) { char hex[4]; std::snprintf(hex, sizeof hex, "%%%02X", c); out += hex; }
+    return out;
+  };
+  for (const auto& id : strange) {
+    const std::string path = "/api/collections/ids/docs/" + escaped(id);
+    auto r = cli.Get(path);
+    CHECK(r && r->status == 200 && json::parse(r->body)["id"] == id);
+    r = cli.Delete(path);
+    CHECK(r && r->status == 200);
+  }
+  CHECK(db.get("ids")->count() == 0);
+  // Bytes that are not UTF-8 get a proper answer too.
+  auto r = cli.Get("/api/collections/ids/docs/%FF%FE");
+  CHECK(r && r->status == 404 && json::parse(r->body)["error"].get<std::string>().find("no document with id") == 0);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2306,6 +2334,7 @@ int main() {
     {"one collection that cannot be opened does not stop the rest", testUnreadableCollection},
     {"small files are written whole and private when asked", testAtomicFiles},
     {"documents sent again unchanged cost nothing", testUnchangedDocuments},
+    {"documents with unusual ids can be fetched and deleted", testUnusualIds},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

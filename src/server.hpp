@@ -65,7 +65,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   auto fail = [](Response& res, int status, const std::string& message) {
     res.status = status;
-    res.set_content(json{{"error", message}}.dump(), "application/json");
+    // The message may quote bytes from the request that are not valid UTF-8.
+    res.set_content(json{{"error", message}}.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
   };
 
   // Every API handler returns JSON; errors become a status and {"error": "..."}.
@@ -250,13 +251,14 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return json{{"upserted", n}, {"unchanged", unchanged}, {"count", c->count()}};
   }));
 
-  svr.Get(one + "/docs/(.+)", api("GET /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
+  // Not (.+), which stops at a line break: an id may hold any character.
+  svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
     auto d = db.get(req.matches[1])->get(req.matches[2]);
     if (!d) throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return *d;
   }));
 
-  svr.Delete(one + "/docs/(.+)", api("DELETE /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
+  svr.Delete(one + "/docs/([\\s\\S]+)", api("DELETE /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
     if (!db.get(req.matches[1])->remove(req.matches[2]))
       throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return json{{"deleted", true}};
