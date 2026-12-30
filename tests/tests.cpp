@@ -1948,6 +1948,20 @@ void testFilterAbsence() {
   CHECK_THROWS(Filter::parse(json::parse(R"({"team": {"exists": 1}})")));
 }
 
+void testFilterOr() {
+  auto matches = [](const char* filter, const char* meta) { return Filter::parse(json::parse(filter)).matches(json::parse(meta)); };
+  const char* cheapOrSale = R"({"stock": true, "$or": [{"price": {"lt": 50}}, {"tags": "sale", "price": {"lt": 100}}]})";
+  CHECK(matches(cheapOrSale, R"({"stock": true, "price": 40})"));
+  CHECK(matches(cheapOrSale, R"({"stock": true, "price": 90, "tags": ["sale"]})"));
+  CHECK(!matches(cheapOrSale, R"({"stock": true, "price": 90})"));
+  CHECK(!matches(cheapOrSale, R"({"stock": true, "price": 120, "tags": ["sale"]})"));
+  CHECK(!matches(cheapOrSale, R"({"stock": false, "price": 40})"));   // the rest must still hold
+  CHECK(matches(R"({"$or": [{"$or": [{"a": 1}, {"a": 2}]}, {"b": 1}]})", R"({"a": 2})"));
+  CHECK(!Filter::parse(json::parse(R"({"$or": [{"a": 1}]})")).empty());
+  for (const char* bad : {R"({"$or": {}})", R"({"$or": []})", R"({"$or": [{}]})", R"({"$or": [1]})", R"({"$or": [{"a": {"near": 1}}]})"})
+    CHECK_THROWS(Filter::parse(json::parse(bad)));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1980,6 +1994,7 @@ int main() {
     {"misspelt fields are refused and nulls count as absent", testUnknownFields},
     {"filters compare whole numbers exactly", testFilterNumbers},
     {"filters on what a document does not have", testFilterAbsence},
+    {"filters combined with or", testFilterOr},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

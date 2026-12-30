@@ -1,5 +1,5 @@
 // Metadata filters: {"category":"audio","price":{"lt":50},"brand":{"in":["a","b"]}}.
-// Every condition must hold. A bare value means equality. A field holding a
+// Every condition must hold; {"$or":[filter, filter]} holds when one of them does. A bare value means equality. A field holding a
 // list (tags, say) equals a value when the list contains it. A document without
 // the field passes "ne", "nin" and {"exists": false}, and nothing else.
 #pragma once
@@ -37,6 +37,16 @@ class Filter {
     if (!j.is_object()) throw std::invalid_argument("filter must be an object");
     for (auto it = j.begin(); it != j.end(); ++it) {
       const json& v = it.value();
+      if (it.key() == "$or") {
+        if (!v.is_array() || v.empty()) throw std::invalid_argument("'$or' needs a list of filters, of which at least one must hold");
+        std::vector<Filter> options;
+        for (const json& option : v) {
+          options.push_back(parse(option));
+          if (options.back().empty()) throw std::invalid_argument("'$or' holds an empty filter, which every document passes");
+        }
+        f.either_.push_back(std::move(options));
+        continue;
+      }
       if (!v.is_object()) {
         if (v.is_array() || v.is_null()) throw std::invalid_argument("filter on '" + it.key() + "' must be a value or an object of operators");
         f.conds_.push_back({it.key(), Op::Eq, v});
@@ -62,7 +72,7 @@ class Filter {
     return f;
   }
 
-  bool empty() const { return conds_.empty(); }
+  bool empty() const { return conds_.empty() && either_.empty(); }
 
   bool matches(const json& meta) const {
     for (const Cond& c : conds_) {
@@ -98,6 +108,8 @@ class Filter {
       }
       if (!ok) return false;
     }
+    for (const auto& options : either_)
+      if (std::none_of(options.begin(), options.end(), [&](const Filter& f) { return f.matches(meta); })) return false;
     return true;
   }
 
@@ -125,6 +137,7 @@ class Filter {
   }
 
   std::vector<Cond> conds_;
+  std::vector<std::vector<Filter>> either_;   // of each list, at least one must match
 };
 
 }  // namespace quarry
