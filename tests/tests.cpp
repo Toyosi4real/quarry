@@ -2196,6 +2196,21 @@ void testDropWhileBusy() {
   fs::remove_all(dir);
 }
 
+void testUnreadableCollection() {
+  const std::string dir = tempDir("unreadable");
+  {
+    Database db(dir);
+    for (const char* name : {"good", "bad"}) db.create(Database::parseConfig({{"name", name}, {"dim", 32}}))->upsert(sampleDocs());
+  }
+  fs::remove(dir + "/bad/docs.log");
+  fs::create_directory(dir + "/bad/docs.log");   // cannot be opened as a file, whoever runs the test
+  Database db(dir);
+  CHECK(db.list().size() == 1 && db.get("good")->count() == 5);
+  CHECK(db.skipped().size() == 1 && db.skipped()[0].first == "bad" && db.skipped()[0].second.find("cannot open log") == 0);
+  CHECK_THROWS(db.create(Database::parseConfig({{"name", "bad"}})));
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2238,6 +2253,7 @@ int main() {
     {"searches go on during compaction and see whole results", testSearchDuringCompaction},
     {"one process at a time uses a data directory", testDirectoryLock},
     {"deleting a collection that is still in use", testDropWhileBusy},
+    {"one collection that cannot be opened does not stop the rest", testUnreadableCollection},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

@@ -69,7 +69,9 @@ class Database {
         skipped_.push_back({folder, "config.json names a different collection, '" + cfg.name + "'"});
         continue;
       }
-      collections_[cfg.name] = std::make_shared<Collection>(cfg, entry.path().string());
+      // One collection that cannot be opened must not keep the others offline.
+      try { collections_[cfg.name] = std::make_shared<Collection>(cfg, entry.path().string()); }
+      catch (const std::exception& e) { skipped_.push_back({folder, e.what()}); }
     }
   }
 
