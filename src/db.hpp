@@ -4,6 +4,8 @@
 #include <memory>
 #include <set>
 
+#include <sys/file.h>
+
 #include "collection.hpp"
 
 namespace quarry {
@@ -17,12 +19,34 @@ inline bool validName(const std::string& s) {
   return true;
 }
 
+// Holds a data directory for one process at a time. Two servers appending to
+// the same logs would overwrite each other's records. The system lets go of the
+// lock when the process ends, however it ends, so it never has to be cleared.
+class DirectoryLock {
+ public:
+  explicit DirectoryLock(const std::string& file) : fd_(::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644)) {
+    if (fd_ < 0) throw std::runtime_error("cannot open " + file + ": " + std::strerror(errno));
+    if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+    const int err = errno;
+    ::close(fd_);
+    if (err == EWOULDBLOCK) throw std::runtime_error("another quarry server is using this data directory; stop it, or give this one its own with --data");
+    throw std::runtime_error("cannot lock " + file + ": " + std::strerror(err));
+  }
+  ~DirectoryLock() { ::close(fd_); }
+  DirectoryLock(const DirectoryLock&) = delete;
+  DirectoryLock& operator=(const DirectoryLock&) = delete;
+
+ private:
+  int fd_;
+};
+
 class Database {
  public:
   // An empty `dir` keeps everything in memory.
   explicit Database(std::string dir) : dir_(std::move(dir)) {
     if (dir_.empty()) return;
-    fs::create_directories(dir_);
+    fs::create_directories(dir_ + "/.quarry");
+    lock_ = std::make_unique<DirectoryLock>(dir_ + "/.quarry/lock");
     for (const auto& entry : fs::directory_iterator(dir_)) {
       if (!entry.is_directory()) continue;
       const std::string folder = entry.path().filename().string();
@@ -171,6 +195,7 @@ class Database {
 
  private:
   std::string dir_;
+  std::unique_ptr<DirectoryLock> lock_;   // none when everything is in memory
   mutable std::mutex mu_;
   std::map<std::string, std::shared_ptr<Collection>> collections_;
   std::set<std::string> arriving_;   // names being restored: taken, not yet loaded

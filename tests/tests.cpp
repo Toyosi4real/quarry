@@ -2141,6 +2141,20 @@ void testSearchDuringCompaction() {
   fs::remove_all(dir);
 }
 
+void testDirectoryLock() {
+  const std::string dir = tempDir("lock");
+  {
+    Database first(dir);
+    std::string reason;
+    try { Database second(dir); } catch (const std::exception& e) { reason = e.what(); }
+    CHECK(reason.find("another quarry server is using this data directory") == 0);
+    Database elsewhere(dir + "/nested"), a(""), b("");
+  }
+  Database again(dir);   // let go when the first one closed
+  CHECK(again.list().empty() && again.skipped().empty());
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2181,6 +2195,7 @@ int main() {
     {"a graph brought up to date at start is saved", testCaughtUpGraphIsSaved},
     {"searches go on while a batch is written", testSearchDuringWrites},
     {"searches go on during compaction and see whole results", testSearchDuringCompaction},
+    {"one process at a time uses a data directory", testDirectoryLock},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

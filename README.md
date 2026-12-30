@@ -243,7 +243,7 @@ ui/               console (plain HTML, CSS and JavaScript, compiled into the bin
 tests/tests.cpp   tests for every layer, including the HTTP API end to end
 ```
 
-On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, the audit log and snapshots live in a `.quarry` folder beside the collections.
+On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, the audit log and snapshots live in a `.quarry` folder beside the collections. A server locks its data directory while it runs, so a second one started on the same directory stops with an error instead of damaging the logs.
 
 ## Tests
 
