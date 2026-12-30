@@ -182,9 +182,12 @@ class Hnsw {
     std::vector<uint32_t> links0(size_t(n) * (size_t(M0_) + 1));
     if (!is.read(reinterpret_cast<char*>(levels.data()), std::streamsize(n))) return false;
     if (!is.read(reinterpret_cast<char*>(links0.data()), std::streamsize(links0.size() * sizeof(uint32_t)))) return false;
+    // A search starts at the entry point on the top level and reads its links
+    // there, so the entry point must reach that level and no node may be above it.
+    if (n > 0 && int32_t(levels[entry]) != maxLevel) return false;
     std::vector<std::vector<uint32_t>> upper(n);
     for (uint32_t i = 0; i < n; ++i) {
-      if (levels[i] > 64) return false;
+      if (int32_t(levels[i]) > maxLevel) return false;
       upper[i].resize(size_t(levels[i]) * (size_t(M_) + 1));
       if (!upper[i].empty() &&
           !is.read(reinterpret_cast<char*>(upper[i].data()), std::streamsize(upper[i].size() * sizeof(uint32_t))))

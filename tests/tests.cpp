@@ -125,6 +125,26 @@ void testHnswFilterAndSave() {
   std::memcpy(bad.data() + 24 + n + 4, &huge, 4);  // first neighbour of node 0
   std::istringstream is3(bad);
   CHECK(!g2.load(is3));
+  // A top level the entry point does not reach would send the first step of
+  // a search past the end of that node's links; so would an entry point moved
+  // to a node on a lower level.
+  int32_t top = 0;
+  std::memcpy(&top, blob.data() + 20, 4);
+  CHECK(top >= 1);
+  bad = blob;
+  const int32_t higher = top + 3;
+  std::memcpy(bad.data() + 20, &higher, 4);
+  std::istringstream is4(bad);
+  CHECK(!g2.load(is4) && g2.size() == 0);
+  uint32_t low = 0;
+  while (low < n && blob[24 + low] != 0) ++low;   // a node on the base level only
+  CHECK(low < n);
+  bad = blob;
+  std::memcpy(bad.data() + 16, &low, 4);
+  std::istringstream is5(bad);
+  CHECK(!g2.load(is5) && g2.size() == 0);
+  std::istringstream again(blob);
+  CHECK(g2.load(again) && g2.search(q.data(), 10, 200, nullptr) == g.search(q.data(), 10, 200, nullptr));
 }
 
 void testText() {
