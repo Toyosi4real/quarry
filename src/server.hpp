@@ -47,6 +47,17 @@ inline size_t jsonDepth(std::string_view text) {
 }
 constexpr size_t kMaxJsonDepth = 64;
 
+// The useful part of the parser's message, which reads "[json.exception.
+// parse_error.101] parse error at line 1, column 8: syntax error ...". What it
+// quotes from the request can be long, so the middle is left out.
+inline std::string whereJsonBroke(const std::string& message) {
+  const std::string lead = "parse error at ";
+  const size_t at = message.find(lead);
+  std::string out = at == std::string::npos ? message : message.substr(at + lead.size());
+  if (out.size() > 300) out = out.substr(0, 150) + " ... " + out.substr(out.size() - 130);
+  return out;
+}
+
 inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions& opt) {
   using httplib::Request;
   using httplib::Response;
@@ -88,7 +99,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
       } catch (const Conflict& e) { fail(res, 409, e.what());
       } catch (const TooBusy& e) { fail(res, 429, e.what());
       } catch (const std::invalid_argument& e) { fail(res, 400, e.what());
-      } catch (const json::parse_error&) { fail(res, 400, "the request body is not valid JSON");
+      } catch (const json::parse_error& e) { fail(res, 400, "the request body is not valid JSON: " + whereJsonBroke(e.what()));
       } catch (const json::exception& e) { fail(res, 400, std::string("unexpected value in request: ") + e.what());
       } catch (const std::exception& e) { fail(res, 500, e.what()); }
     };

@@ -2289,6 +2289,23 @@ void testUnusualIds() {
   CHECK(r && r->status == 404 && json::parse(r->body)["error"].get<std::string>().find("no document with id") == 0);
 }
 
+void testJsonErrors() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  db.create(Database::parseConfig({{"name", "j"}, {"dim", 16}}));
+  auto error = [&](const std::string& body) {
+    auto r = cli.Post("/api/collections/j/search", body, "application/json");
+    return r && r->status == 400 ? json::parse(r->body)["error"].get<std::string>() : std::string("no answer");
+  };
+  std::string e = error("{\n  \"text\": \"desk\",\n  \"k\": 5,\n}");
+  CHECK(e.find("not valid JSON: line 4, column 1:") != std::string::npos && e.find("json.exception") == std::string::npos);
+  CHECK(error("{\"text\": \"desk\"").find("unexpected end of input") != std::string::npos);
+  CHECK(error("{\"text\": \"\xff\"}").find("line 1, column") != std::string::npos);
+  CHECK(error("[\"" + std::string(100000, 'x')).size() < 400);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2335,6 +2352,7 @@ int main() {
     {"small files are written whole and private when asked", testAtomicFiles},
     {"documents sent again unchanged cost nothing", testUnchangedDocuments},
     {"documents with unusual ids can be fetched and deleted", testUnusualIds},
+    {"malformed requests say where they went wrong", testJsonErrors},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
