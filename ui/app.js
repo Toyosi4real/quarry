@@ -167,7 +167,10 @@ function viewSearch() {
       const num = (key, ph) => h('input', { type: 'number', placeholder: ph, value: cur[key] ?? '', 'aria-label': `${label(field)} ${key === 'min' ? 'at least' : 'at most'}`, oninput: (e) => { cur[key] = e.target.value; scheduleSearch(); } });
       return h('div', { class: 'f' }, h('label', {}, label(field)), h('div', { class: 'range' }, num('min', String(Math.floor(f.min))), h('span', { class: 'muted' }, 'to'), num('max', String(Math.ceil(f.max)))));
     }
-    if (f.more) return null;
+    // Too many values for a menu: type one, with the commonest suggested.
+    if (f.more) return h('div', { class: 'f' }, h('label', { for: id }, label(field)),
+      h('input', { type: 'text', id, list: `${id}-values`, value: cur.eq || '', placeholder: 'Exact value', autocomplete: 'off', oninput: (e) => { cur.eq = e.target.value; scheduleSearch(); } }),
+      h('datalist', { id: `${id}-values` }, f.values.map((v) => h('option', { value: v.value }, `${int(v.count)} documents`))));
     return h('div', { class: 'f' }, h('label', { for: id }, label(field)), h('select', { id, onchange: (e) => { cur.eq = e.target.value; scheduleSearch(0); } },
       h('option', { value: '' }, 'Any'), f.values.map((v) => h('option', { value: v.value, selected: cur.eq === v.value }, f.type === 'boolean' ? (v.value === 'true' ? 'Yes' : 'No') : `${v.value} (${int(v.count)})`))));
   }).filter(Boolean);
