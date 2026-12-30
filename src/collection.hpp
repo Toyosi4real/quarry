@@ -132,6 +132,39 @@ class Collection {
     return true;
   }
 
+  // Deletes every document whose id is in `ids` (a list), or every one that
+  // passes `filter`, whichever is not null. Returns how many there were. They
+  // all reach the log together, so a crash cannot leave some of them behind.
+  size_t removeMany(const json& ids, const json& filter) {
+    if (ids.is_null() == filter.is_null()) throw std::invalid_argument("send either 'ids' or 'filter'");
+    std::unordered_set<std::string> wanted;
+    const Filter f = Filter::parse(filter);
+    if (filter.is_null()) {
+      if (!ids.is_array()) throw std::invalid_argument("'ids' must be a list");
+      for (const json& id : ids) wanted.insert(idOf(id, "'ids'"));
+    } else if (f.empty()) {
+      throw std::invalid_argument("'filter' is empty, which would delete every document; delete the collection instead");
+    }
+    std::lock_guard writer(writeMu_);
+    refuseIfClosed();
+    std::vector<std::string> gone;
+    if (filter.is_null()) {
+      for (const std::string& id : wanted) if (idmap_.count(id)) gone.push_back(id);
+    } else {
+      for (size_t i = 0; i < docs_.size(); ++i) if (live_[i] && f.matches(docs_[i].meta)) gone.push_back(docs_[i].id);
+    }
+    if (wal_.isOpen()) {
+      for (const std::string& id : gone) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); }
+      wal_.sync();
+    }
+    for (const std::string& id : gone) {
+      auto lk = changing();
+      removeDoc(id);
+      ++version_;
+    }
+    return gone.size();
+  }
+
   std::optional<json> get(const std::string& id, bool withVector = false) const {
     auto lk = reading();
     auto it = idmap_.find(id);
@@ -992,18 +1025,23 @@ class Collection {
     return out;
   }
 
+  // An id as it is stored: a string, or a whole number written out.
+  static std::string idOf(const json& id, const std::string& where) {
+    if (id.is_string()) return id.get<std::string>();
+    // Unsigned first: read as signed, a whole number above 2^63 would wrap to
+    // a negative one and collide with a different document's id.
+    if (id.is_number_unsigned()) return std::to_string(id.get<unsigned long long>());
+    if (id.is_number_integer()) return std::to_string(id.get<long long>());
+    throw std::invalid_argument(where + (where == "'ids'" ? " must hold strings or whole numbers" : " must be a string or a whole number"));
+  }
+
   Prepared prepare(const json& d, size_t index) const {
     std::string where = "docs[" + std::to_string(index) + "]";
     if (!d.is_object()) throw std::invalid_argument(where + " must be an object");
     refuseUnknown(d, where, {"id", "text", "vector", "meta"});
     Prepared p;
     if (!d.contains("id")) throw std::invalid_argument(where + " has no 'id'");
-    if (d["id"].is_string()) p.doc.id = d["id"].get<std::string>();
-    // Unsigned first: read as signed, a whole number above 2^63 would wrap to
-    // a negative one and collide with a different document's id.
-    else if (d["id"].is_number_unsigned()) p.doc.id = std::to_string(d["id"].get<unsigned long long>());
-    else if (d["id"].is_number_integer()) p.doc.id = std::to_string(d["id"].get<long long>());
-    else throw std::invalid_argument(where + ".id must be a string or a whole number");
+    p.doc.id = idOf(d["id"], where + ".id");
     if (p.doc.id.empty() || p.doc.id.size() > 256) throw std::invalid_argument(where + ".id must be 1 to 256 characters");
     if (d.contains("text") && !d["text"].is_null()) {
       if (!d["text"].is_string()) throw std::invalid_argument(where + ".text must be a string");

@@ -2405,6 +2405,38 @@ void testListDocuments() {
   for (const char* bad : {"?limit=ten", "?limit=-1", "?vector=yes"}) CHECK(cli.Get(base + bad)->status == 400);
 }
 
+void testDeleteMany() {
+  const std::string dir = tempDir("many");
+  {
+    Database db(dir);
+    ServerOptions opt;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto c = db.create(Database::parseConfig({{"name", "m"}, {"dim", 32}}));
+    json docs = json::array();
+    for (uint64_t i = 0; i < 200; ++i) docs.push_back(demo::product(i));
+    docs.push_back({{"id", 7}, {"text", "a whole number for an id"}});
+    c->upsert(docs);
+    auto remove = [&](const json& b) {
+      auto r = cli.Post("/api/collections/m/docs/delete", b.dump(), "application/json");
+      return r && r->status == 200 ? json::parse(r->body)["deleted"].get<int>() : -(r ? r->status : 1);
+    };
+    // Ids that are not there, or are given twice, are not counted.
+    CHECK(remove({{"ids", {"sku-000001", "sku-000001", "nope", 7}}}) == 2 && c->count() == 199 && !c->get("7"));
+    CHECK(remove({{"filter", {{"category", "laptops"}}}}) == 20 && c->count() == 179);
+    CHECK(remove({{"filter", {{"category", "laptops"}}}}) == 0);
+    CHECK(c->search({{"text", "laptop"}, {"filter", {{"category", "laptops"}}}})["matched"] == 0);
+    // Nothing that could be read as "all of them" is accepted.
+    for (const json& bad : {json::object(), json{{"filter", json::object()}}, json{{"ids", "a"}}, json{{"ids", {1.5}}},
+                            json{{"ids", {"a"}}, {"filter", {{"a", 1}}}}, json{{"id", "a"}}, json::array()})
+      CHECK(remove(bad) == -400);
+    CHECK(c->count() == 179 && c->verify()["status"] == "ok");
+  }
+  Database db(dir);
+  CHECK(db.get("m")->count() == 179 && !db.get("m")->get("sku-000002"));
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2456,6 +2488,7 @@ int main() {
     {"the authorization scheme in any case", testBearerScheme},
     {"the console cannot be framed or load anything from elsewhere", testPageHeaders},
     {"walking over every document", testListDocuments},
+    {"deleting many documents at once", testDeleteMany},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

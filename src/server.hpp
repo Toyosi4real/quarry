@@ -318,6 +318,15 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return db.get(req.matches[1])->list(req.get_param_value("after"), wholeParam(req, "limit", 100), flagParam(req, "vector"));
   }));
 
+  svr.Post(one + "/docs/delete", api("POST /api/collections/{name}/docs/delete", [&db, body](const Request& req, Response&) {
+    const json b = body(req);
+    if (!b.is_object()) throw std::invalid_argument("send {\"ids\": [...]} or {\"filter\": {...}}");
+    refuseUnknown(b, "the request", {"ids", "filter"});
+    auto c = db.get(req.matches[1]);
+    const size_t n = c->removeMany(b.value("ids", json()), b.value("filter", json()));
+    return json{{"deleted", n}, {"count", c->count()}};
+  }));
+
   // Not (.+), which stops at a line break: an id may hold any character.
   svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db, flagParam](const Request& req, Response&) {
     auto d = db.get(req.matches[1])->get(req.matches[2], flagParam(req, "vector"));
