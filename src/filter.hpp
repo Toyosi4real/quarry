@@ -1,6 +1,7 @@
 // Metadata filters: {"category":"audio","price":{"lt":50},"brand":{"in":["a","b"]}}.
 // Every condition must hold. A bare value means equality. A field holding a
-// list (tags, say) equals a value when the list contains it.
+// list (tags, say) equals a value when the list contains it. A document without
+// the field passes "ne", "nin" and {"exists": false}, and nothing else.
 #pragma once
 #include <algorithm>
 #include <initializer_list>
@@ -27,7 +28,7 @@ inline void refuseUnknown(const json& object, const std::string& where, std::ini
 
 class Filter {
  public:
-  enum class Op { Eq, Ne, Lt, Lte, Gt, Gte, In };
+  enum class Op { Eq, Ne, Lt, Lte, Gt, Gte, In, Nin, Exists };
   struct Cond { std::string field; Op op; json value; };
 
   static Filter parse(const json& j) {
@@ -48,9 +49,11 @@ class Filter {
         if (name == "eq") o = Op::Eq; else if (name == "ne") o = Op::Ne;
         else if (name == "lt") o = Op::Lt; else if (name == "lte") o = Op::Lte;
         else if (name == "gt") o = Op::Gt; else if (name == "gte") o = Op::Gte;
-        else if (name == "in") o = Op::In;
-        else throw std::invalid_argument("unknown filter operator '" + name + "' on '" + it.key() + "'");
-        if (o == Op::In && !op.value().is_array()) throw std::invalid_argument("'in' on '" + it.key() + "' needs a list");
+        else if (name == "in") o = Op::In; else if (name == "nin") o = Op::Nin;
+        else if (name == "exists") o = Op::Exists;
+        else throw std::invalid_argument("unknown filter operator '" + name + "' on '" + it.key() + "' (use eq, ne, lt, lte, gt, gte, in, nin or exists)");
+        if ((o == Op::In || o == Op::Nin) && !op.value().is_array()) throw std::invalid_argument("'" + name + "' on '" + it.key() + "' needs a list");
+        if (o == Op::Exists && !op.value().is_boolean()) throw std::invalid_argument("'exists' on '" + it.key() + "' must be true or false");
         if ((o == Op::Lt || o == Op::Lte || o == Op::Gt || o == Op::Gte) && !op.value().is_number() && !op.value().is_string())
           throw std::invalid_argument("'" + name + "' on '" + it.key() + "' needs a number or a string");
         f.conds_.push_back({it.key(), o, op.value()});
@@ -65,7 +68,7 @@ class Filter {
     for (const Cond& c : conds_) {
       auto it = meta.is_object() ? meta.find(c.field) : meta.end();
       if (!meta.is_object() || it == meta.end()) {
-        if (c.op == Op::Ne) continue;
+        if (c.op == Op::Ne || c.op == Op::Nin || (c.op == Op::Exists && !c.value.get<bool>())) continue;
         return false;
       }
       const json& v = *it;
@@ -74,8 +77,11 @@ class Filter {
         case Op::Eq: ok = equals(v, c.value); break;
         case Op::Ne: ok = !equals(v, c.value); break;
         case Op::In:
+        case Op::Nin:
           for (const json& x : c.value) if (equals(v, x)) { ok = true; break; }
+          if (c.op == Op::Nin) ok = !ok;
           break;
+        case Op::Exists: ok = c.value.get<bool>(); break;
         default: {
           int cmp = 0;
           if (v.is_number() && c.value.is_number()) {

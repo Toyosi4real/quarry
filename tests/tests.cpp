@@ -1936,6 +1936,18 @@ void testFilterNumbers() {
   CHECK(matches(R"({"n": 2.0})", R"({"n": 2})") && matches(R"({"n": {"gte": 1.5, "lt": 2.5}})", R"({"n": 2})"));
 }
 
+void testFilterAbsence() {
+  auto matches = [](const char* filter, const char* meta) { return Filter::parse(json::parse(filter)).matches(json::parse(meta)); };
+  CHECK(matches(R"({"team": {"nin": ["ops", "sales"]}})", R"({"team": "legal"})"));
+  CHECK(!matches(R"({"team": {"nin": ["ops", "sales"]}})", R"({"team": "ops"})"));
+  CHECK(!matches(R"({"team": {"nin": ["ops"]}})", R"({"team": ["legal", "ops"]})"));   // one of the list is excluded
+  CHECK(matches(R"({"team": {"nin": ["ops"]}})", "{}") && matches(R"({"team": {"nin": []}})", R"({"team": "ops"})"));
+  CHECK(matches(R"({"team": {"exists": true}})", R"({"team": null})") && !matches(R"({"team": {"exists": true}})", "{}"));
+  CHECK(matches(R"({"team": {"exists": false}})", "{}") && !matches(R"({"team": {"exists": false}})", R"({"team": "ops"})"));
+  CHECK_THROWS(Filter::parse(json::parse(R"({"team": {"nin": "ops"}})")));
+  CHECK_THROWS(Filter::parse(json::parse(R"({"team": {"exists": 1}})")));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1967,6 +1979,7 @@ int main() {
     {"hits follow their rank when scores round to the same number", testRankOrder},
     {"misspelt fields are refused and nulls count as absent", testUnknownFields},
     {"filters compare whole numbers exactly", testFilterNumbers},
+    {"filters on what a document does not have", testFilterAbsence},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
