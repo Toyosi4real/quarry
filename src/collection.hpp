@@ -738,12 +738,28 @@ class Collection {
   }
 
   // Rewrites the log and rebuilds the indexes without deleted documents.
-  // Returns how many were dropped.
+  // Returns how many were dropped. The new vectors, graph and word index are
+  // built beside the old ones, so searches go on until they change places.
   size_t compact() {
     std::lock_guard writer(writeMu_);
-    std::unique_lock lk(mu_);
     size_t dropped = dead_;
     if (dropped == 0) return 0;
+    std::vector<uint32_t> keep;   // the documents that stay, in order
+    keep.reserve(liveCount_);
+    for (uint32_t i = 0; i < docs_.size(); ++i) if (live_[i]) keep.push_back(i);
+    std::vector<float> arena;
+    std::unordered_map<std::string, uint32_t> idmap;
+    Bm25 bm25;
+    Hnsw graph(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena);
+    arena.reserve(keep.size() * cfg_.dim);
+    idmap.reserve(keep.size());
+    for (uint32_t i = 0; i < keep.size(); ++i) {
+      const Doc& d = docs_[keep[i]];
+      arena.insert(arena.end(), vec(keep[i]), vec(keep[i]) + cfg_.dim);
+      idmap[d.id] = i;
+      bm25.add(i, tokenize(d.text));
+      graph.insert(i);
+    }
     // The new log is written in full before anything in memory changes, so a
     // failure part-way (a full disk, say) leaves the collection as it was.
     if (!dir_.empty()) {
@@ -754,11 +770,10 @@ class Collection {
         Wal fresh;
         fresh.open(tmp, [](std::string_view, uint64_t) {});
         size_t written = 0;
-        for (size_t i = 0; i < docs_.size(); ++i) {
-          if (!live_[i]) continue;
+        for (const uint32_t i : keep) {
           Writer w;
           w.u8(1); w.str(docs_[i].id); w.str(docs_[i].text); w.str(docs_[i].meta.dump());
-          w.floats(vec(uint32_t(i)), cfg_.dim);
+          w.floats(vec(i), cfg_.dim);
           fresh.append(w.buf);
           if ((++written & 1023) == 0) fresh.sync();
         }
@@ -769,7 +784,7 @@ class Collection {
       }
       wal_.close();
       fs::remove(snapshotPath(), ec);
-      ++version_;  // the snapshot is gone either way, so the next flush writes one
+      { auto lk = changing(); ++version_; }  // the snapshot is gone either way, so the next flush writes one
       fs::rename(tmp, walPath(), ec);
       const bool replaced = !ec;
       wal_.open(walPath(), [](std::string_view, uint64_t) {});
@@ -779,29 +794,22 @@ class Collection {
       }
     }
     std::vector<Doc> docs;
-    std::vector<float> arena;
-    docs.reserve(liveCount_);
-    arena.reserve(liveCount_ * cfg_.dim);
-    for (size_t i = 0; i < docs_.size(); ++i) {
-      if (!live_[i]) continue;
-      arena.insert(arena.end(), vec(uint32_t(i)), vec(uint32_t(i)) + cfg_.dim);
-      docs.push_back(std::move(docs_[i]));
+    docs.reserve(keep.size());
+    std::vector<uint8_t> live(keep.size(), 1);
+    {
+      auto lk = changing();
+      for (const uint32_t i : keep) docs.push_back(std::move(docs_[i]));
+      docs_.swap(docs);
+      arena_.swap(arena);
+      live_.swap(live);
+      idmap_.swap(idmap);
+      std::swap(bm25_, bm25);
+      hnsw_.take(std::move(graph));
+      liveCount_ = docs_.size();
+      dead_ = 0;
+      { std::lock_guard bl(basisMu_); basis_.ok = false; }
+      ++version_;
     }
-    docs_ = std::move(docs);
-    arena_ = std::move(arena);
-    live_.assign(docs_.size(), 1);
-    idmap_.clear();
-    bm25_.clear();
-    hnsw_.clear();
-    liveCount_ = docs_.size();
-    dead_ = 0;
-    for (uint32_t i = 0; i < docs_.size(); ++i) {
-      idmap_[docs_[i].id] = i;
-      bm25_.add(i, tokenize(docs_[i].text));
-      hnsw_.insert(i);
-    }
-    { std::lock_guard bl(basisMu_); basis_.ok = false; }
-    ++version_;
     snapshotLocked();
     return dropped;
   }

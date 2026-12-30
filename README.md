@@ -185,7 +185,7 @@ The console asks for a key when the server needs one and keeps it for the browse
 
 For each collection the page shows documents, deleted entries still in the graph, the size of the log and the graph file, memory in use and the graph settings.
 
-- **Compact** rewrites the log and rebuilds the graph and keyword index without deleted entries, then reports the figures before and after. Keyword scores and exact scans are identical afterwards; graph search runs on the rebuilt graph.
+- **Compact** rewrites the log and rebuilds the graph and keyword index without deleted entries, then reports the figures before and after. Keyword scores and exact scans are identical afterwards; graph search runs on the rebuilt graph. Searches go on while it works and writes wait; for that time it needs memory for a second copy of the vectors, graph and word index.
 - **Verify** checks, without changing anything: that the tables in memory agree; that every vector is finite (and of length one for cosine); that every link in the graph points at a node on that level, with no node linked to itself or twice to a neighbour, and how many nodes the entry point can reach; that the keyword statistics match the live documents; that every record in the log passes its checksum and replaying them gives the documents in memory; and that the saved graph and the settings file are intact. Each check comes back as passed or failed with the reason.
 
 ### Snapshots

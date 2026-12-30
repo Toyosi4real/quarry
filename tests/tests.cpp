@@ -2113,6 +2113,34 @@ void testSearchDuringWrites() {
   fs::remove_all(dir);
 }
 
+void testSearchDuringCompaction() {
+  const std::string dir = tempDir("compacting");
+  Config cfg;
+  cfg.name = "k"; cfg.dim = 64;
+  Database db(dir);
+  auto held = db.create(cfg);
+  Collection& c = *held;
+  json docs = json::array();
+  for (uint64_t i = 0; i < 3000; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  for (uint64_t i = 0; i < 3000; i += 3) c.remove(demo::product(i)["id"]);
+  const json query = {{"text", "ergonomic office chair"}, {"k", 20}, {"exact", true}};
+  const json before = c.search(query);
+  std::atomic<bool> busy{true};
+  std::atomic<size_t> during{0}, wrong{0};
+  std::thread searcher([&] {
+    while (busy) { ++during; if (c.search(query)["hits"] != before["hits"]) ++wrong; }
+  });
+  while (during == 0) std::this_thread::yield();
+  const size_t first = during;
+  CHECK(c.compact() == 1000);
+  busy = false;
+  searcher.join();
+  CHECK(during > first + 5 && wrong == 0);   // compaction takes a few hundred searches' time
+  CHECK(c.stats()["deleted"] == 0 && c.count() == 2000 && c.verify()["status"] == "ok");
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2152,6 +2180,7 @@ int main() {
     {"metadata too large for a log record is refused, not lost later", testOversizedMeta},
     {"a graph brought up to date at start is saved", testCaughtUpGraphIsSaved},
     {"searches go on while a batch is written", testSearchDuringWrites},
+    {"searches go on during compaction and see whole results", testSearchDuringCompaction},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

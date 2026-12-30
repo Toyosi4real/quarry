@@ -55,6 +55,14 @@ class Hnsw {
     entry_ = 0; maxLevel_ = -1; rng_.seed(seed_);
   }
 
+  // Takes over a graph built with the same settings over another arena, whose
+  // vectors are now in this one's.
+  void take(Hnsw&& other) {
+    const std::vector<float>* mine = arena_;
+    *this = std::move(other);
+    arena_ = mine;
+  }
+
   // Adds node `id`, which must equal size() and already be in the arena.
   void insert(uint32_t id) {
     int level = randomLevel();
