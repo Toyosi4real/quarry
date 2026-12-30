@@ -930,7 +930,7 @@ void testHttp() {
     r = post("/api/collections", {{"name", "Bad Name"}});
     CHECK(r && r->status == 400);
     r = cli.Post("/api/collections", "{not json", "application/json");
-    CHECK(r && r->status == 400 && json::parse(r->body)["error"] == "the request body is not valid JSON");
+    CHECK(r && r->status == 400 && json::parse(r->body)["error"].get<std::string>().find("the request body is not valid JSON: line 1, column") == 0);
 
     r = post("/api/collections/shop/docs", {{"docs", sampleDocs()}});
     CHECK(r && r->status == 200 && json::parse(r->body)["count"] == 5);
