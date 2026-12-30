@@ -117,9 +117,8 @@ class Database {
       if (fs::exists(path + "/docs.log"))
         throw Conflict("the data directory already has a '" + cfg.name + "' folder that could not be loaded; repair or remove it first");
       fs::create_directories(path);
-      std::ofstream f(path + "/config.json", std::ios::trunc);
-      f << cfg.toJson().dump(2) << "\n";
-      if (!f) throw std::runtime_error("cannot write " + path + "/config.json");
+      writeFileAtomically(path + "/config.json", cfg.toJson().dump(2) + "\n");
+      syncDirectory(dir_);
     }
     auto c = std::make_shared<Collection>(cfg, path);
     collections_[cfg.name] = c;
@@ -143,13 +142,10 @@ class Database {
     }
     std::shared_ptr<Collection> c;
     try {
-      {
-        std::ofstream f(staged + "/config.json", std::ios::trunc);
-        f << cfg.toJson().dump(2) << "\n";
-        f.flush();
-        if (!f) throw std::runtime_error("cannot write " + staged + "/config.json");
-      }
+      writeFileAtomically(staged + "/config.json", cfg.toJson().dump(2) + "\n");
+      syncFile(staged + "/docs.log");
       fs::rename(staged, path);
+      syncDirectory(dir_);
       c = std::make_shared<Collection>(cfg, path);
     } catch (...) {
       std::error_code ec;

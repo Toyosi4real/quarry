@@ -2211,6 +2211,28 @@ void testUnreadableCollection() {
   fs::remove_all(dir);
 }
 
+void testAtomicFiles() {
+  const std::string dir = tempDir("atomic"), path = dir + "/f.json";
+  fs::create_directories(dir);
+  auto text = [&] { std::ifstream f(path); std::ostringstream s; s << f.rdbuf(); return s.str(); };
+  writeFileAtomically(path, "one");
+  CHECK(text() == "one");
+  {
+    FileSizeLimit limit(1000);
+    CHECK_THROWS(writeFileAtomically(path, std::string(5000, 'x')));   // as on a full disk
+  }
+  CHECK(text() == "one" && !fs::exists(path + ".tmp"));
+  // Left by a crash with open permissions: the new file does not inherit them.
+  { std::ofstream f(path + ".tmp"); f << "half"; }
+  fs::permissions(path + ".tmp", fs::perms::all);
+  writeFileAtomically(path, "secret", true);
+  CHECK(text() == "secret" && !fs::exists(path + ".tmp"));
+  CHECK(fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+  CHECK_THROWS(writeFileAtomically(dir + "/missing/f.json", "x"));
+  CHECK(parentOf("a") == "." && parentOf("/a") == "/" && parentOf("/a/b") == "/a");
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2254,6 +2276,7 @@ int main() {
     {"one process at a time uses a data directory", testDirectoryLock},
     {"deleting a collection that is still in use", testDropWhileBusy},
     {"one collection that cannot be opened does not stop the rest", testUnreadableCollection},
+    {"small files are written whole and private when asked", testAtomicFiles},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

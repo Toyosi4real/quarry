@@ -109,21 +109,6 @@ inline long long nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// Writes a small file in full or not at all: a crash leaves the old one.
-inline void writeFileAtomically(const std::string& path, const std::string& content, bool ownerOnly = false) {
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f.write(content.data(), std::streamsize(content.size()));
-    f.flush();
-    if (!f) { f.close(); std::error_code ec; fs::remove(tmp, ec); throw std::runtime_error("cannot write " + path); }
-  }
-  std::error_code ec;
-  if (ownerOnly) fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-  fs::rename(tmp, path, ec);
-  if (ec) { fs::remove(tmp, ec); throw std::runtime_error("cannot write " + path); }
-}
-
 // What a caller may do: search and fetch, or everything.
 enum class Role { None, Read, Write };
 inline const char* roleName(Role r) { return r == Role::Write ? "write" : r == Role::Read ? "read" : "none"; }
@@ -407,7 +392,9 @@ class Snapshots {
       m["collection"] = c.config().name;
       m["created"] = nowMs();
       writeFileAtomically(partial + "/manifest.json", m.dump(2) + "\n");
+      syncDirectory(partial);
       fs::rename(partial, target);
+      syncDirectory(dir_);
       return summary(name, m);
     } catch (...) {
       fs::remove_all(partial, ec);

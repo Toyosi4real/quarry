@@ -700,7 +700,7 @@ class Collection {
     auto wrote = [&](const std::string& name) {
       uint64_t bytes = 0;
       uint32_t crc = 0;
-      if (!fileChecksum(dest + "/" + name, bytes, crc)) throw std::runtime_error("cannot read back " + dest + "/" + name);
+      if (!syncFile(dest + "/" + name) || !fileChecksum(dest + "/" + name, bytes, crc)) throw std::runtime_error("cannot read back " + dest + "/" + name);
       files.push_back({{"name", name}, {"bytes", bytes}, {"crc32", crc}});
       return bytes;
     };
@@ -725,10 +725,7 @@ class Collection {
     if (!writeGraphFile(dest + "/graph.snap", logBytes, hnsw_.size(), os.str())) throw std::runtime_error("cannot write " + dest + "/graph.snap");
     wrote("graph.snap");
     {
-      std::ofstream f(dest + "/config.json", std::ios::trunc);
-      f << cfg_.toJson().dump(2) << "\n";
-      f.flush();
-      if (!f) throw std::runtime_error("cannot write " + dest + "/config.json");
+      writeFileAtomically(dest + "/config.json", cfg_.toJson().dump(2) + "\n");
     }
     wrote("config.json");
     return {{"documents", liveCount_}, {"deleted", dead_}, {"config", cfg_.toJson()}, {"files", std::move(files)}};
@@ -803,6 +800,7 @@ class Collection {
       { auto lk = changing(); ++version_; }  // the snapshot is gone either way, so the next flush writes one
       fs::rename(tmp, walPath(), ec);
       const bool replaced = !ec;
+      syncDirectory(dir_);
       wal_.open(walPath(), [](std::string_view, uint64_t) {});
       if (!replaced) {
         fs::remove(tmp, ec);

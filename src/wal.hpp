@@ -66,6 +66,52 @@ inline bool fileChecksum(const std::string& path, uint64_t& bytes, uint32_t& crc
   return ok;
 }
 
+// Makes a file created in, renamed into or removed from a folder stay that way
+// after a power cut: flushing the file alone does not flush its name. Best
+// effort, as some file systems do not support it.
+inline void syncDirectory(const std::string& dir) {
+  const int fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ::fsync(fd);
+  ::close(fd);
+}
+inline std::string parentOf(const std::string& path) {
+  const size_t slash = path.rfind('/');
+  return slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+}
+
+// Flushes a finished file to disk.
+inline bool syncFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool ok = ::fsync(fd) == 0;
+  ::close(fd);
+  return ok;
+}
+
+// Writes a small file in full or not at all: after a crash or a power cut
+// either the old one is there or the new one, never an empty one. `ownerOnly`
+// keeps it from other users of the machine from the moment it exists.
+inline void writeFileAtomically(const std::string& path, const std::string& content, bool ownerOnly = false) {
+  const std::string tmp = path + ".tmp";
+  ::unlink(tmp.c_str());
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, ownerOnly ? 0600 : 0644);
+  bool ok = fd >= 0;
+  for (size_t done = 0; ok && done < content.size();) {
+    const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
+    if (n > 0) done += size_t(n);
+    else ok = n < 0 && errno == EINTR;
+  }
+  ok = ok && ::fsync(fd) == 0;
+  if (fd >= 0) ok = ::close(fd) == 0 && ok;
+  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+    const std::string why = std::strerror(errno);
+    ::unlink(tmp.c_str());
+    throw std::runtime_error("cannot write " + path + ": " + why);
+  }
+  syncDirectory(parentOf(path));
+}
+
 // Little helpers for building and reading record payloads.
 struct Writer {
   std::string buf;
@@ -134,6 +180,7 @@ class Wal {
     const uint64_t good = found.good, fileSize = found.fileSize;
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT, 0644);
     if (fd_ < 0) throw std::runtime_error("cannot open log " + path + ": " + std::strerror(errno));
+    if (!found.exists) syncDirectory(parentOf(path));
     if (fileSize > good && ::ftruncate(fd_, off_t(good)) != 0)
       throw std::runtime_error("cannot truncate log " + path + ": " + std::strerror(errno));
     ::lseek(fd_, off_t(good), SEEK_SET);
