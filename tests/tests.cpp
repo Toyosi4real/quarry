@@ -2082,6 +2082,37 @@ void testCaughtUpGraphIsSaved() {
   fs::remove_all(dir);
 }
 
+void testSearchDuringWrites() {
+  const std::string dir = tempDir("busy");
+  Config cfg;
+  cfg.name = "b"; cfg.dim = 64;
+  Database db(dir);
+  auto held = db.create(cfg);
+  Collection& c = *held;
+  json first = json::array(), second = json::array();
+  for (uint64_t i = 0; i < 1000; ++i) first.push_back(demo::product(i));
+  for (uint64_t i = 500; i < 3500; ++i) second.push_back(demo::product(i));
+  c.upsert(first);
+  std::atomic<bool> writing{true};
+  size_t during = 0, wrong = 0;
+  std::thread searcher([&] {
+    while (writing) {
+      const json r = c.search({{"text", "standing desk"}, {"k", 20}, {"filter", {{"category", "office furniture"}}}});
+      const size_t total = r["total"].get<size_t>();
+      if (total > 1000 && total < 3500) ++during;   // part of the batch was in
+      for (const json& h : r["hits"]) if (h["meta"]["category"] != "office furniture") ++wrong;
+      if (r["hits"].size() != 20 || total < 1000 || total > 3500) ++wrong;
+      if (c.stats()["count"].get<size_t>() < total) ++wrong;
+    }
+  });
+  c.upsert(second);
+  writing = false;
+  searcher.join();
+  CHECK(during > 0 && wrong == 0);
+  CHECK(c.count() == 3500 && c.verify()["status"] == "ok");
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2120,6 +2151,7 @@ int main() {
     {"checksums of every length and alignment", testCrc32},
     {"metadata too large for a log record is refused, not lost later", testOversizedMeta},
     {"a graph brought up to date at start is saved", testCaughtUpGraphIsSaved},
+    {"searches go on while a batch is written", testSearchDuringWrites},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

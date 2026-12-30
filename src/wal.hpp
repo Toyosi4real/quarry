@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -141,7 +142,8 @@ class Wal {
   }
 
   bool isOpen() const { return fd_ >= 0; }
-  uint64_t size() const { return size_ + pending_.size(); }
+  // Bytes on disk. Safe to call while another thread writes.
+  uint64_t size() const { return size_.load(std::memory_order_relaxed); }
 
   void append(std::string_view payload) {
     // Reading stops at a record over the limit as if it were damage, which
@@ -186,7 +188,7 @@ class Wal {
 
   std::string path_;
   int fd_ = -1;
-  uint64_t size_ = 0;
+  std::atomic<uint64_t> size_{0};
   std::string pending_;
 };
 

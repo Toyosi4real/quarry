@@ -2,6 +2,7 @@
 // for vector search (HNSW), keyword search (BM25) and filtering, and written
 // to an append-only log so it survives restarts and crashes.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -64,17 +66,18 @@ class Collection {
   uint64_t tornBytes() const { return tornBytes_; }
   bool loadedFromSnapshot() const { return loadedSnapshot_; }
 
-  size_t count() const { std::shared_lock lk(mu_); return liveCount_; }
+  size_t count() const { auto lk = reading(); return liveCount_; }
 
   // Adds or replaces documents. The whole batch is validated before any of it
-  // is applied, and it is on disk when this returns.
+  // is applied, and it is on disk when this returns. Searches go on meanwhile
+  // and see the documents applied so far.
   size_t upsert(const json& docs) {
     if (!docs.is_array()) throw std::invalid_argument("'docs' must be a list");
     if (docs.size() > 10000) throw std::invalid_argument("at most 10000 documents per request");
     std::vector<Prepared> batch;
     batch.reserve(docs.size());
     for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
-    std::unique_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     // The batch reaches the disk before any of it becomes searchable: if the
     // log cannot be written, nothing changes and the caller gets the error.
     if (wal_.isOpen()) {
@@ -86,22 +89,26 @@ class Collection {
       }
       wal_.sync();
     }
-    for (Prepared& p : batch) addDoc(std::move(p.doc), p.vec.data(), true);
-    ++version_;
+    for (Prepared& p : batch) {
+      auto lk = changing();
+      addDoc(std::move(p.doc), p.vec.data(), true);
+      ++version_;
+    }
     return batch.size();
   }
 
   bool remove(const std::string& id) {
-    std::unique_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     if (!idmap_.count(id)) return false;
     if (wal_.isOpen()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
+    auto lk = changing();
     removeDoc(id);
     ++version_;
     return true;
   }
 
   std::optional<json> get(const std::string& id) const {
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     auto it = idmap_.find(id);
     if (it == idmap_.end()) return std::nullopt;
     const Doc& d = docs_[it->second];
@@ -168,7 +175,7 @@ class Collection {
       }
     }
 
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     const size_t n = docs_.size();
     const std::vector<uint8_t>* allow = nullptr;
     std::shared_ptr<const Kept> kept;
@@ -323,7 +330,7 @@ class Collection {
   }
 
   json stats() const {
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     Hnsw::Stats hs = hnsw_.stats();
     json levels = json::array();
     for (size_t i = 0; i < hs.perLevel.size(); ++i) levels.push_back({{"level", i}, {"nodes", hs.perLevel[i]}});
@@ -365,7 +372,7 @@ class Collection {
         efs.push_back(size_t(std::clamp<long long>(wholeNumber(e), 1, 4000)));
       }
     }
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     if (liveCount_ < k + 1) throw std::invalid_argument("the collection needs more than " + std::to_string(k) + " documents to benchmark");
     std::vector<uint32_t> liveIds;
     liveIds.reserve(liveCount_);
@@ -428,7 +435,7 @@ class Collection {
 
   // Values seen in metadata, for building filter controls.
   json facets() const {
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     struct Field { size_t strings = 0, numbers = 0, bools = 0; double lo = 0, hi = 0; std::unordered_map<std::string, size_t> values; bool overflow = false; };
     std::map<std::string, Field> fields;
     for (size_t i = 0; i < docs_.size(); ++i) {
@@ -475,7 +482,7 @@ class Collection {
   // A two-dimensional picture of the collection: a sample of vectors projected
   // onto their two directions of greatest spread (principal components).
   json map(size_t limit) const {
-    std::shared_lock lk(mu_);
+    auto lk = reading();
     limit = std::clamp<size_t>(limit, 10, 5000);
     json out = {{"points", json::array()}, {"group_field", nullptr}, {"groups", json::array()}};
     if (liveCount_ < 3) return out;
@@ -520,7 +527,7 @@ class Collection {
   // Searches go on while it runs; writes wait.
   json verify() const {
     const auto t0 = std::chrono::steady_clock::now();
-    std::shared_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     json checks = json::array();
     bool failed = false, warned = false;
     auto note = [&](const char* name, const char* status, const std::string& detail) {
@@ -672,7 +679,7 @@ class Collection {
   // describe one moment, because writes wait while it runs; searches do not.
   // Returns what was written, with a checksum for each file.
   json exportTo(const std::string& dest) const {
-    std::shared_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     if (dir_.empty()) throw std::invalid_argument("'" + cfg_.name + "' is kept in memory and has no files to copy");
     const uint64_t logBytes = wal_.size();
     json files = json::array();
@@ -717,7 +724,7 @@ class Collection {
   // Returns false for a collection kept in memory, which has nowhere to save
   // to, and throws if the file cannot be written.
   bool snapshot() {
-    std::unique_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     if (dir_.empty()) return false;
     if (!snapshotLocked()) throw std::runtime_error("cannot write " + snapshotPath());
     return true;
@@ -726,13 +733,14 @@ class Collection {
   // Saves a snapshot only if something changed since the last one. A failed
   // write is tried again at the next flush; the log alone is enough to restart.
   void flush() {
-    std::unique_lock lk(mu_);
+    std::lock_guard writer(writeMu_);
     if (version_ != snapshotVersion_) snapshotLocked();
   }
 
   // Rewrites the log and rebuilds the indexes without deleted documents.
   // Returns how many were dropped.
   size_t compact() {
+    std::lock_guard writer(writeMu_);
     std::unique_lock lk(mu_);
     size_t dropped = dead_;
     if (dropped == 0) return 0;
@@ -828,6 +836,21 @@ class Collection {
     return kept;
   }
   static constexpr size_t kKeptFilters = 16;
+
+  // Holds the collection still for a search. A change waits for it.
+  std::shared_lock<std::shared_mutex> reading() const {
+    waiting_.fetch_add(1);
+    std::shared_lock lk(mu_);
+    waiting_.fetch_sub(1);
+    return lk;
+  }
+  // Holds everyone else off while the tables change. The caller also holds
+  // writeMu_. A thread that lets go and at once asks again can win every time,
+  // so searches that are already waiting are given a moment to go first.
+  std::unique_lock<std::shared_mutex> changing() {
+    for (int i = 0; i < 1000 && waiting_.load() > 0; ++i) std::this_thread::yield();
+    return std::unique_lock(mu_);
+  }
 
   struct Basis { bool ok = false; size_t at = 0; std::vector<float> mean, c1, c2; };
 
@@ -1140,7 +1163,14 @@ class Collection {
 
   Config cfg_;
   std::string dir_;
+  // Two locks, always taken in this order. writeMu_ is held by whoever changes
+  // the collection or its files, from start to finish, so holding it is enough
+  // to read everything. mu_ is held exclusively only while the tables are
+  // being changed, which keeps searches from waiting for the disk or for a
+  // whole batch.
+  mutable std::mutex writeMu_;
   mutable std::shared_mutex mu_;
+  mutable std::atomic<int> waiting_{0};   // searches waiting for mu_
   std::vector<float> arena_;  // must be declared before hnsw_, which points at it
   Hnsw hnsw_;
   Bm25 bm25_;

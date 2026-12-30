@@ -257,7 +257,7 @@ They cover distance functions, graph accuracy against brute force, BM25 ranking,
 
 - **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, compute embeddings with a model and send them as `vector`.
 - One process, one machine, everything in memory. No replication or sharding.
-- Writes to a collection are serialised; searches run concurrently with each other.
+- Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
 - Request timings and the slow query log start again from nothing at each restart. The audit log grows without limit.
 - Vectors are stored as 32-bit floats with no quantisation.
