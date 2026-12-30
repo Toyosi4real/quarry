@@ -1806,6 +1806,54 @@ void testHostileRequests() {
   CHECK(r && r->status == 200 && json::parse(r->body)["hits"][0]["id"] == "1");
 }
 
+// Real collections repeat themselves: the same boilerplate, the same product
+// text. A thousand copies of one vector used to leave most of a graph
+// unreachable, so documents could not be found by searching for themselves.
+void testHnswDuplicates() {
+  const size_t n = 4000, dim = 16;
+  std::vector<float> arena = randomVectors(n, dim, 21, true);
+  for (size_t i = 0; i < n; i += 4) std::copy_n(arena.data(), dim, arena.data() + i * dim);
+  Hnsw g(dim, Metric::Cosine, 16, 200, &arena);
+  for (uint32_t i = 0; i < n; ++i) g.insert(i);
+  const Hnsw::Health h = g.check();
+  CHECK(h.ok && h.reachable == n);
+  size_t found = 0;
+  for (uint32_t i = 1; i < n; i += 4) {
+    const auto got = g.search(arena.data() + i * dim, 1, 64, nullptr);
+    found += !got.empty() && got[0].second == i ? 1 : 0;
+  }
+  CHECK(found == 1000);
+  // The copies come back in the order an exact scan gives them, and one kept
+  // by a filter is found even when the first of them is not.
+  auto got = g.search(arena.data(), 100, 100, nullptr);
+  CHECK(got.size() == 100);
+  for (size_t i = 0; i < got.size(); ++i) CHECK(got[i].second == i * 4);
+  std::vector<uint8_t> allow(n, 0);
+  allow[2000] = allow[3996] = allow[7] = 1;
+  got = g.search(arena.data(), 2, 10, &allow);
+  CHECK(got.size() == 2 && got[0].second == 2000 && got[1].second == 3996);
+
+  // Copies survive saving, and one added after loading joins the others.
+  std::ostringstream os;
+  g.save(os);
+  Hnsw loaded(dim, Metric::Cosine, 16, 200, &arena);
+  std::istringstream is(os.str());
+  CHECK(loaded.load(is) && loaded.check().ok && loaded.check().reachable == n);
+  arena.insert(arena.end(), arena.begin(), arena.begin() + dim);
+  loaded.insert(uint32_t(n));
+  got = loaded.search(arena.data(), 1001, 1001, nullptr);
+  CHECK(got.size() == 1001 && got.back().second == n && loaded.check().reachable == n + 1);
+  // A file from before copies were chained, which ends after the links, still loads.
+  std::vector<float> plain = randomVectors(50, dim, 22, true);
+  Hnsw small(dim, Metric::Cosine, 16, 200, &plain);
+  for (uint32_t i = 0; i < 50; ++i) small.insert(i);
+  std::ostringstream full;
+  small.save(full);
+  std::istringstream old(full.str().substr(0, full.str().size() - 50 * sizeof(uint32_t)));
+  Hnsw from(dim, Metric::Cosine, 16, 200, &plain);
+  CHECK(from.load(old) && from.check().reachable == 50);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1831,6 +1879,7 @@ int main() {
     {"integrity check walks the graph and finds damaged files", testVerify},
     {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
     {"server status, request counts and the slow query log", testStatusAndSlowQueries},
+    {"copies of one vector do not cut the graph apart", testHnswDuplicates},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

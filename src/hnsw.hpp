@@ -3,16 +3,24 @@
 // Nodes are numbered 0..n-1 in insertion order and their vectors live in an
 // arena owned by the caller. Deletion is by tombstone: the caller passes an
 // "allow" bitmap at query time and dead nodes stay in the graph as bridges.
+//
+// Nodes with exactly the same vector are kept off the graph proper: the first
+// one is linked as usual and the others hang from it in a chain. Linked
+// normally, a few dozen copies fill each other's neighbour lists and cut
+// themselves, and whatever lay behind them, off from the rest.
 #pragma once
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <istream>
 #include <limits>
 #include <ostream>
 #include <queue>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "vecmath.hpp"
@@ -43,16 +51,20 @@ class Hnsw {
   int efConstruction() const { return efc_; }
 
   void clear() {
-    levels_.clear(); links0_.clear(); upper_.clear();
+    levels_.clear(); links0_.clear(); upper_.clear(); nextTwin_.clear(); sameVector_.clear(); hashed_ = 0;
     entry_ = 0; maxLevel_ = -1; rng_.seed(seed_);
   }
 
   // Adds node `id`, which must equal size() and already be in the arena.
   void insert(uint32_t id) {
     int level = randomLevel();
+    const uint32_t twin = lastWithSameVector(id);
+    if (twin != kNone) level = 0;
     levels_.push_back(uint8_t(level));
     links0_.resize(links0_.size() + size_t(M0_) + 1, 0);
     upper_.emplace_back(size_t(level) * (size_t(M_) + 1), 0u);
+    nextTwin_.push_back(kNone);
+    if (twin != kNone) { nextTwin_[twin] = id; return; }
 
     if (maxLevel_ < 0) { entry_ = id; maxLevel_ = level; return; }
 
@@ -85,6 +97,7 @@ class Hnsw {
     Cand cur{dist(q, entry_), entry_};
     for (int l = maxLevel_; l > 0; --l) cur = greedy(q, cur, l);
     searchLayer(q, cur, std::max(ef, k), 0, allow, maxVisits, out);
+    addTwins(allow, k, out);
     if (out.size() > k) out.resize(k);
     return out;
   }
@@ -103,7 +116,7 @@ class Hnsw {
       total += deg;
       s.linkBytes += upper_[i].size() * sizeof(uint32_t);
     }
-    s.linkBytes += links0_.size() * sizeof(uint32_t);
+    s.linkBytes += (links0_.size() + nextTwin_.size()) * sizeof(uint32_t);
     s.avgDegree = s.nodes ? double(total) / s.nodes : 0;
     return s;
   }
@@ -124,13 +137,17 @@ class Hnsw {
     Health h;
     const uint32_t n = size();
     auto bad = [&h](const std::string& what) { if (h.ok) { h.ok = false; h.problem = what; } };
-    if (links0_.size() != size_t(n) * (size_t(M0_) + 1) || upper_.size() != n) { bad("the link tables do not match the number of nodes"); return h; }
+    if (links0_.size() != size_t(n) * (size_t(M0_) + 1) || upper_.size() != n || nextTwin_.size() != n) { bad("the link tables do not match the number of nodes"); return h; }
     if (n == 0) { if (maxLevel_ != -1) bad("an empty graph has a top level"); return h; }
     if (entry_ >= n || maxLevel_ < 0 || int(levels_[entry_]) != maxLevel_) { bad("the entry point is not a node on the top level"); return h; }
     std::vector<uint32_t> stamp(n, 0);
     uint32_t round = 0;
     for (uint32_t i = 0; i < n && h.ok; ++i) {
       const std::string node = "node " + std::to_string(i);
+      if (nextTwin_[i] != kNone) {
+        if (nextTwin_[i] >= n || nextTwin_[i] == i) { bad(node + " is chained to a node that does not exist"); break; }
+        if (std::memcmp(vec(i), vec(nextTwin_[i]), dim_ * sizeof(float)) != 0) { bad(node + " is chained to a node with a different vector"); break; }
+      }
       if (int(levels_[i]) > maxLevel_) { bad(node + " is above the top level"); break; }
       if (upper_[i].size() != size_t(levels_[i]) * (size_t(M_) + 1)) { bad(node + " has link lists for the wrong number of levels"); break; }
       for (int l = 0; l <= int(levels_[i]) && h.ok; ++l) {
@@ -156,6 +173,8 @@ class Hnsw {
       const uint32_t* list = links(queue[at], 0);
       for (uint32_t j = 0; j < list[0]; ++j)
         if (!seen[list[j + 1]]) { seen[list[j + 1]] = 1; queue.push_back(list[j + 1]); }
+      const uint32_t twin = nextTwin_[queue[at]];
+      if (twin != kNone && !seen[twin]) { seen[twin] = 1; queue.push_back(twin); }
     }
     h.reachable = uint32_t(queue.size());
     return h;
@@ -168,6 +187,7 @@ class Hnsw {
     os.write(reinterpret_cast<const char*>(links0_.data()), std::streamsize(links0_.size() * sizeof(uint32_t)));
     for (const auto& u : upper_)
       os.write(reinterpret_cast<const char*>(u.data()), std::streamsize(u.size() * sizeof(uint32_t)));
+    os.write(reinterpret_cast<const char*>(nextTwin_.data()), std::streamsize(nextTwin_.size() * sizeof(uint32_t)));
   }
 
   // Loads a graph written by save(). Returns false, leaving the graph empty,
@@ -193,6 +213,12 @@ class Hnsw {
           !is.read(reinterpret_cast<char*>(upper[i].data()), std::streamsize(upper[i].size() * sizeof(uint32_t))))
         return false;
     }
+    // Files written before equal vectors were chained end here.
+    std::vector<uint32_t> nextTwin(n, kNone);
+    if (n > 0 && is.peek() != std::istream::traits_type::eof()) {
+      if (!is.read(reinterpret_cast<char*>(nextTwin.data()), std::streamsize(size_t(n) * sizeof(uint32_t)))) return false;
+      for (uint32_t t : nextTwin) if (t != kNone && t >= n) return false;
+    }
     // Reject any link that points outside the graph: a corrupt file must not crash a search.
     for (uint32_t i = 0; i < n; ++i) {
       const uint32_t* l0 = links0.data() + size_t(i) * (size_t(M0_) + 1);
@@ -204,13 +230,42 @@ class Hnsw {
         for (uint32_t j = 0; j < lu[0]; ++j) if (lu[j + 1] >= n || levels[lu[j + 1]] < l) return false;
       }
     }
-    levels_ = std::move(levels); links0_ = std::move(links0); upper_ = std::move(upper);
+    levels_ = std::move(levels); links0_ = std::move(links0); upper_ = std::move(upper); nextTwin_ = std::move(nextTwin);
     entry_ = entry; maxLevel_ = n ? maxLevel : -1;
     rng_.seed(seed_ ^ (uint64_t(n) * 0x9e3779b97f4a7c15ULL));
     return true;
   }
 
  private:
+  static constexpr uint32_t kNone = UINT32_MAX;
+
+  struct Twins { uint32_t first, last; };
+
+  // The newest node whose vector is byte for byte that of `id`, or kNone. Then
+  // `id` is remembered in its place. The table is filled on demand, so a graph
+  // that is only loaded and searched has none.
+  uint32_t lastWithSameVector(uint32_t id) {
+    for (; hashed_ < id; ++hashed_) rememberVector(hashed_);
+    hashed_ = id + 1;
+    return rememberVector(id);
+  }
+  uint32_t rememberVector(uint32_t id) {
+    const auto [at, isNew] = sameVector_.try_emplace(hashVector(id), Twins{id, id});
+    if (isNew || std::memcmp(vec(at->second.first), vec(id), dim_ * sizeof(float)) != 0) return kNone;
+    return std::exchange(at->second.last, id);
+  }
+  uint64_t hashVector(uint32_t id) const {
+    const float* v = vec(id);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t j = 0; j < dim_; ++j) {
+      uint32_t bits;
+      std::memcpy(&bits, v + j, sizeof bits);
+      h = (h ^ bits) * 0x9e3779b97f4a7c15ULL;
+      h ^= h >> 32;
+    }
+    return h;
+  }
+
   template <class T> static void put(std::ostream& os, T v) { os.write(reinterpret_cast<const char*>(&v), sizeof v); }
   template <class T> static bool get(std::istream& is, T& v) { return bool(is.read(reinterpret_cast<char*>(&v), sizeof v)); }
 
@@ -255,6 +310,31 @@ class Hnsw {
     return cur;
   }
 
+  // Whether a node, or any other with the same vector, may be returned.
+  bool allowed(const std::vector<uint8_t>* allow, uint32_t id) const {
+    if (!allow) return true;
+    for (; id != kNone; id = nextTwin_[id]) if ((*allow)[id]) return true;
+    return false;
+  }
+
+  // The walk visits one node for each distinct vector, so copies do not use up
+  // its effort. This puts the copies back among the results, lowest number
+  // first as an exact scan would, leaving out any that are not allowed.
+  void addTwins(const std::vector<uint8_t>* allow, size_t k, std::vector<Cand>& out) const {
+    bool plain = true;
+    for (const Cand& c : out) plain = plain && nextTwin_[c.second] == kNone;
+    if (plain) return;
+    std::vector<Cand> all;
+    for (const Cand& c : out) {
+      if (all.size() >= k && all.back().first < c.first) break;
+      size_t taken = 0;
+      for (uint32_t id = c.second; id != kNone && taken < k; id = nextTwin_[id])
+        if (!allow || (*allow)[id]) { all.push_back({c.first, id}); ++taken; }
+    }
+    std::sort(all.begin(), all.end());
+    out = std::move(all);
+  }
+
   void searchLayer(const float* q, Cand ep, size_t ef, int level, const std::vector<uint8_t>* allow,
                    size_t maxVisits, std::vector<Cand>& out) const {
     Visited& vis = visited();
@@ -263,7 +343,7 @@ class Hnsw {
     std::priority_queue<Cand> best;                                              // furthest first
     vis.mark(ep.second);
     frontier.push(ep);
-    if (!allow || (*allow)[ep.second]) best.push(ep);
+    if (allowed(allow, ep.second)) best.push(ep);
     size_t visits = 1;
     while (!frontier.empty()) {
       Cand c = frontier.top();
@@ -278,7 +358,7 @@ class Hnsw {
         float d = dist(q, n);
         if (best.size() < ef || d < best.top().first) {
           frontier.push({d, n});
-          if (!allow || (*allow)[n]) {
+          if (allowed(allow, n)) {
             best.push({d, n});
             if (best.size() > ef) best.pop();
           }
@@ -334,6 +414,9 @@ class Hnsw {
   std::vector<uint8_t> levels_;
   std::vector<uint32_t> links0_;                 // per node: count, then up to M0 neighbours
   std::vector<std::vector<uint32_t>> upper_;     // per node: one (count + M) block per level above 0
+  std::vector<uint32_t> nextTwin_;               // per node: the next node with the same vector, or kNone
+  std::unordered_map<uint64_t, Twins> sameVector_;  // hash of a vector -> the first and last nodes that have it
+  uint32_t hashed_ = 0;                          // nodes entered in sameVector_ so far
   uint32_t entry_ = 0;
   int maxLevel_ = -1;
 };
