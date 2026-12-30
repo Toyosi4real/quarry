@@ -2019,6 +2019,26 @@ void testRepeatedFilter() {
   CHECK(wrong == 0);
 }
 
+void testCrc32() {
+  CHECK(crc32("123456789", 9) == 0xCBF43926u);   // the published check value
+  std::string data;
+  for (int i = 0; i < 100; ++i) data.push_back(char(i * 37 + 11));
+  // Bit by bit, straight from the definition.
+  auto plain = [](const char* p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+      c ^= static_cast<unsigned char>(p[i]);
+      for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    return c ^ 0xFFFFFFFFu;
+  };
+  for (size_t from = 0; from < 9; ++from)
+    for (size_t n = 0; from + n <= data.size(); ++n) CHECK(crc32(data.data() + from, n) == plain(data.data() + from, n));
+  // In pieces of any size, as files are read.
+  for (size_t cut = 0; cut <= data.size(); ++cut)
+    CHECK(crc32(data.data() + cut, data.size() - cut, crc32(data.data(), cut)) == crc32(data.data(), data.size()));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2054,6 +2074,7 @@ int main() {
     {"filters combined with or", testFilterOr},
     {"keywords in text beyond ASCII", testTokenizeUnicode},
     {"a repeated filter sees every write", testRepeatedFilter},
+    {"checksums of every length and alignment", testCrc32},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

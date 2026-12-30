@@ -3,6 +3,7 @@
 // file is truncated back to the last whole record when it is next opened.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -20,19 +21,28 @@
 namespace quarry {
 
 // Pass the result of one call as `seed` to the next to checksum data in pieces.
+// Eight bytes are taken at a time, each through a table of its own ("slicing
+// by eight"): every start reads the whole log through this.
 inline uint32_t crc32(const void* data, size_t n, uint32_t seed = 0) {
-  static const auto table = [] {
-    std::vector<uint32_t> t(256);
+  static const auto tables = [] {
+    std::array<std::array<uint32_t, 256>, 8> t{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-      t[i] = c;
+      t[0][i] = c;
     }
+    for (size_t s = 1; s < 8; ++s)
+      for (size_t i = 0; i < 256; ++i) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xFF];
     return t;
   }();
   uint32_t c = seed ^ 0xFFFFFFFFu;
   const unsigned char* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+  for (; n >= 8; n -= 8, p += 8) {
+    c ^= uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+    c = tables[7][c & 0xFF] ^ tables[6][(c >> 8) & 0xFF] ^ tables[5][(c >> 16) & 0xFF] ^ tables[4][c >> 24] ^
+        tables[3][p[4]] ^ tables[2][p[5]] ^ tables[1][p[6]] ^ tables[0][p[7]];
+  }
+  for (; n > 0; --n, ++p) c = tables[0][(c ^ *p) & 0xFF] ^ (c >> 8);
   return c ^ 0xFFFFFFFFu;
 }
 
