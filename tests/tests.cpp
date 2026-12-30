@@ -2496,6 +2496,28 @@ void testSearchLike() {
   CHECK_THROWS(c.search({{"like", 1.5}}));
 }
 
+void testMapFollowsReplacements() {
+  Config cfg;
+  cfg.name = "m"; cfg.dim = 2; cfg.metric = Metric::L2; cfg.embedder = "none";
+  Collection c(cfg, "");
+  auto fill = [&](bool alongX) {
+    json docs = json::array();
+    for (int i = 0; i < 100; ++i) docs.push_back({{"id", i}, {"vector", alongX ? json{i, 0.01 * (i % 7)} : json{0.01 * (i % 7), i}}});
+    c.upsert(docs);
+  };
+  // However the documents lie, they are spread along the first axis of the map.
+  auto width = [&] {
+    double lo = 1e9, hi = -1e9;
+    const json m = c.map(100);
+    for (const json& p : m["points"]) { lo = std::min(lo, p["x"].get<double>()); hi = std::max(hi, p["x"].get<double>()); }
+    return hi - lo;
+  };
+  fill(true);
+  CHECK(width() > 95);
+  fill(false);
+  CHECK(width() > 95);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2550,6 +2572,7 @@ int main() {
     {"deleting many documents at once", testDeleteMany},
     {"pages of results fit together", testSearchPages},
     {"documents like a stored one", testSearchLike},
+    {"the map is redrawn when documents are replaced", testMapFollowsReplacements},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

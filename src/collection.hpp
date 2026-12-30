@@ -986,7 +986,7 @@ class Collection {
     if (closed_) throw NotFound("the collection '" + cfg_.name + "' has been deleted");
   }
 
-  struct Basis { bool ok = false; size_t at = 0; std::vector<float> mean, c1, c2; };
+  struct Basis { bool ok = false; size_t count = 0; uint64_t version = 0; std::vector<float> mean, c1, c2; };
 
   static long long intField(const json& req, const char* name, long long fallback) {
     if (!req.is_object() || !req.contains(name) || req[name].is_null()) return fallback;
@@ -1279,8 +1279,9 @@ class Collection {
   // Top two principal components of a sample, by power iteration.
   void ensureBasis() const {
     std::lock_guard bl(basisMu_);
-    size_t drift = basis_.at > liveCount_ ? basis_.at - liveCount_ : liveCount_ - basis_.at;
-    if (basis_.ok && drift * 4 <= basis_.at) return;
+    // Counted in changes, not documents: replacing them all leaves the count as
+    // it was but can turn the directions of greatest spread right round.
+    if (basis_.ok && (version_ - basis_.version) * 4 <= basis_.count) return;
     std::vector<uint32_t> s = sampleLive(2000);
     const size_t d = cfg_.dim;
     Basis b;
@@ -1313,7 +1314,8 @@ class Collection {
     b.c1 = component(nullptr);
     b.c2 = component(&b.c1);
     b.ok = true;
-    b.at = liveCount_;
+    b.count = liveCount_;
+    b.version = version_;
     basis_ = std::move(b);
   }
 
