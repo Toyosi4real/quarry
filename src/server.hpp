@@ -1,6 +1,7 @@
 // HTTP API and the embedded console.
 #pragma once
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -121,9 +122,12 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   auto identify = [admin, key, enforced](const Request& req) {
     Caller c;
     if (!enforced()) { c.role = Role::Write; c.kind = "open"; return c; }
+    // The name of the scheme may be written in any case.
     const std::string header = req.get_header_value("Authorization");
-    if (header.rfind("Bearer ", 0) != 0) return c;
-    const std::string secret = header.substr(7);
+    std::string scheme = header.substr(0, 7);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+    if (scheme != "bearer ") return c;
+    const std::string secret = header.substr(std::min(header.find_first_not_of(' ', 7), header.size()));
     // Both comparisons always run, so a wrong key costs the same either way.
     const bool startKey = !key.empty() && sameSecret(secret, key);
     const std::optional<ApiKey> named = admin->keys.match(secret);
@@ -173,6 +177,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const Caller who = identify(req);
     if (who.role == Role::None) {
       admin->metrics.unauthorised.fetch_add(1, std::memory_order_relaxed);
+      res.set_header("WWW-Authenticate", "Bearer");
       fail(res, 401, "this server needs a key: send 'Authorization: Bearer <key>'");
       return httplib::Server::HandlerResponse::Handled;
     }

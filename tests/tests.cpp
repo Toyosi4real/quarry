@@ -2331,6 +2331,21 @@ void testCrossSite() {
   CHECK(r && r->status == 200);   // a browser does not let the page read this
 }
 
+void testBearerScheme() {
+  Database db("");
+  ServerOptions opt;
+  opt.key = "s3cret";
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  auto status = [&](const std::string& value) {
+    auto r = cli.Get("/api/collections", httplib::Headers{{"Authorization", value}});
+    if (r && r->status == 401) CHECK(r->get_header_value("WWW-Authenticate") == "Bearer");
+    return r ? r->status : 0;
+  };
+  for (const char* good : {"Bearer s3cret", "bearer s3cret", "BEARER  s3cret"}) CHECK(status(good) == 200);
+  for (const char* bad : {"", "Bearer", "Bearer S3CRET", "Basic s3cret", "s3cret", "Bearer s3cret2"}) CHECK(status(bad) == 401);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2379,6 +2394,7 @@ int main() {
     {"documents with unusual ids can be fetched and deleted", testUnusualIds},
     {"malformed requests say where they went wrong", testJsonErrors},
     {"pages on other sites cannot write to an open server", testCrossSite},
+    {"the authorization scheme in any case", testBearerScheme},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
