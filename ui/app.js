@@ -26,7 +26,7 @@ const bytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1
 const micros = (us) => us < 1000 ? `${Math.round(us)} µs` : us < 1e6 ? `${(us / 1000).toFixed(us < 10000 ? 2 : 1)} ms` : `${(us / 1e6).toFixed(2)} s`;
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const label = (k) => k.replace(/_/g, ' ');
-const shown = (k, v) => typeof v === 'number' ? (k === 'price' ? `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : Number.isInteger(v) ? String(v) : String(+v.toFixed(3))) : typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v);
+const shown = (k, v) => typeof v === 'number' ? (k === 'price' ? `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : Number.isInteger(v) ? String(v) : String(+v.toFixed(3))) : typeof v === 'boolean' ? (v ? 'yes' : 'no') : v === null ? 'none' : Array.isArray(v) ? v.map((x) => shown(k, x)).join(', ') : typeof v === 'object' ? JSON.stringify(v) : String(v);
 
 const state = {
   meta: null, collections: [], current: localStorage.getItem('quarry-collection') || '',
