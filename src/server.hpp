@@ -245,8 +245,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     if (!b.is_object() || !b.contains("docs")) throw std::invalid_argument("send {\"docs\": [...]}");
     refuseUnknown(b, "the request", {"docs"});
     auto c = db.get(req.matches[1]);
-    size_t n = c->upsert(b["docs"]);
-    return json{{"upserted", n}, {"count", c->count()}};
+    size_t unchanged = 0;
+    const size_t n = c->upsert(b["docs"], &unchanged);
+    return json{{"upserted", n}, {"unchanged", unchanged}, {"count", c->count()}};
   }));
 
   svr.Get(one + "/docs/(.+)", api("GET /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {

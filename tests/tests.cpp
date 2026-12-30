@@ -2233,6 +2233,34 @@ void testAtomicFiles() {
   fs::remove_all(dir);
 }
 
+void testUnchangedDocuments() {
+  const std::string dir = tempDir("again");
+  Config cfg;
+  cfg.name = "a"; cfg.dim = 32;
+  Collection c(cfg, dir);
+  json docs = json::array();
+  for (uint64_t i = 0; i < 100; ++i) docs.push_back(demo::product(i));
+  size_t unchanged = 7;
+  CHECK(c.upsert(docs, &unchanged) == 100 && unchanged == 0);
+  const auto size = fs::file_size(dir + "/docs.log");
+  CHECK(c.upsert(docs, &unchanged) == 100 && unchanged == 100);
+  CHECK(fs::file_size(dir + "/docs.log") == size && c.stats()["deleted"] == 0);
+  // A change to any part counts, down to 1 becoming 1.0.
+  docs[3]["text"] = "something else";
+  docs[4]["meta"]["year"] = docs[4]["meta"]["year"].get<double>();
+  docs[5]["vector"] = json::array();
+  for (int j = 0; j < 32; ++j) docs[5]["vector"].push_back(j);
+  CHECK(c.upsert(docs, &unchanged) == 100 && unchanged == 97);
+  CHECK((*c.get("sku-000004"))["text"] == "something else" && c.stats()["deleted"] == 3);
+  // Within one batch the last copy wins, even if it is what was stored before.
+  json other = demo::product(9), stored = demo::product(9);
+  other["text"] = "for a moment";
+  c.upsert({other, stored});
+  CHECK((*c.get("sku-000010"))["text"] == stored["text"]);
+  CHECK(c.count() == 100);
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2277,6 +2305,7 @@ int main() {
     {"deleting a collection that is still in use", testDropWhileBusy},
     {"one collection that cannot be opened does not stop the rest", testUnreadableCollection},
     {"small files are written whole and private when asked", testAtomicFiles},
+    {"documents sent again unchanged cost nothing", testUnchangedDocuments},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

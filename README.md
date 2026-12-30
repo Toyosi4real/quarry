@@ -120,7 +120,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET /api/meta` | Version, uptime, whether a key is needed, and what the key sent with the call may do |
 | `GET` `POST /api/collections` | List, create |
 | `GET` `DELETE /api/collections/{name}` | Statistics, drop |
-| `POST /api/collections/{name}/docs` | Add or replace documents |
+| `POST /api/collections/{name}/docs` | Add or replace documents. One sent again exactly as it is stored is left alone and counted as `unchanged`, so an import can be repeated cheaply |
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch, delete one |
 | `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |

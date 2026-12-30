@@ -80,8 +80,10 @@ class Collection {
 
   // Adds or replaces documents. The whole batch is validated before any of it
   // is applied, and it is on disk when this returns. Searches go on meanwhile
-  // and see the documents applied so far.
-  size_t upsert(const json& docs) {
+  // and see the documents applied so far. A document sent again exactly as it
+  // is stored is left alone, so repeating an import costs neither log nor
+  // graph; `unchanged` receives how many there were.
+  size_t upsert(const json& docs, size_t* unchanged = nullptr) {
     if (!docs.is_array()) throw std::invalid_argument("'docs' must be a list");
     if (docs.size() > 10000) throw std::invalid_argument("at most 10000 documents per request");
     std::vector<Prepared> batch;
@@ -89,6 +91,17 @@ class Collection {
     for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
     std::lock_guard writer(writeMu_);
     refuseIfClosed();
+    const size_t sent = batch.size();
+    std::unordered_set<std::string_view> replaced;   // an id seen earlier in the batch no longer has its stored value
+    std::vector<uint8_t> same(sent, 0);
+    for (size_t i = 0; i < sent; ++i) {
+      same[i] = !replaced.count(batch[i].doc.id) && isStored(batch[i]);
+      if (!same[i]) replaced.insert(batch[i].doc.id);
+    }
+    std::vector<Prepared> changed;
+    for (size_t i = 0; i < sent; ++i) if (!same[i]) changed.push_back(std::move(batch[i]));
+    batch = std::move(changed);
+    if (unchanged) *unchanged = sent - batch.size();
     // The batch reaches the disk before any of it becomes searchable: if the
     // log cannot be written, nothing changes and the caller gets the error.
     if (wal_.isOpen()) {
@@ -105,7 +118,7 @@ class Collection {
       addDoc(std::move(p.doc), p.vec.data(), true);
       ++version_;
     }
-    return batch.size();
+    return sent;
   }
 
   bool remove(const std::string& id) {
@@ -987,6 +1000,14 @@ class Collection {
       throw std::invalid_argument(where + " has no 'vector' and this collection has no embedder");
     }
     return p;
+  }
+
+  // Whether the collection already holds this document, to the last digit.
+  bool isStored(const Prepared& p) const {
+    const auto it = idmap_.find(p.doc.id);
+    if (it == idmap_.end()) return false;
+    const Doc& d = docs_[it->second];
+    return d.text == p.doc.text && std::memcmp(vec(it->second), p.vec.data(), p.vec.size() * sizeof(float)) == 0 && d.meta.dump() == p.meta;
   }
 
   uint32_t addDoc(Doc&& d, const float* v, bool indexNow) {
