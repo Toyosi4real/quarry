@@ -1903,6 +1903,24 @@ void testRankOrder() {
   }
 }
 
+void testUnknownFields() {
+  Config cfg;
+  cfg.name = "u"; cfg.dim = 64;
+  Collection c(cfg, "");
+  auto reason = [](const std::function<void()>& fn) -> std::string {
+    try { fn(); } catch (const std::invalid_argument& e) { return e.what(); }
+    return "";
+  };
+  CHECK(reason([&] { c.upsert(json::parse(R"([{"id": 1, "text": "hello", "metadata": {"a": 1}}])")); })
+          .find("unknown field 'metadata' in docs[0] (it takes id, text, vector, meta)") == 0);
+  c.upsert(json::parse(R"([{"id": 1, "text": "hello", "meta": {"a": 1}}])"));
+  // Answering this without the filter would return documents it should keep out.
+  CHECK(reason([&] { c.search(json::parse(R"({"text": "hello", "filters": {"a": 2}})")); }).find("unknown field 'filters'") == 0);
+  CHECK(!reason([&] { c.bench(json::parse(R"({"ef": [8]})")); }).empty());
+  const json r = c.search(json::parse(R"({"text": "hello", "vector": null, "k": null, "mode": null, "alpha": null, "ef": null, "filter": null, "exact": null, "explain": null})"));
+  CHECK(r["hits"].size() == 1 && r["mode"] == "hybrid" && r["k"] == 10);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1932,6 +1950,7 @@ int main() {
     {"vectors with very large and very small values", testExtremeVectors},
     {"whole numbers past the signed range are held to the limit", testLargeWholeNumbers},
     {"hits follow their rank when scores round to the same number", testRankOrder},
+    {"misspelt fields are refused and nulls count as absent", testUnknownFields},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

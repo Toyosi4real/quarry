@@ -152,7 +152,7 @@ Settings when creating a collection (only `name` is required; they cannot be cha
 | `m` | 16 | 4 to 64: links per document in the graph |
 | `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
 
-Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` up to 1 MB per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used.
+Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` up to 1 MB per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used. A field the call does not know, such as a misspelt `filters`, is an error rather than being passed over.
 
 ## Administration
 

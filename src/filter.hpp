@@ -2,6 +2,8 @@
 // Every condition must hold. A bare value means equality. A field holding a
 // list (tags, say) equals a value when the list contains it.
 #pragma once
+#include <algorithm>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -11,6 +13,17 @@
 namespace quarry {
 
 using json = nlohmann::json;
+
+// Refuses a field nobody reads. Passing over a misspelt "filter" in silence
+// would answer the search as if there were no filter at all.
+inline void refuseUnknown(const json& object, const std::string& where, std::initializer_list<const char*> known) {
+  for (auto it = object.begin(); it != object.end(); ++it) {
+    if (std::find(known.begin(), known.end(), it.key()) != known.end()) continue;
+    std::string list;
+    for (const char* k : known) list += (list.empty() ? "" : ", ") + std::string(k);
+    throw std::invalid_argument("unknown field '" + it.key() + "' in " + where + " (it takes " + list + ")");
+  }
+}
 
 class Filter {
  public:

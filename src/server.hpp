@@ -214,7 +214,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   }));
 
   svr.Post("/api/collections", api("POST /api/collections", [&db, body, audited](const Request& req, Response& res) {
-    const Config cfg = Database::parseConfig(body(req));
+    const json settings = body(req);
+    const Config cfg = Database::parseConfig(settings);
+    refuseUnknown(settings, "the collection settings", {"name", "dim", "metric", "embedder", "m", "ef_construction"});
     return audited(req, "collection.create", cfg.name, [&](json& detail) {
       auto c = db.create(cfg);
       detail = {{"dim", cfg.dim}, {"metric", metricName(cfg.metric)}, {"embedder", cfg.embedder}};
@@ -241,6 +243,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post(one + "/docs", api("POST /api/collections/{name}/docs", [&db, body](const Request& req, Response&) {
     json b = body(req);
     if (!b.is_object() || !b.contains("docs")) throw std::invalid_argument("send {\"docs\": [...]}");
+    refuseUnknown(b, "the request", {"docs"});
     auto c = db.get(req.matches[1]);
     size_t n = c->upsert(b["docs"]);
     return json{{"upserted", n}, {"count", c->count()}};

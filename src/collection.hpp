@@ -110,6 +110,7 @@ class Collection {
   json search(const json& req) const {
     auto t0 = std::chrono::steady_clock::now();
     if (!req.is_object()) throw std::invalid_argument("search request must be an object");
+    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain"});
     std::string text;
     if (req.contains("text") && !req["text"].is_null()) {
       if (!req["text"].is_string()) throw std::invalid_argument("'text' must be a string");
@@ -118,7 +119,7 @@ class Collection {
     bool hasVec = req.contains("vector") && !req["vector"].is_null();
     size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 200));
     double alpha = 0.5;
-    if (req.contains("alpha")) {
+    if (req.contains("alpha") && !req["alpha"].is_null()) {
       if (!req["alpha"].is_number()) throw std::invalid_argument("'alpha' must be a number from 0 to 1");
       alpha = std::clamp(req["alpha"].get<double>(), 0.0, 1.0);
     }
@@ -134,7 +135,7 @@ class Collection {
       explain = req["explain"].get<bool>();
     }
     std::string mode = "auto";
-    if (req.contains("mode")) {
+    if (req.contains("mode") && !req["mode"].is_null()) {
       if (!req["mode"].is_string()) throw std::invalid_argument("'mode' must be a string");
       mode = req["mode"].get<std::string>();
     }
@@ -353,6 +354,7 @@ class Collection {
 
   // Measures the graph against an exact scan on this collection's own data.
   json bench(const json& req) const {
+    if (req.is_object()) refuseUnknown(req, "a benchmark", {"queries", "k", "efs"});
     size_t queries = size_t(std::clamp<long long>(intField(req, "queries", 200), 10, 2000));
     size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 100));
     std::vector<size_t> efs = {8, 16, 32, 64, 128, 256};
@@ -874,6 +876,7 @@ class Collection {
   Prepared prepare(const json& d, size_t index) const {
     std::string where = "docs[" + std::to_string(index) + "]";
     if (!d.is_object()) throw std::invalid_argument(where + " must be an object");
+    refuseUnknown(d, where, {"id", "text", "vector", "meta"});
     Prepared p;
     if (!d.contains("id")) throw std::invalid_argument(where + " has no 'id'");
     if (d["id"].is_string()) p.doc.id = d["id"].get<std::string>();
