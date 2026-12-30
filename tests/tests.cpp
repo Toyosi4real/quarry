@@ -2155,6 +2155,47 @@ void testDirectoryLock() {
   fs::remove_all(dir);
 }
 
+void testDropWhileBusy() {
+  const std::string dir = tempDir("drop");
+  const Config cfg = Database::parseConfig({{"name", "d"}, {"dim", 32}});
+  {
+    Database db(dir);
+    auto old = db.create(cfg);
+    old->upsert(sampleDocs());
+    CHECK(db.drop("d") && !fs::exists(dir + "/d"));
+    // Someone who held the old one can read it, but not write into the folder
+    // of a new collection with its name.
+    auto fresh = db.create(cfg);
+    fresh->upsert(json::array({demo::product(1)}));
+    CHECK(old->count() == 5);
+    CHECK_THROWS(old->upsert(sampleDocs()));
+    CHECK_THROWS(old->remove("a"));
+    CHECK_THROWS(old->compact());
+    CHECK_THROWS(old->snapshot());
+    old->flush();
+    CHECK(!fs::exists(dir + "/d/graph.snap") && fresh->verify()["status"] == "ok");
+
+    // Created, filled and dropped from several threads at once.
+    std::vector<std::thread> threads;
+    std::atomic<int> unexpected{0};
+    for (int t = 0; t < 4; ++t) threads.emplace_back([&] {
+      const Config busy = Database::parseConfig({{"name", "busy"}, {"dim", 16}});
+      for (int i = 0; i < 25; ++i) {
+        try { db.create(busy)->upsert(sampleDocs()); } catch (const Conflict&) {} catch (const NotFound&) {} catch (...) { ++unexpected; }
+        try { db.drop("busy"); } catch (...) { ++unexpected; }
+      }
+    });
+    for (auto& t : threads) t.join();
+    CHECK(unexpected == 0 && !db.find("busy") && !fs::exists(dir + "/busy"));
+  }
+  // A deletion cut short by a crash is finished at the next start.
+  fs::create_directories(dir + "/.quarry/dropped-x");
+  { std::ofstream f(dir + "/.quarry/dropped-x/docs.log"); f << "left over"; }
+  Database db(dir);
+  CHECK(!fs::exists(dir + "/.quarry/dropped-x") && db.list().size() == 1 && db.get("d")->count() == 1);
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2196,6 +2237,7 @@ int main() {
     {"searches go on while a batch is written", testSearchDuringWrites},
     {"searches go on during compaction and see whole results", testSearchDuringCompaction},
     {"one process at a time uses a data directory", testDirectoryLock},
+    {"deleting a collection that is still in use", testDropWhileBusy},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;

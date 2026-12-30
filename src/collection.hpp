@@ -31,6 +31,8 @@ namespace quarry {
 
 namespace fs = std::filesystem;
 
+struct NotFound : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct Doc {
   std::string id;
   std::string text;
@@ -62,6 +64,14 @@ class Collection {
   Collection(const Collection&) = delete;
   Collection& operator=(const Collection&) = delete;
 
+  // Called when the collection is deleted. A request that was already holding
+  // it can still read, but nothing more is written to files about to go.
+  void close() {
+    std::lock_guard writer(writeMu_);
+    closed_ = true;
+    wal_.close();
+  }
+
   const Config& config() const { return cfg_; }
   uint64_t tornBytes() const { return tornBytes_; }
   bool loadedFromSnapshot() const { return loadedSnapshot_; }
@@ -78,6 +88,7 @@ class Collection {
     batch.reserve(docs.size());
     for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     // The batch reaches the disk before any of it becomes searchable: if the
     // log cannot be written, nothing changes and the caller gets the error.
     if (wal_.isOpen()) {
@@ -99,6 +110,7 @@ class Collection {
 
   bool remove(const std::string& id) {
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     if (!idmap_.count(id)) return false;
     if (wal_.isOpen()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
     auto lk = changing();
@@ -528,6 +540,7 @@ class Collection {
   json verify() const {
     const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     json checks = json::array();
     bool failed = false, warned = false;
     auto note = [&](const char* name, const char* status, const std::string& detail) {
@@ -680,6 +693,7 @@ class Collection {
   // Returns what was written, with a checksum for each file.
   json exportTo(const std::string& dest) const {
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     if (dir_.empty()) throw std::invalid_argument("'" + cfg_.name + "' is kept in memory and has no files to copy");
     const uint64_t logBytes = wal_.size();
     json files = json::array();
@@ -725,6 +739,7 @@ class Collection {
   // to, and throws if the file cannot be written.
   bool snapshot() {
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     if (dir_.empty()) return false;
     if (!snapshotLocked()) throw std::runtime_error("cannot write " + snapshotPath());
     return true;
@@ -734,7 +749,7 @@ class Collection {
   // write is tried again at the next flush; the log alone is enough to restart.
   void flush() {
     std::lock_guard writer(writeMu_);
-    if (version_ != snapshotVersion_) snapshotLocked();
+    if (!closed_ && version_ != snapshotVersion_) snapshotLocked();
   }
 
   // Rewrites the log and rebuilds the indexes without deleted documents.
@@ -742,6 +757,7 @@ class Collection {
   // built beside the old ones, so searches go on until they change places.
   size_t compact() {
     std::lock_guard writer(writeMu_);
+    refuseIfClosed();
     size_t dropped = dead_;
     if (dropped == 0) return 0;
     std::vector<uint32_t> keep;   // the documents that stay, in order
@@ -858,6 +874,10 @@ class Collection {
   std::unique_lock<std::shared_mutex> changing() {
     for (int i = 0; i < 1000 && waiting_.load() > 0; ++i) std::this_thread::yield();
     return std::unique_lock(mu_);
+  }
+
+  void refuseIfClosed() const {
+    if (closed_) throw NotFound("the collection '" + cfg_.name + "' has been deleted");
   }
 
   struct Basis { bool ok = false; size_t at = 0; std::vector<float> mean, c1, c2; };
@@ -1189,6 +1209,7 @@ class Collection {
   Wal wal_;
   uint64_t tornBytes_ = 0;
   bool loadedSnapshot_ = false;
+  bool closed_ = false;   // guarded by writeMu_
   uint64_t version_ = 0, snapshotVersion_ = 0;
   mutable std::mutex filtersMu_;
   mutable std::vector<std::shared_ptr<const Kept>> filters_;   // most recently used first

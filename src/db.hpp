@@ -10,7 +10,6 @@
 
 namespace quarry {
 
-struct NotFound : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Conflict : std::runtime_error { using std::runtime_error::runtime_error; };
 
 inline bool validName(const std::string& s) {
@@ -47,6 +46,10 @@ class Database {
     if (dir_.empty()) return;
     fs::create_directories(dir_ + "/.quarry");
     lock_ = std::make_unique<DirectoryLock>(dir_ + "/.quarry/lock");
+    std::vector<fs::path> dropped;   // left by a deletion that was interrupted
+    for (const auto& entry : fs::directory_iterator(dir_ + "/.quarry"))
+      if (entry.path().filename().string().rfind("dropped-", 0) == 0) dropped.push_back(entry.path());
+    for (const auto& path : dropped) { std::error_code ec; fs::remove_all(path, ec); }
     for (const auto& entry : fs::directory_iterator(dir_)) {
       if (!entry.is_directory()) continue;
       const std::string folder = entry.path().filename().string();
@@ -103,7 +106,7 @@ class Database {
 
   std::shared_ptr<Collection> create(const Config& cfg) {
     std::lock_guard lk(mu_);
-    if (collections_.count(cfg.name) || arriving_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
+    if (collections_.count(cfg.name) || held_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
     std::string path;
     if (!dir_.empty()) {
       path = dir_ + "/" + cfg.name;
@@ -132,9 +135,9 @@ class Database {
     const std::string path = dir_ + "/" + cfg.name;
     {
       std::lock_guard lk(mu_);
-      if (collections_.count(cfg.name) || arriving_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
+      if (collections_.count(cfg.name) || held_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
       if (fs::exists(path)) throw Conflict("the data directory already has a '" + cfg.name + "' folder; repair or remove it first");
-      arriving_.insert(cfg.name);
+      held_.insert(cfg.name);
     }
     std::shared_ptr<Collection> c;
     try {
@@ -150,11 +153,11 @@ class Database {
       std::error_code ec;
       fs::remove_all(path, ec);
       std::lock_guard lk(mu_);
-      arriving_.erase(cfg.name);
+      held_.erase(cfg.name);
       throw;
     }
     std::lock_guard lk(mu_);
-    arriving_.erase(cfg.name);
+    held_.erase(cfg.name);
     collections_[cfg.name] = c;
     return c;
   }
@@ -171,6 +174,8 @@ class Database {
     return c;
   }
 
+  // Deletes a collection and its files. The name stays taken until the files
+  // are gone, so a new collection of that name never shares a folder with it.
   bool drop(const std::string& name) {
     std::shared_ptr<Collection> c;
     {
@@ -179,8 +184,22 @@ class Database {
       if (it == collections_.end()) return false;
       c = it->second;
       collections_.erase(it);
+      held_.insert(name);
     }
-    if (!dir_.empty()) { std::error_code ec; fs::remove_all(dir_ + "/" + name, ec); }
+    struct Release {
+      Database& db; const std::string& name;
+      ~Release() { std::lock_guard lk(db.mu_); db.held_.erase(name); }
+    } release{*this, name};
+    c->close();   // waits for a write or compaction still under way
+    if (dir_.empty()) return true;
+    // Moved aside in one step before it is taken apart: a crash half-way must
+    // not leave a folder that looks like a damaged collection.
+    const std::string path = dir_ + "/" + name, aside = dir_ + "/.quarry/dropped-" + name;
+    std::error_code ec;
+    fs::remove_all(aside, ec);
+    fs::rename(path, aside, ec);
+    if (ec) throw std::runtime_error("cannot delete the files in " + path + " (" + ec.message() + "); the collection will be back at the next start unless they are removed");
+    fs::remove_all(aside, ec);   // what cannot be removed now is tried again at the next start
     return true;
   }
 
@@ -198,7 +217,7 @@ class Database {
   std::unique_ptr<DirectoryLock> lock_;   // none when everything is in memory
   mutable std::mutex mu_;
   std::map<std::string, std::shared_ptr<Collection>> collections_;
-  std::set<std::string> arriving_;   // names being restored: taken, not yet loaded
+  std::set<std::string> held_;   // names being restored or deleted: taken, but not in the list
   std::vector<std::pair<std::string, std::string>> skipped_;
 };
 
