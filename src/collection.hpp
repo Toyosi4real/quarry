@@ -233,7 +233,11 @@ class Collection {
       }
       ranked.push_back(r);
     }
-    std::sort(ranked.begin(), ranked.end(), [](const Row& a, const Row& b) {
+    // With one list its own order stands. Different distances can round to the
+    // same similarity, so sorting by the score shown would shuffle close hits.
+    std::sort(ranked.begin(), ranked.end(), [&mode](const Row& a, const Row& b) {
+      if (mode == "vector") return a.vrank < b.vrank;
+      if (mode == "keyword") return a.krank < b.krank;
       return a.score != b.score ? a.score > b.score : a.iid < b.iid;
     });
     if (ranked.size() > k) ranked.resize(k);

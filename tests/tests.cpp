@@ -1889,6 +1889,20 @@ void testLargeWholeNumbers() {
   CHECK(c.bench(json::parse(R"({"queries": 10, "k": 1, "efs": [18446744073709551615]})"))["runs"][0]["ef"] == 4000);
 }
 
+void testRankOrder() {
+  Config cfg;
+  cfg.name = "o"; cfg.dim = 2; cfg.metric = Metric::L2; cfg.embedder = "none";
+  Collection c(cfg, "");
+  // Distances of 9e-10, 4e-10 and 1e-10 all give a similarity of exactly 1.
+  c.upsert(json::parse(R"([{"id": "far", "vector": [3e-5, 0]}, {"id": "mid", "vector": [2e-5, 0]}, {"id": "near", "vector": [1e-5, 0]}])"));
+  for (bool exact : {false, true}) {
+    const json r = c.search({{"vector", {0, 0}}, {"exact", exact}});
+    CHECK(r["hits"][0]["score"] == r["hits"][2]["score"]);
+    CHECK((ids(r) == std::vector<std::string>{"near", "mid", "far"}));
+    CHECK(r["hits"][0]["vector"]["rank"] == 1 && r["hits"][2]["vector"]["rank"] == 3);
+  }
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -1917,6 +1931,7 @@ int main() {
     {"copies of one vector do not cut the graph apart", testHnswDuplicates},
     {"vectors with very large and very small values", testExtremeVectors},
     {"whole numbers past the signed range are held to the limit", testLargeWholeNumbers},
+    {"hits follow their rank when scores round to the same number", testRankOrder},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
