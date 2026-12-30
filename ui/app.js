@@ -125,13 +125,43 @@ function likeThis(hit) {
   const back = document.querySelector('.liked button'); if (back) back.focus({ preventScroll: true });
 }
 function scheduleSearch(delay = 160) { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, delay); }
+// Keeps the address in step with the search, so it can be reloaded, bookmarked
+// or sent to someone.
+function rememberSearch(collection) {
+  if (route() !== 'search') return;
+  const q = state.q, filter = filterJson(), p = new URLSearchParams({ in: collection });
+  if (q.text.trim()) p.set('q', q.text.trim());
+  if (q.mode !== 'hybrid') p.set('mode', q.mode);
+  if (q.k !== 10) p.set('k', q.k);
+  if (q.like) p.set('like', q.like.id);
+  if (Object.keys(filter).length) p.set('filter', JSON.stringify(filter));
+  history.replaceState(null, '', `#/search?${p}`);
+}
+// The other way round: fills in the search from the address.
+function recallSearch(params) {
+  const q = state.q;
+  if (params.get('q')) q.text = params.get('q');
+  if (['hybrid', 'vector', 'keyword'].includes(params.get('mode'))) q.mode = params.get('mode');
+  if (['5', '10', '20', '50'].includes(params.get('k'))) q.k = +params.get('k');
+  if (params.get('like')) q.like = { id: params.get('like'), text: '' };
+  let filter = null;
+  try { filter = JSON.parse(params.get('filter')); } catch (e) { /* a damaged link: search without it */ }
+  for (const [field, want] of Object.entries(filter || {})) {
+    const f = (state.facets || {})[field];
+    if (!f) continue;
+    q.filters[field] = want && typeof want === 'object' ? { type: f.type, min: want.gte === undefined ? '' : String(want.gte), max: want.lte === undefined ? '' : String(want.lte) } : { type: f.type, eq: String(want) };
+  }
+}
 async function runSearch() {
   const c = currentStats();
   const seq = ++searchSeq;
-  if (!c || !(state.q.like || state.q.text.trim())) { state.result = null; state.lastError = ''; paintResults(); return; }
+  if (!c || !(state.q.like || state.q.text.trim())) {
+    if (c && route() === 'search') history.replaceState(null, '', '#/search');
+    state.result = null; state.lastError = ''; paintResults(); return; }
   try {
     const r = await api(`/api/collections/${c.name}/search`, { body: requestBody() });
     if (seq !== searchSeq) return;
+    rememberSearch(c.name);
     state.result = r; state.lastError = '';
   } catch (e) {
     if (seq !== searchSeq) return;
@@ -874,7 +904,7 @@ const ROUTES = {
   admin: ['Admin', viewAdmin, ['M12 3l7.5 3v5.5c0 4.6-3.1 8.2-7.5 9.5-4.4-1.3-7.5-4.9-7.5-9.5V6z', 'M9 12l2.2 2.2L15.2 10']],
 };
 const route = () => { const r = location.hash.replace(/^#\//, '').split('?')[0]; return ROUTES[r] ? r : 'search'; };
-// Links can carry a query: #/search?q=standing+desk&mode=keyword, and #/benchmark?run=1 starts a run.
+// Links can carry a search, as rememberSearch() writes it, and #/benchmark?run=1 starts a run.
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
 function render() {
   const r = route(), [title, view] = ROUTES[r];
@@ -895,6 +925,8 @@ async function refresh(force) {
   } catch (e) { if (!/key/.test(e.message)) console.warn(e); }
 }
 async function boot() {
+  const params = hashParams();
+  if (params.get('in')) state.current = params.get('in');
   try {
     state.meta = await api('/api/meta');
     $('#version').textContent = `v${state.meta.version}`;
@@ -902,11 +934,9 @@ async function boot() {
     await loadCollections();
     await loadFacetsAndMap(true);
   } catch (e) { /* the key prompt is already showing, or the server is down */ }
-  const params = hashParams();
-  if (params.get('q')) state.q.text = params.get('q');
-  if (['hybrid', 'vector', 'keyword'].includes(params.get('mode'))) state.q.mode = params.get('mode');
+  recallSearch(params);
   render();
-  if (state.q.text) scheduleSearch(0);
+  if (state.q.text || state.q.like) scheduleSearch(0);
   if (route() === 'benchmark' && params.get('run') === '1') { const b = document.querySelector('.bench-head button'); if (b) b.click(); }
   if (route() === 'admin') loadAdmin();
 }
@@ -920,7 +950,16 @@ $('#theme').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next; localStorage.setItem('quarry-theme', next); render();
 });
-addEventListener('hashchange', async () => { if (route() === 'collections') await loadCollections().catch(() => {}); render(); if (route() === 'admin') loadAdmin(); });
+addEventListener('hashchange', async () => {
+  const params = hashParams();
+  if (route() === 'search' && (params.get('q') || params.get('like'))) {   // a link followed, or typed into this tab
+    Object.assign(state.q, { text: '', mode: 'hybrid', k: 10, filters: {}, like: null });
+    if (params.get('in') && params.get('in') !== state.current) { state.current = params.get('in'); await loadCollections().catch(() => {}); await loadFacetsAndMap(true).catch(() => {}); }
+    recallSearch(params); scheduleSearch(0);
+  } else if (route() === 'search' && state.result) rememberSearch(state.current);
+  if (route() === 'collections') await loadCollections().catch(() => {});
+  render(); if (route() === 'admin') loadAdmin();
+});
 // The status tab follows the server while it is on screen.
 setInterval(() => { if (route() === 'admin' && adminTab() === 'status' && !document.hidden && !adm.busy && state.meta && state.meta.role === 'write') loadAdmin(); }, 5000);
 addEventListener('resize', drawMap);
