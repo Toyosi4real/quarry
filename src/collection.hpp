@@ -1015,17 +1015,26 @@ class Collection {
   }
 
   std::vector<Hnsw::Cand> exactScan(const float* q, size_t k, const std::vector<uint8_t>* allow) const {
-    std::vector<Hnsw::Cand> all;
+    // The best k so far, as a heap with the furthest on top. Almost every
+    // document is turned away by one comparison, so nothing is stored for it.
+    std::vector<Hnsw::Cand> best;
+    if (k == 0) return best;
+    best.reserve(k);
     const uint32_t n = uint32_t(docs_.size());
-    for (uint32_t i = 0; i < n; ++i)
-      if (!allow || (*allow)[i]) all.push_back({distance(cfg_.metric, q, vec(i), cfg_.dim), i});
-    if (all.size() > k) {
-      std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(k), all.end());
-      all.resize(k);
-    } else {
-      std::sort(all.begin(), all.end());
+    for (uint32_t i = 0; i < n; ++i) {
+      if (allow && !(*allow)[i]) continue;
+      const Hnsw::Cand c{distance(cfg_.metric, q, vec(i), cfg_.dim), i};
+      if (best.size() < k) {
+        best.push_back(c);
+        std::push_heap(best.begin(), best.end());
+      } else if (c < best.front()) {
+        std::pop_heap(best.begin(), best.end());
+        best.back() = c;
+        std::push_heap(best.begin(), best.end());
+      }
     }
-    return all;
+    std::sort_heap(best.begin(), best.end());
+    return best;
   }
 
   // Up to `limit` live documents spread evenly over the collection. It walks
