@@ -171,7 +171,7 @@ curl localhost:7700/api/admin/keys -H 'Authorization: Bearer qk_3f9a1c...' \
   -d '{"name": "website search", "role": "read"}'
 ```
 
-- With **no keys**, the API is open to anyone who can reach it, and the Admin page says so.
+- With **no keys**, the API is open to anyone who can reach it, and the Admin page says so. The one exception is a browser acting for a page on another site: its `POST` and `DELETE` requests get `403`, so visiting a web page cannot change a server running on your machine.
 - With **at least one key** (one made here, or the one given with `--key`), every call under `/api/` except `/api/meta` needs `Authorization: Bearer <key>`. Without a valid key the answer is `401`.
 - A **read-only** key may use every `GET` on collections, plus search and the benchmark. Anything that writes, deletes or manages, and everything under `/api/admin/`, answers `403`.
 - A **read-write** key may do everything. The key given with `--key` is one of these.

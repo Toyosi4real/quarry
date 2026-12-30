@@ -148,8 +148,26 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return true;
   };
 
-  svr.set_pre_routing_handler([ownAdmin, admin, enforced, identify, needsWrite, fail](const Request& req, Response& res) {
+  // Whether a browser sent this from a page of another site. Without a key any
+  // page the user visits could otherwise post to a server on their machine, as
+  // browsers allow that without asking. With one it cannot: a page cannot add
+  // the Authorization header. Programs other than browsers send no Origin.
+  auto fromAnotherSite = [](const Request& req) {
+    if (req.method == "GET" || req.method == "HEAD" || !req.has_header("Origin")) return false;
+    if (req.get_header_value("Sec-Fetch-Site") == "same-origin") return false;
+    const std::string origin = req.get_header_value("Origin");
+    const size_t scheme = origin.find("://");
+    const std::string from = scheme == std::string::npos ? std::string() : origin.substr(scheme + 3);
+    return from.empty() || (from != req.get_header_value("Host") && from != req.get_header_value("X-Forwarded-Host"));
+  };
+
+  svr.set_pre_routing_handler([ownAdmin, admin, enforced, identify, needsWrite, fromAnotherSite, fail](const Request& req, Response& res) {
     res.set_header("X-Content-Type-Options", "nosniff");
+    if (req.path.rfind("/api/", 0) == 0 && !enforced() && fromAnotherSite(req)) {
+      admin->metrics.forbidden.fetch_add(1, std::memory_order_relaxed);
+      fail(res, 403, "this request came from a page on another site (" + req.get_header_value("Origin") + "), which may not change this server");
+      return httplib::Server::HandlerResponse::Handled;
+    }
     if (req.path.rfind("/api/", 0) != 0 || req.path == "/api/meta" || !enforced())
       return httplib::Server::HandlerResponse::Unhandled;
     const Caller who = identify(req);

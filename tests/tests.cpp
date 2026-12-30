@@ -2306,6 +2306,31 @@ void testJsonErrors() {
   CHECK(error("[\"" + std::string(100000, 'x')).size() < 400);
 }
 
+void testCrossSite() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  const std::string self = "127.0.0.1:" + std::to_string(server.port);
+  int n = 0;
+  auto create = [&](const httplib::Headers& headers) {
+    // Labelled as plain text, which a browser sends without asking first.
+    auto r = cli.Post("/api/collections", headers, json{{"name", "c" + std::to_string(n++)}, {"dim", 16}}.dump(), "text/plain");
+    return r ? r->status : 0;
+  };
+  CHECK(create({}) == 201);                                   // not a browser
+  CHECK(create({{"Origin", "http://" + self}}) == 201);       // the console
+  CHECK(create({{"Origin", "http://evil.example"}}) == 403);
+  CHECK(create({{"Origin", "null"}}) == 403);                 // a sandboxed frame
+  CHECK(create({{"Origin", "http://127.0.0.1:1"}}) == 403);   // another program on this machine
+  // Behind a proxy that rewrites the Host header.
+  CHECK(create({{"Origin", "https://search.example"}, {"X-Forwarded-Host", "search.example"}}) == 201);
+  CHECK(create({{"Origin", "https://search.example"}, {"Sec-Fetch-Site", "same-origin"}}) == 201);
+  CHECK(db.list().size() == 4);
+  auto r = cli.Get("/api/collections", httplib::Headers{{"Origin", "http://evil.example"}});
+  CHECK(r && r->status == 200);   // a browser does not let the page read this
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2353,6 +2378,7 @@ int main() {
     {"documents sent again unchanged cost nothing", testUnchangedDocuments},
     {"documents with unusual ids can be fetched and deleted", testUnusualIds},
     {"malformed requests say where they went wrong", testJsonErrors},
+    {"pages on other sites cannot write to an open server", testCrossSite},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
