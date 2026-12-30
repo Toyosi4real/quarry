@@ -23,30 +23,28 @@ inline bool parseMetric(const std::string& s, Metric& out) {
   return false;
 }
 
-// Four independent accumulators let the compiler vectorise without -ffast-math.
-inline float dot(const float* a, const float* b, size_t n) {
-  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+// Sums `term(i)` in sixteen independent lanes. The compiler turns them into
+// vector registers without -ffast-math, and with several registers in flight
+// one addition does not have to wait for the last to finish.
+template <class Term>
+inline float sumLanes(size_t n, Term term) {
+  constexpr size_t kLanes = 16;
+  float lane[kLanes] = {};
   size_t i = 0;
-  for (; i + 4 <= n; i += 4) {
-    s0 += a[i] * b[i];
-    s1 += a[i + 1] * b[i + 1];
-    s2 += a[i + 2] * b[i + 2];
-    s3 += a[i + 3] * b[i + 3];
-  }
-  for (; i < n; ++i) s0 += a[i] * b[i];
-  return (s0 + s1) + (s2 + s3);
+  for (; i + kLanes <= n; i += kLanes)
+    for (size_t j = 0; j < kLanes; ++j) lane[j] += term(i + j);
+  for (size_t j = 0; i < n; ++i, ++j) lane[j] += term(i);
+  for (size_t width = kLanes / 2; width > 0; width /= 2)
+    for (size_t j = 0; j < width; ++j) lane[j] += lane[j + width];
+  return lane[0];
+}
+
+inline float dot(const float* a, const float* b, size_t n) {
+  return sumLanes(n, [a, b](size_t i) { return a[i] * b[i]; });
 }
 
 inline float l2sq(const float* a, const float* b, size_t n) {
-  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-  size_t i = 0;
-  for (; i + 4 <= n; i += 4) {
-    float d0 = a[i] - b[i], d1 = a[i + 1] - b[i + 1];
-    float d2 = a[i + 2] - b[i + 2], d3 = a[i + 3] - b[i + 3];
-    s0 += d0 * d0; s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3;
-  }
-  for (; i < n; ++i) { float d = a[i] - b[i]; s0 += d * d; }
-  return (s0 + s1) + (s2 + s3);
+  return sumLanes(n, [a, b](size_t i) { const float d = a[i] - b[i]; return d * d; });
 }
 
 // Returns false for a zero vector, which has no direction to normalise.
