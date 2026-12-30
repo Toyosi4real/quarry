@@ -175,6 +175,8 @@ int serve(Args& a) {
               memory ? "in memory" : ("data in " + data).c_str());
   if (!key.empty()) std::printf("the API requires the key given %s\n", keyFromFlag ? "with --key" : "in QUARRY_KEY");
   if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");
+  if (key.empty() && admin->keys.size() == 0 && host != "127.0.0.1" && host != "localhost" && host != "::1")
+    std::printf("warning: no key is set, so anyone who can reach %s can read, change and delete everything; start with --key or make a key on the Admin page\n", host.c_str());
   std::fflush(stdout);
   svr.listen_after_bind();
 
