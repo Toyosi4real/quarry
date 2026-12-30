@@ -572,7 +572,9 @@ class Collection {
           text(v.get_ref<const std::string&>());
         } else if (v.is_array()) {
           // A list of tags: each one is a value a filter on this field can match.
-          for (const json& x : v) if (x.is_string()) text(x.get_ref<const std::string&>());
+          // Listed twice, it is still one document.
+          for (auto x = v.begin(); x != v.end(); ++x)
+            if (x->is_string() && std::find(v.begin(), x, *x) == x) text(x->get_ref<const std::string&>());
         } else if (v.is_number()) {
           double x = v.get<double>();
           if (f.numbers == 0) f.lo = f.hi = x; else { f.lo = std::min(f.lo, x); f.hi = std::max(f.hi, x); }

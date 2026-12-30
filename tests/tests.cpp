@@ -630,6 +630,10 @@ void testFacetsAndMap() {
   // A list of tags contributes each tag, and each listed value works as a filter.
   CHECK(f["tags"]["type"] == "string" && f["tags"]["values"][0] == (json{{"value", "sale"}, {"count", 2}}));
   CHECK(f["tags"]["values"][1] == (json{{"value", "usb"}, {"count", 1}}));
+  // A document that lists a tag twice is one document, as it is to a filter.
+  c.upsert(json::parse(R"([{"id": "twice", "text": "cable", "meta": {"tags": ["loop", "loop"]}}])"));
+  CHECK(c.facets()["tags"]["values"][1] == (json{{"value", "loop"}, {"count", 1}}));
+  c.remove("twice");
   CHECK(c.search({{"text", "microphone arm"}, {"filter", {{"tags", "sale"}}}})["matched"] == 2);
 
   // The map colours points by the text field with the fewest distinct values.
