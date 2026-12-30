@@ -1029,8 +1029,10 @@ class Collection {
       hnsw_.clear();
       for (uint32_t i = 0; i < docs_.size(); ++i) hnsw_.insert(i);
     }
-    // A graph that had to be rebuilt is worth saving at the next flush.
-    if (!loadedSnapshot_ && !docs_.empty()) ++version_;
+    // A graph that had to be rebuilt, or brought up to date with writes made
+    // after it was saved, is worth saving at the next flush: otherwise every
+    // start would do the same work again until something was written.
+    if (!docs_.empty() && (!loadedSnapshot_ || snapOffset < wal_.size())) ++version_;
   }
 
   bool snapshotLocked() {

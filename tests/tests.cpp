@@ -2062,6 +2062,26 @@ void testOversizedMeta() {
   fs::remove_all(dir);
 }
 
+void testCaughtUpGraphIsSaved() {
+  const std::string dir = tempDir("catchup");
+  Config cfg;
+  cfg.name = "c"; cfg.dim = 32;
+  {
+    Collection c(cfg, dir);
+    c.upsert(json::array({demo::product(0)}));
+    c.snapshot();
+    c.upsert(json::array({demo::product(1), demo::product(2)}));   // then the server is killed
+  }
+  const auto stale = fs::file_size(dir + "/graph.snap");
+  { Collection c(cfg, dir); CHECK(c.loadedFromSnapshot() && c.count() == 3); c.flush(); }
+  CHECK(fs::file_size(dir + "/graph.snap") > stale);
+  // Nothing to add this time, so nothing is written.
+  const auto saved = fs::last_write_time(dir + "/graph.snap");
+  { Collection c(cfg, dir); c.flush(); }
+  CHECK(fs::last_write_time(dir + "/graph.snap") == saved);
+  fs::remove_all(dir);
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2099,6 +2119,7 @@ int main() {
     {"a repeated filter sees every write", testRepeatedFilter},
     {"checksums of every length and alignment", testCrc32},
     {"metadata too large for a log record is refused, not lost later", testOversizedMeta},
+    {"a graph brought up to date at start is saved", testCaughtUpGraphIsSaved},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
