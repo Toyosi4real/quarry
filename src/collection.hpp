@@ -133,8 +133,8 @@ class Collection {
   }
 
   // Deletes every document whose id is in `ids` (a list), or every one that
-  // passes `filter`, whichever is not null. Returns how many there were. They
-  // all reach the log together, so a crash cannot leave some of them behind.
+  // passes `filter`, whichever is not null. Returns how many there were. All of
+  // the deletions are on disk before any of them shows.
   size_t removeMany(const json& ids, const json& filter) {
     if (ids.is_null() == filter.is_null()) throw std::invalid_argument("send either 'ids' or 'filter'");
     std::unordered_set<std::string> wanted;
@@ -205,7 +205,7 @@ class Collection {
   json search(const json& req) const {
     auto t0 = std::chrono::steady_clock::now();
     if (!req.is_object()) throw std::invalid_argument("search request must be an object");
-    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain"});
+    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain", "offset"});
     std::string text;
     if (req.contains("text") && !req["text"].is_null()) {
       if (!req["text"].is_string()) throw std::invalid_argument("'text' must be a string");
@@ -213,6 +213,11 @@ class Collection {
     }
     bool hasVec = req.contains("vector") && !req["vector"].is_null();
     size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 200));
+    const bool paged = req.contains("offset") && !req["offset"].is_null();
+    const long long offsetAsked = intField(req, "offset", 0);
+    if (offsetAsked < 0 || offsetAsked > (long long)(kPagedDepth - k))
+      throw std::invalid_argument("'offset' must be from 0 to " + std::to_string(kPagedDepth - k) + ": paging reaches the first " + std::to_string(kPagedDepth) + " results");
+    const size_t offset = size_t(offsetAsked);
     double alpha = 0.5;
     if (req.contains("alpha") && !req["alpha"].is_null()) {
       if (!req["alpha"].is_number()) throw std::invalid_argument("'alpha' must be a number from 0 to 1");
@@ -275,7 +280,9 @@ class Collection {
       allow = &live_;
     }
 
-    const size_t fetch = mode == "hybrid" ? std::max<size_t>(k * 5, 50) : k;
+    // Every page is cut from the same ranking. Fetching more for later pages
+    // would reorder a hybrid ranking, so hits would be repeated or missed.
+    const size_t fetch = paged ? kPagedDepth : mode == "hybrid" ? std::max<size_t>(k * 5, 50) : k;
     size_t ef = size_t(std::clamp<long long>(intField(req, "ef", (long long)std::max<size_t>(64, fetch)), 1, 4000));
     // The graph cannot return more candidates than it keeps, so the effort is
     // never below the number asked of it. The response reports what was used.
@@ -334,6 +341,7 @@ class Collection {
       if (mode == "keyword") return a.krank < b.krank;
       return a.score != b.score ? a.score > b.score : a.iid < b.iid;
     });
+    ranked.erase(ranked.begin(), ranked.begin() + std::ptrdiff_t(std::min(offset, ranked.size())));
     if (ranked.size() > k) ranked.resize(k);
 
     bool haveBasis;
@@ -395,6 +403,7 @@ class Collection {
     json out = {{"hits", std::move(hits)}, {"mode", mode}, {"plan", plan}, {"k", k},
                 {"matched", matched}, {"total", liveCount_}};
     if (useVector) out["ef"] = ef;
+    if (paged) out["offset"] = offset;
     if (explain) {
       const std::string keeps = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
       const std::string limit = "the " + std::to_string(exactLimit) + " an exact scan is used for";
@@ -967,6 +976,8 @@ class Collection {
       return std::numeric_limits<long long>::max();
     return v.get<long long>();
   }
+
+  static constexpr size_t kPagedDepth = 1000;   // how far down the ranking paging reaches
 
   // Reciprocal rank fusion, scaled so first place scores 1. A document
   // missing from a list (rank 0) gets nothing from it.

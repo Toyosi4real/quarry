@@ -124,7 +124,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET /api/collections/{name}/docs?limit=100&after=` | Documents in order of id, up to 1,000 a page. `next` in the answer is the `after` of the following page, or `null` at the end. `vector=true` includes the stored vectors |
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch (with `?vector=true`, its vector too), delete one |
 | `POST /api/collections/{name}/docs/delete` | Delete many at once: `{"ids": [...]}`, or `{"filter": {...}}` for every document that passes. Answers how many were `deleted` |
-| `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked) |
+| `POST /api/collections/{name}/search` | `text` and/or `vector`, `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |
@@ -154,7 +154,7 @@ Settings when creating a collection (only `name` is required; they cannot be cha
 | `m` | 16 | 4 to 64: links per document in the graph |
 | `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
 
-Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` and `meta` up to 1 MB each per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used. A field the call does not know, such as a misspelt `filters`, is an error rather than being passed over.
+Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` and `meta` up to 1 MB each per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used. `offset` pages through the first 1,000 results. Send it for every page, 0 for the first: each page is then cut from the same ranking, so none repeats or misses a hit. A field the call does not know, such as a misspelt `filters`, is an error rather than being passed over.
 
 ## Administration
 

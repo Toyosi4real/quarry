@@ -2437,6 +2437,32 @@ void testDeleteMany() {
   fs::remove_all(dir);
 }
 
+void testSearchPages() {
+  Config cfg;
+  cfg.name = "p"; cfg.dim = 64;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 3000; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  for (const char* mode : {"hybrid", "vector", "keyword"}) {
+    json query = {{"text", "quiet mechanical keyboard with wireless"}, {"mode", mode}, {"k", 200}, {"offset", 0}};
+    const std::vector<std::string> whole = ids(c.search(query));
+    CHECK(whole.size() == 200);
+    std::vector<std::string> pages;
+    query["k"] = 40;
+    for (int offset = 0; offset < 200; offset += 40) {
+      query["offset"] = offset;
+      const json r = c.search(query);
+      CHECK(r["offset"] == offset);
+      for (const auto& id : ids(r)) pages.push_back(id);
+    }
+    CHECK(pages == whole);
+  }
+  CHECK(c.search({{"text", "robot vacuum"}, {"filter", {{"price", {{"lt", 20}}}}}, {"offset", 900}})["hits"].empty());   // past the end
+  CHECK(!c.search({{"text", "robot vacuum"}}).contains("offset"));
+  for (int bad : {-1, 991}) CHECK_THROWS(c.search({{"text", "robot vacuum"}, {"offset", bad}}));
+}
+
 int main() {
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -2489,6 +2515,7 @@ int main() {
     {"the console cannot be framed or load anything from elsewhere", testPageHeaders},
     {"walking over every document", testListDocuments},
     {"deleting many documents at once", testDeleteMany},
+    {"pages of results fit together", testSearchPages},
   };
   for (auto& [name, fn] : tests) {
     int before = failures;
