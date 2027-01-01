@@ -406,6 +406,15 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return *d;
   }));
 
+  svr.Patch(one + "/docs/([\\s\\S]+)", api("PATCH /api/collections/{name}/docs/{id}", [&db, body](const Request& req, Response&) {
+    const json b = body(req);
+    if (!b.is_object() || !b.contains("meta")) throw std::invalid_argument("send {\"meta\": {...}} with the fields to change");
+    refuseUnknown(b, "the request", {"meta"});
+    auto d = db.get(req.matches[1])->patchMeta(req.matches[2], b["meta"]);
+    if (!d) throw NotFound("no document with id '" + req.matches[2].str() + "'");
+    return *d;
+  }));
+
   svr.Delete(one + "/docs/([\\s\\S]+)", api("DELETE /api/collections/{name}/docs/{id}", [&db](const Request& req, Response&) {
     if (!db.get(req.matches[1])->remove(req.matches[2]))
       throw NotFound("no document with id '" + req.matches[2].str() + "'");

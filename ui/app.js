@@ -689,7 +689,7 @@ function viewBench() {
 function viewApi() {
   const c = currentStats(), name = c ? c.name : 'articles', o = location.origin;
   const auth = state.meta && state.meta.needs_key ? " \\\n  -H 'Authorization: Bearer <key>'" : '';
-  const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && codeBlock(code)));
+  const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && codeBlock(code)));
   return h('div', { class: 'api' },
     h('p', { class: 'lead' }, 'Everything the console does goes through this HTTP API. Requests and responses are JSON.'),
     block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
@@ -698,6 +698,7 @@ function viewApi() {
     block('GET', '/api/collections/{name}/docs/{id}', 'Fetch one document. Add ?vector=true to get its vector too.', `curl -s ${o}/api/collections/${name}/docs/a1${auth}`),
     block('GET', '/api/collections/{name}/docs?limit=100&after=', 'List documents in order of id, up to 1,000 a page. Pass "next" from one answer as "after" for the following page; it is null at the end. Add vector=true to include the vectors, for an export that can be loaded into another collection.', `curl -s '${o}/api/collections/${name}/docs?limit=100&vector=true'${auth}`),
     block('POST', '/api/collections/{name}/docs/delete', 'Delete many documents at once: those in "ids", or every one that passes "filter".', `curl -s ${o}/api/collections/${name}/docs/delete${auth} \\\n  -H 'Content-Type: application/json' -d '{"filter":{"year":{"lt":2020}}}'`),
+    block('PATCH', '/api/collections/{name}/docs/{id}', 'Change some of a document\'s metadata. A value replaces the field, null removes it, and everything else stays as it is, the vector included.', `curl -s -X PATCH ${o}/api/collections/${name}/docs/a1${auth} \\\n  -H 'Content-Type: application/json' -d '{"meta":{"year":2027,"team":null}}'`),
     block('DELETE', '/api/collections/{name}/docs/{id}', 'Delete one document. Space is reclaimed by the next compaction.', `curl -s -X DELETE ${o}/api/collections/${name}/docs/a1${auth}`),
     block('POST', '/api/collections/{name}/bench', 'Measure accuracy and speed of the graph against an exact scan on this collection.', `curl -s ${o}/api/collections/${name}/bench${auth} \\\n  -H 'Content-Type: application/json' -d '{"queries":200,"k":10,"efs":[16,64,256]}'`),
     block('POST', '/api/collections/{name}/compact', 'Rewrite the log and rebuild the indexes without deleted documents.', null),
@@ -807,7 +808,7 @@ function adminStatus() {
           fact('Audit entries', int(st.audit_entries)), fact('Process id', String(st.pid)))))),
     h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Requests by route since start'), h('span', { class: 'muted small' }, 'refreshes every 5 seconds')),
       rq.routes.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Route'), h('th', { class: 'num' }, 'Requests'), h('th', { class: 'num' }, 'Errors'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th'), h('th', { class: 'num' }, '99th'), h('th', { class: 'num' }, 'Slowest'))),
-        h('tbody', {}, rq.routes.map((r) => { const [verb, path] = r.route.split(' '); return h('tr', {}, h('td', { class: 'nowrap' }, h('span', { class: `verb ${verb === 'POST' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)),
+        h('tbody', {}, rq.routes.map((r) => { const [verb, path] = r.route.split(' '); return h('tr', {}, h('td', { class: 'nowrap' }, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)),
           h('td', { class: 'num mono' }, int(r.count)), h('td', { class: `num mono${r.errors ? ' bad-text' : ''}` }, int(r.errors)), h('td', { class: 'num mono' }, micros(r.p50_us)), h('td', { class: 'num mono' }, micros(r.p95_us)), h('td', { class: 'num mono' }, micros(r.p99_us)), h('td', { class: 'num mono' }, micros(r.max_us))); }))))
         : h('div', { class: 'empty' }, h('b', {}, 'No requests yet')),
       h('p', { class: 'muted small caption', style: 'padding-top:10px' }, 'Time spent handling each request inside the server, from every call since it started. Percentiles are exact below 16 µs and within an eighth above.'))];

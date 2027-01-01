@@ -104,23 +104,33 @@ class Collection {
     for (size_t i = 0; i < sent; ++i) if (!same[i]) changed.push_back(std::move(batch[i]));
     batch = std::move(changed);
     if (unchanged) *unchanged = sent - batch.size();
-    // The batch reaches the disk before any of it becomes searchable: if the
-    // log cannot be written, nothing changes and the caller gets the error.
-    if (logged()) {
-      for (const Prepared& p : batch) {
-        wal_.append(documentRecord(p.doc.id, p.doc.text, p.meta, p.vec.data()));
-      }
-      wal_.sync();
-    }
-    for (Prepared& p : batch) {
-      // Splitting a long text into words takes milliseconds; searches need not
-      // wait for that.
-      const Words words = tokenize(p.doc.text), old = wordsOf(p.doc.id);
-      auto lk = changing();
-      addDoc(std::move(p.doc), p.vec.data(), words, old, true);
-      ++version_;
-    }
+    apply(batch);
     return sent;
+  }
+
+  // Changes some of a document's metadata and leaves its text, its vector and
+  // the rest as they are: a field in `patch` replaces the one stored, and null
+  // takes it out (JSON Merge Patch, RFC 7396). Reading and writing are one step,
+  // so changes to different fields made at once all last. Returns the document
+  // as it now is, or nothing if there is none with this id.
+  std::optional<json> patchMeta(const std::string& id, const json& patch) {
+    if (!patch.is_object()) throw std::invalid_argument("'meta' must be an object");
+    std::lock_guard writer(writeMu_);
+    refuseIfClosed();
+    const auto it = idmap_.find(id);
+    if (it == idmap_.end()) return std::nullopt;
+    Prepared p;
+    p.doc = docs_[it->second];
+    p.doc.meta.merge_patch(patch);
+    p.meta = p.doc.meta.dump();
+    if (p.meta.size() > (1u << 20)) throw std::invalid_argument("'meta' would be longer than 1 MB");
+    p.vec.assign(vec(it->second), vec(it->second) + cfg_.dim);
+    if (!isStored(p)) {
+      std::vector<Prepared> one;
+      one.push_back(std::move(p));
+      apply(one);
+    }
+    return document(idmap_.at(id), false);
   }
 
   bool remove(const std::string& id) {
@@ -1152,6 +1162,26 @@ class Collection {
     if (it == idmap_.end()) return false;
     const Doc& d = docs_[it->second];
     return d.text == p.doc.text && std::memcmp(vec(it->second), p.vec.data(), p.vec.size() * sizeof(float)) == 0 && d.meta.dump() == p.meta;
+  }
+
+  // Writes documents to the log, then to the indexes. The caller holds writeMu_.
+  void apply(std::vector<Prepared>& batch) {
+    // The batch reaches the disk before any of it becomes searchable: if the
+    // log cannot be written, nothing changes and the caller gets the error.
+    if (logged()) {
+      for (const Prepared& p : batch) {
+        wal_.append(documentRecord(p.doc.id, p.doc.text, p.meta, p.vec.data()));
+      }
+      wal_.sync();
+    }
+    for (Prepared& p : batch) {
+      // Splitting a long text into words takes milliseconds; searches need not
+      // wait for that.
+      const Words words = tokenize(p.doc.text), old = wordsOf(p.doc.id);
+      auto lk = changing();
+      addDoc(std::move(p.doc), p.vec.data(), words, old, true);
+      ++version_;
+    }
   }
 
   using Words = std::vector<std::string>;

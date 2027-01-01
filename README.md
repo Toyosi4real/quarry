@@ -123,6 +123,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `POST /api/collections/{name}/docs` | Add or replace documents. One sent again exactly as it is stored is left alone and counted as `unchanged`, so an import can be repeated cheaply |
 | `GET /api/collections/{name}/docs?limit=100&after=` | Documents in order of id, up to 1,000 a page. `next` in the answer is the `after` of the following page, or `null` at the end. `vector=true` includes the stored vectors |
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch (with `?vector=true`, its vector too), delete one |
+| `PATCH /api/collections/{name}/docs/{id}` | Change some of a document's metadata: in `{"meta": {"price": 99, "sale": null}}` a value replaces the field and `null` removes it. Text, vector and other fields stay, so nothing has to be embedded or sent again |
 | `POST /api/collections/{name}/docs/delete` | Delete many at once: `{"ids": [...]}`, or `{"filter": {...}}` for every document that passes. Answers how many were `deleted` |
 | `POST /api/collections/{name}/search` | `text` and/or `vector`, or `like` (the id of a stored document, to find others near it), `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
@@ -173,7 +174,7 @@ curl localhost:7700/api/admin/keys -H 'Authorization: Bearer qk_3f9a1c...' \
   -d '{"name": "website search", "role": "read"}'
 ```
 
-- With **no keys**, the API is open to anyone who can reach it, and the Admin page says so. The one exception is a browser acting for a page on another site: its `POST` and `DELETE` requests get `403`, so visiting a web page cannot change a server running on your machine. Nor can one read it by pointing a domain name at `127.0.0.1`: bound to this machine only, which is the default, a server without keys answers calls made to an address, to `localhost` or to a private name, and gives `403` to any other.
+- With **no keys**, the API is open to anyone who can reach it, and the Admin page says so. The one exception is a browser acting for a page on another site: its `POST`, `PATCH` and `DELETE` requests get `403`, so visiting a web page cannot change a server running on your machine. Nor can one read it by pointing a domain name at `127.0.0.1`: bound to this machine only, which is the default, a server without keys answers calls made to an address, to `localhost` or to a private name, and gives `403` to any other.
 - With **at least one key** (one made here, or the one given with `--key`), every call under `/api/` except `/api/meta` needs `Authorization: Bearer <key>`. Without a valid key the answer is `401`.
 - A **read-only** key may use every `GET` on collections, plus search and the benchmark. Anything that writes, deletes or manages, and everything under `/api/admin/`, answers `403`.
 - A **read-write** key may do everything. The key given with `--key` is one of these.

@@ -2731,7 +2731,7 @@ void testWrongMethod() {
   check(cli.Get("/api/collections/j/search"), "POST");
   check(cli.Get("/api/collections/j/compact"), "POST");
   check(cli.Put("/api/collections/j/docs", "{}", "application/json"), "POST, GET");
-  check(cli.Put("/api/collections/j/docs/a/b", "{}", "application/json"), "GET, DELETE");
+  check(cli.Put("/api/collections/j/docs/a/b", "{}", "application/json"), "GET, PATCH, DELETE");
   check(cli.Patch("/api/collections/j", "{}", "application/json"), "GET, DELETE");
   check(cli.Delete("/api/admin/status"), "GET");
   CHECK(cli.Get("/api/collections/j/serach")->status == 404 && cli.Get("/api/collections/")->status == 404);
@@ -2947,6 +2947,39 @@ void testPrivateDirectory() {
   fs::remove_all(dir);
 }
 
+void testPatchMeta() {
+  const std::string dir = tempDir("patch");
+  {
+    Database db(dir);
+    ServerOptions opt;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto c = db.create(Database::parseConfig({{"name", "p"}, {"dim", 3}, {"embedder", "none"}}));
+    c->upsert(json::array({{{"id", "a/1"}, {"vector", {1, 2, 2}}, {"text", "oak desk"}, {"meta", {{"price", 120}, {"sale", true}, {"size", {{"w", 80}, {"d", 60}}}}}}}));
+    const json vector = (*c->get("a/1", true))["vector"];
+    auto patch = [&](const std::string& id, const std::string& b) { return cli.Patch("/api/collections/p/docs/" + id, b, "application/json"); };
+    auto r = patch("a/1", R"({"meta": {"price": 99, "sale": null, "size": {"d": 70}, "tags": ["new"]}})");
+    const json want = {{"price", 99}, {"size", {{"w", 80}, {"d", 70}}}, {"tags", {"new"}}};
+    CHECK(r && r->status == 200 && json::parse(r->body)["meta"] == want && json::parse(r->body)["text"] == "oak desk");
+    CHECK((*c->get("a/1", true))["vector"] == vector && c->count() == 1);
+    CHECK(c->search({{"text", "oak"}, {"mode", "keyword"}, {"filter", {{"price", {{"lt", 100}}}}}})["hits"].size() == 1);
+    const json before = c->stats();
+    CHECK(patch("a/1", R"({"meta": {"price": 99, "absent": null}})")->status == 200 && c->stats()["log_bytes"] == before["log_bytes"]);   // nothing to change
+    CHECK(patch("none", R"({"meta": {}})")->status == 404);
+    for (const char* bad : {"{}", R"({"meta": 5})", R"({"meta": null})", R"({"meta": {}, "text": "x"})", "[]"}) CHECK(patch("a/1", bad)->status == 400);
+    CHECK(patch("a/1", json{{"meta", {{"note", std::string(1100000, 'n')}}}}.dump())->status == 400);
+    // Changes made at once to different fields all last.
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) threads.emplace_back([&c, t] { for (int i = 0; i < 25; ++i) c->patchMeta("a/1", {{"f" + std::to_string(t), i}}); });
+    for (auto& t : threads) t.join();
+    for (int t = 0; t < 4; ++t) CHECK((*c->get("a/1"))["meta"]["f" + std::to_string(t)] == 24);
+    CHECK(c->verify()["status"] == "ok");
+  }
+  Database db(dir);
+  CHECK((*db.get("p")->get("a/1"))["meta"]["f3"] == 24 && (*db.get("p")->get("a/1"))["meta"]["price"] == 99);
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3025,6 +3058,7 @@ int main(int argc, char** argv) {
     {"the graph is saved while the server runs, once enough has changed", testCheckpoint},
     {"a graph that cannot be saved at the end is reported", testUnsavedGraph},
     {"a new data directory is private and an existing one is left as it is", testPrivateDirectory},
+    {"changing some of the metadata of a document", testPatchMeta},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
