@@ -592,7 +592,8 @@ function viewCollections() {
 }
 
 // ---------- benchmark view ----------
-let benchResult = null, benchFor = '', benchBusy = false, benchError = '';
+// By collection, so that one's figures are never shown as another's.
+const bench = { results: {}, errors: {}, busy: '', queries: 200, k: 10 };
 function benchChart(r) {
   const W = 760, H = 330, L = 56, R = 24, T = 34, B = 44;
   const runs = r.runs, xmax = Math.max(...runs.map((x) => x.p50_us)) * 1.12;
@@ -620,22 +621,21 @@ function benchChart(r) {
 function viewBench() {
   const c = currentStats();
   if (!c) return h('div', { class: 'card empty' }, h('b', {}, 'No collection to measure'), 'Create a collection and add documents first.');
-  if (benchFor !== c.name) { benchResult = null; benchFor = c.name; benchError = ''; }
-  const queries = h('select', { id: 'b-q' }, [100, 200, 500, 1000].map((n) => h('option', { value: n, selected: n === 200 }, n)));
-  const k = h('select', { id: 'b-k' }, [1, 10, 20, 50].map((n) => h('option', { value: n, selected: n === 10 }, n)));
+  const queries = h('select', { id: 'b-q', onchange: (e) => { bench.queries = +e.target.value; } }, [100, 200, 500, 1000].map((n) => h('option', { value: n, selected: n === bench.queries }, n)));
+  const k = h('select', { id: 'b-k', onchange: (e) => { bench.k = +e.target.value; } }, [1, 10, 20, 50].map((n) => h('option', { value: n, selected: n === bench.k }, n)));
   const run = async () => {
-    benchBusy = true; benchError = ''; render();
-    try { benchResult = await api(`/api/collections/${c.name}/bench`, { body: { queries: +queries.value, k: +k.value } }); } catch (e) { benchError = e.message; }
-    benchBusy = false; render();
+    bench.busy = c.name; bench.errors[c.name] = ''; render();
+    try { bench.results[c.name] = await api(`/api/collections/${c.name}/bench`, { body: { queries: bench.queries, k: bench.k } }); } catch (e) { bench.errors[c.name] = e.message; }
+    bench.busy = ''; if (route() === 'benchmark') render();
   };
-  const r = benchResult;
+  const r = bench.results[c.name], busy = bench.busy === c.name, error = bench.errors[c.name];
   const best = r && r.runs.find((x) => x.recall >= 0.99);
   return h('div', {},
     h('p', { class: 'lead' }, 'The graph index trades a little accuracy for a lot of speed. This runs real queries against this collection twice: once by comparing against every document (always right, slow), and once through the graph at several effort settings. Accuracy is the share of the true nearest neighbours the graph found.'),
     h('section', { class: 'card' },
       h('div', { class: 'bench-head' }, h('div', { class: 'f' }, h('label', { class: 'muted small', for: 'b-q' }, 'Queries'), queries), h('div', { class: 'f' }, h('label', { class: 'muted small', for: 'b-k' }, 'Neighbours each'), k),
-        h('button', { class: 'primary', type: 'button', disabled: benchBusy, onclick: run }, benchBusy ? [h('span', { class: 'spin' }), ' Measuring…'] : r ? 'Run again' : 'Run benchmark'),
-        benchError && h('span', { class: 'error' }, benchError),
+        h('button', { class: 'primary', type: 'button', disabled: !!bench.busy, onclick: run }, busy ? [h('span', { class: 'spin' }), ' Measuring…'] : r ? 'Run again' : 'Run benchmark'),
+        error && h('span', { class: 'error' }, error),
         r && h('span', { class: 'muted small', style: 'margin-left:auto' }, `${int(r.queries)} queries · ${int(r.count)} documents · ${r.dim} dimensions · one core`)),
       r ? [
         h('div', { class: 'kpis' }, [[micros(r.exact.p50_us), 'exact scan, median'], best ? [micros(best.p50_us), `graph at ef ${best.ef}, median`] : [micros(r.runs[r.runs.length - 1].p50_us), `graph at ef ${r.runs[r.runs.length - 1].ef}, median`],
@@ -645,7 +645,7 @@ function viewBench() {
         h('div', { class: 'card-body', style: 'padding-top:0' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Effort (ef)'), h('th', { class: 'num' }, 'Accuracy'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th percentile'), h('th', { class: 'num' }, 'Queries a second'))),
           h('tbody', {}, r.runs.map((x) => h('tr', {}, h('td', { class: 'mono' }, x.ef), h('td', { class: 'num mono' }, `${(x.recall * 100).toFixed(2)}%`), h('td', { class: 'num mono' }, micros(x.p50_us)), h('td', { class: 'num mono' }, micros(x.p95_us)), h('td', { class: 'num mono' }, int(x.qps)))),
             h('tr', {}, h('td', {}, 'Exact scan'), h('td', { class: 'num mono' }, '100.00%'), h('td', { class: 'num mono' }, micros(r.exact.p50_us)), h('td', { class: 'num mono' }, micros(r.exact.p95_us)), h('td', { class: 'num mono' }, int(r.exact.qps))))))]
-        : h('div', { class: 'empty' }, h('b', {}, benchBusy ? 'Measuring…' : 'No measurement yet'), benchBusy ? 'This takes a few seconds.' : `Run it to see how the graph performs on the ${int(c.count)} documents in ${c.name}.`)));
+        : h('div', { class: 'empty' }, h('b', {}, busy ? 'Measuring…' : 'No measurement yet'), busy ? 'This takes a few seconds.' : `Run it to see how the graph performs on the ${int(c.count)} documents in ${c.name}.`)));
 }
 
 // ---------- API view ----------
