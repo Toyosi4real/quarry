@@ -243,7 +243,7 @@ function viewSearch() {
       h('input', { type: 'text', id, list: `${id}-values`, value: cur.eq || '', placeholder: 'Exact value', autocomplete: 'off', oninput: (e) => { cur.eq = e.target.value; scheduleSearch(); } }),
       h('datalist', { id: `${id}-values` }, f.values.map((v) => h('option', { value: v.value }, `${int(v.count)} documents`))));
     return h('div', { class: 'f' }, h('label', { for: id }, label(field)), h('select', { id, onchange: (e) => { cur.eq = e.target.value; scheduleSearch(0); } },
-      h('option', { value: '' }, 'Any'), f.values.map((v) => h('option', { value: v.value, selected: cur.eq === v.value }, f.type === 'boolean' ? (v.value === 'true' ? 'Yes' : 'No') : `${v.value} (${int(v.count)})`))));
+      h('option', { value: '' }, 'Any'), f.values.map((v) => h('option', { value: v.value, selected: cur.eq === v.value }, f.type === 'boolean' ? (v.value === 'true' ? 'Yes' : 'No') : `${clip(v.value, 60)} (${int(v.count)})`))));
   }).filter(Boolean);
   const examples = c.name === 'catalogue' ? h('div', { class: 'chips' }, EXAMPLES.map((t) => h('button', { type: 'button', class: 'chip', onclick: () => { q.text = t; $('#q').value = t; if (q.like) { q.like = null; render(); } scheduleSearch(0); } }, t))) : null;
 
@@ -600,7 +600,7 @@ function collectionCard(c) {
         c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
           : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
     h('div', { class: 'actions' },
-      act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted documents.` : 'Nothing to compact.'; }),
+      act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted ${r.dropped === 1 ? 'entry' : 'entries'}.` : 'Nothing to compact.'; }),
       c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, del, note));
 }
 
