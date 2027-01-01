@@ -141,7 +141,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET` `POST /api/admin/settings` | Read or set `slow_query_ms` |
 | `GET /api/admin/audit?limit=100` | Admin actions, newest first |
 
-Errors are `{"error": "..."}` with status 400, 401, 403, 404, 409, 413, 429 or 500.
+Errors are `{"error": "..."}` with status 400, 401, 403, 404, 405, 409, 413, 429 or 500.
 
 Settings when creating a collection (only `name` is required; they cannot be changed afterwards):
 

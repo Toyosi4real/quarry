@@ -72,6 +72,31 @@ inline const std::string& themeScriptHash() {
   return hash;
 }
 
+// The methods that a path takes, as an Allow header lists them, or nothing if
+// there is no such path. A route is written "GET /api/collections/{name}", where
+// {...} stands for one part of the path, or for all of the rest at the end of
+// .../docs/{id}, as an id may hold slashes.
+inline std::string methodsFor(const std::vector<std::string>& routes, const std::string& path) {
+  auto fits = [&path](std::string_view route) {
+    size_t at = 0;
+    for (size_t i = 0; i < route.size();) {
+      if (route[i] != '{') { if (at >= path.size() || path[at] != route[i]) return false; ++at; ++i; continue; }
+      const size_t from = at;
+      const bool rest = route.substr(i) == "{id}" && route.find("/docs/") != std::string_view::npos;
+      while (at < path.size() && (rest || path[at] != '/')) ++at;
+      if (at == from) return false;
+      i = route.find('}', i) + 1;
+    }
+    return at == path.size();
+  };
+  std::string out;
+  for (const std::string& route : routes) {
+    const size_t space = route.find(' ');
+    if (fits(std::string_view(route).substr(space + 1))) out += (out.empty() ? "" : ", ") + route.substr(0, space);
+  }
+  return out;
+}
+
 inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions& opt) {
   using httplib::Request;
   using httplib::Response;
@@ -96,7 +121,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   // Every API handler returns JSON; errors become a status and {"error": "..."}.
   // `route` names it in the request counts, with the time each call took.
-  auto api = [fail, admin](const char* route, std::function<json(const Request&, Response&)> fn) {
+  auto routes = std::make_shared<std::vector<std::string>>();
+  auto api = [fail, admin, routes](const char* route, std::function<json(const Request&, Response&)> fn) {
+    routes->push_back(route);
     RouteStats* stats = &admin->metrics.route(route);
     return [fn, fail, stats](const Request& req, Response& res) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -604,8 +631,12 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
                 {"persistent", admin->audit.persistent()}};
   }));
 
-  svr.set_error_handler([fail](const Request& req, Response& res) {
+  svr.set_error_handler([fail, routes](const Request& req, Response& res) {
     if (!res.body.empty()) return;
+    if (const std::string allowed = res.status == 404 ? methodsFor(*routes, req.path) : ""; !allowed.empty()) {
+      res.set_header("Allow", allowed);
+      return fail(res, 405, req.path + " does not take " + req.method + ", only " + allowed);
+    }
     if (res.status == 413) fail(res, 413, "the request body is larger than 64 MB");
     else if (req.path.rfind("/api/", 0) == 0) fail(res, res.status == 404 ? 404 : res.status, res.status == 404 ? "no such endpoint" : "request failed");
   });

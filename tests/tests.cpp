@@ -2718,6 +2718,26 @@ void testImpossibleNames() {
   CHECK(cli.Get("/api/nothing")->status == 404 && json::parse(cli.Get("/api/nothing")->body)["error"] == "no such endpoint");
 }
 
+void testWrongMethod() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  db.create(Database::parseConfig({{"name", "j"}, {"dim", 16}}))->upsert(sampleDocs());
+  auto check = [&](const httplib::Result& r, const std::string& allow) {
+    CHECK(r && r->status == 405 && r->get_header_value("Allow") == allow);
+    CHECK(r && json::parse(r->body)["error"].get<std::string>().find("only " + allow) != std::string::npos);
+  };
+  check(cli.Get("/api/collections/j/search"), "POST");
+  check(cli.Get("/api/collections/j/compact"), "POST");
+  check(cli.Put("/api/collections/j/docs", "{}", "application/json"), "POST, GET");
+  check(cli.Put("/api/collections/j/docs/a/b", "{}", "application/json"), "GET, DELETE");
+  check(cli.Patch("/api/collections/j", "{}", "application/json"), "GET, DELETE");
+  check(cli.Delete("/api/admin/status"), "GET");
+  CHECK(cli.Get("/api/collections/j/serach")->status == 404 && cli.Get("/api/collections/")->status == 404);
+  CHECK(cli.Get("/api/collections/j/docs/none")->status == 404);   // the path is right, the document is not there
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2784,6 +2804,7 @@ int main(int argc, char** argv) {
     {"misspelt fields in admin calls are refused", testAdminUnknownFields},
     {"misspelt parameters in the address are refused", testUnknownParameters},
     {"a name no collection can have is answered as a missing collection", testImpossibleNames},
+    {"a path called with the wrong method says which it takes", testWrongMethod},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
