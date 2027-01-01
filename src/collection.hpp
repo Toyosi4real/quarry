@@ -1157,7 +1157,8 @@ class Collection {
     bm25_.remove(iid, tokenize(docs_[iid].text));
   }
 
-  void applyRecord(std::string_view payload, bool indexNow) {
+  // Returns false for a record that does not describe a document of this collection.
+  bool applyRecord(std::string_view payload, bool indexNow) {
     Reader r{payload};
     uint8_t op = r.u8();
     if (op == 1) {
@@ -1166,7 +1167,7 @@ class Collection {
       d.text = std::string(r.str());
       std::string_view meta = r.str();
       const char* raw = r.raw(size_t(cfg_.dim) * sizeof(float));
-      if (!r.ok || !raw) return;
+      if (!r.ok || !raw || r.pos != payload.size()) return false;
       d.meta = json::parse(meta.begin(), meta.end(), nullptr, false);
       if (!d.meta.is_object()) d.meta = json::object();
       std::vector<float> v(cfg_.dim);
@@ -1174,8 +1175,12 @@ class Collection {
       addDoc(std::move(d), v.data(), indexNow);
     } else if (op == 2) {
       std::string id(r.str());
-      if (r.ok) removeDoc(id);
+      if (!r.ok) return false;
+      removeDoc(id);
+    } else {
+      return false;
     }
+    return true;
   }
 
   void load() {
@@ -1205,10 +1210,14 @@ class Collection {
       hnsw_.clear();
       for (uint32_t i = 0; i < docs_.size(); ++i) hnsw_.insert(i);
     };
+    uint64_t misfits = 0;
     tornBytes_ = wal_.open(walPath(), [&](std::string_view payload, uint64_t end) {
       if (pending && end > snapOffset) finish();
-      applyRecord(payload, !pending);
+      if (misfits || !applyRecord(payload, !pending)) ++misfits;
     });
+    // Each of them passed its checksum, so it is the settings that are wrong.
+    // Starting without them would show an empty or partial collection.
+    if (misfits) throw std::runtime_error("docs.log holds documents that do not fit the settings in config.json (vectors of " + std::to_string(cfg_.dim) + " dimensions); put the original settings back");
     setAside_ = wal_.setAside();
     finish();
     // A snapshot that claims more log than exists belongs to a different log.

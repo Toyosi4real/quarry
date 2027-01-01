@@ -2573,6 +2573,25 @@ void testUnreadableLog() {
   fs::remove_all(dir);
 }
 
+void testSettingsMismatch() {
+  const std::string dir = tempDir("mismatch"), config = dir + "/m/config.json";
+  const json settings = {{"name", "m"}, {"dim", 32}};
+  {
+    Database db(dir);
+    db.create(Database::parseConfig(settings))->upsert(sampleDocs());
+  }
+  const std::string original = slurp(config);
+  for (const int dim : {16, 64}) {
+    writeFileAtomically(config, json{{"name", "m"}, {"dim", dim}}.dump());
+    Database db(dir);
+    CHECK(db.list().empty() && db.skipped().size() == 1 && db.skipped()[0].second.find("do not fit the settings") != std::string::npos);
+  }
+  writeFileAtomically(config, original);
+  Database db(dir);
+  CHECK(db.get("m")->count() == 5 && db.get("m")->verify()["status"] == "ok");
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2631,6 +2650,7 @@ int main(int argc, char** argv) {
     {"the map is redrawn when documents are replaced", testMapFollowsReplacements},
     {"a document with a very long list of tags", testLongLists},
     {"a log that cannot be read is left as it is", testUnreadableLog},
+    {"a log that does not fit the settings is refused, not skipped", testSettingsMismatch},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
