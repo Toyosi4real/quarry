@@ -2647,6 +2647,24 @@ void testFilterLongList() {
   CHECK(many.matches({{"f", "other-31"}}) && !many.matches({{"g", "red"}}) && none.matches({{"g", "red"}}));
 }
 
+void testKeyRace() {
+  for (int round = 0; round < 50; ++round) {
+    KeyStore keys("");
+    CHECK_THROWS(keys.create("reader", Role::Read, false));
+    const std::string a = keys.create("a", Role::Write, false).first.id, b = keys.create("b", Role::Write, false).first.id;
+    keys.create("reader", Role::Read, false);
+    std::atomic<int> ready{0}, refused{0};
+    auto revoke = [&](const std::string& id) {
+      ++ready;
+      while (ready < 2) {}
+      try { keys.revoke(id, false); } catch (const Conflict&) { ++refused; }
+    };
+    std::thread one(revoke, a), two(revoke, b);
+    one.join(); two.join();
+    CHECK(refused == 1 && keys.count(Role::Write) == 1 && keys.size() == 2);
+  }
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2709,6 +2727,7 @@ int main(int argc, char** argv) {
     {"searches go on while a benchmark runs and a write waits for it", testSearchDuringBench},
     {"pages of documents with large metadata stay within bounds", testListLargeMetadata},
     {"a long list in a filter means the same as a short one", testFilterLongList},
+    {"read-write keys revoked at the same moment do not lock everyone out", testKeyRace},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

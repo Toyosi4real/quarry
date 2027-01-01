@@ -160,9 +160,7 @@ class KeyStore {
   size_t size() const { std::lock_guard lk(mu_); return keys_.size(); }
   size_t count(Role role) const {
     std::lock_guard lk(mu_);
-    size_t n = 0;
-    for (const ApiKey& k : keys_) n += k.role == role ? 1 : 0;
-    return n;
+    return role == Role::Write ? writers() : keys_.size() - writers();
   }
 
   json list() const {
@@ -179,7 +177,11 @@ class KeyStore {
   }
 
   // Makes a key and returns it with its secret, which is not kept anywhere.
-  std::pair<ApiKey, std::string> create(const std::string& name, Role role) {
+  // Once a key exists the API is closed to everyone without one, so unless the
+  // server can be managed some other way (`managed`: it was given a key at
+  // start) there must always be a read-write key. That is checked here, with the
+  // list locked, so that two calls at once cannot each rely on the other's key.
+  std::pair<ApiKey, std::string> create(const std::string& name, Role role, bool managed = true) {
     if (role != Role::Read && role != Role::Write) throw std::invalid_argument("'role' must be read or write");
     if (name.empty() || name.size() > 64) throw std::invalid_argument("'name' must be 1 to 64 characters");
     for (unsigned char c : name) if (c < 32 || c == 127) throw std::invalid_argument("'name' must not contain control characters");
@@ -192,6 +194,8 @@ class KeyStore {
     k.hash = sha256Hex(secret);
     k.created = nowMs();
     std::lock_guard lk(mu_);
+    if (role == Role::Read && !managed && writers() == 0)
+      throw std::invalid_argument("the first key must be read-write, or nobody could manage the server once keys are enforced");
     if (keys_.size() >= kMaxKeys) throw std::invalid_argument("at most " + std::to_string(kMaxKeys) + " keys; revoke one first");
     for (const ApiKey& other : keys_) if (other.id == k.id) throw std::runtime_error("could not make a key; try again");
     keys_.push_back(k);
@@ -200,10 +204,12 @@ class KeyStore {
   }
 
   // Removes a key; it stops working at once. Returns the key removed.
-  std::optional<ApiKey> revoke(const std::string& id) {
+  std::optional<ApiKey> revoke(const std::string& id, bool managed = true) {
     std::lock_guard lk(mu_);
     for (size_t i = 0; i < keys_.size(); ++i) {
       if (keys_[i].id != id) continue;
+      if (keys_[i].role == Role::Write && !managed && writers() == 1 && keys_.size() > 1)
+        throw Conflict("this is the last read-write key: revoke the read-only keys first, or make another read-write key");
       ApiKey gone = keys_[i];
       keys_.erase(keys_.begin() + std::ptrdiff_t(i));
       try { saveLocked(); } catch (...) { keys_.insert(keys_.begin() + std::ptrdiff_t(i), gone); throw; }
@@ -240,6 +246,10 @@ class KeyStore {
       for (size_t j = 0; j < 4 && i + j < bytes; ++j) raw[i + j] = uint8_t(r >> (8 * j));
     }
     return toHex(raw.data(), raw.size());
+  }
+
+  size_t writers() const {
+    return size_t(std::count_if(keys_.begin(), keys_.end(), [](const ApiKey& k) { return k.role == Role::Write; }));
   }
 
   void saveLocked() {

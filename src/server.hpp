@@ -440,11 +440,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const std::string name = b["name"].get<std::string>();
     return audited(req, "key.create", name, [&](json& detail) {
       detail = {{"role", roleName(role)}};
-      // Once a key exists the API is closed to everyone without one, so the
-      // first must be able to manage the rest.
-      if (role == Role::Read && !startKey && admin->keys.count(Role::Write) == 0)
-        throw std::invalid_argument("the first key must be read-write, or nobody could manage the server once keys are enforced");
-      auto [made, secret] = admin->keys.create(name, role);
+      auto [made, secret] = admin->keys.create(name, role, startKey);
       detail["id"] = made.id;
       res.status = 201;
       json out = made.toJson();
@@ -459,11 +455,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     if (!target) throw NotFound("no key with id '" + id + "'");
     return audited(req, "key.revoke", target->name, [&](json& detail) {
       detail = {{"id", id}, {"role", roleName(target->role)}};
-      // Removing the last read-write key while read-only ones remain would
-      // leave the server locked with nobody able to manage it.
-      if (target->role == Role::Write && !startKey && admin->keys.count(Role::Write) == 1 && admin->keys.size() > 1)
-        throw Conflict("this is the last read-write key: revoke the read-only keys first, or make another read-write key");
-      if (!admin->keys.revoke(id)) throw NotFound("no key with id '" + id + "'");
+      if (!admin->keys.revoke(id, startKey)) throw NotFound("no key with id '" + id + "'");
       return json{{"revoked", true}, {"keys", admin->keys.size()}};
     });
   }));
