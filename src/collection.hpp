@@ -369,15 +369,14 @@ class Collection {
     ranked.erase(ranked.begin(), ranked.begin() + std::ptrdiff_t(std::min(offset, ranked.size())));
     if (ranked.size() > k) ranked.resize(k);
 
-    bool haveBasis;
-    { std::lock_guard bl(basisMu_); haveBasis = basis_.ok; }
+    const std::shared_ptr<const Basis> basis = currentBasis();
     json hits = json::array();
     for (const Row& r : ranked) {
       const Doc& d = docs_[r.iid];
       json h = {{"id", d.id}, {"text", d.text}, {"meta", d.meta}, {"score", r.score}};
       h["vector"] = r.vrank ? json{{"rank", r.vrank}, {"similarity", r.vsim}} : json();
       h["keyword"] = r.krank ? json{{"rank", r.krank}, {"score", r.kscore}} : json();
-      if (haveBasis) { auto xy = project(vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
+      if (basis) { auto xy = project(*basis, vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
       if (explain) {
         json e = {{"score", r.score}};
         std::string byVector, byKeyword;
@@ -445,7 +444,7 @@ class Collection {
       if (useKeyword) x["bm25"] = {{"k1", Bm25::k1}, {"b", Bm25::b}};
       out["explain"] = std::move(x);
     }
-    if (haveBasis && useVector) { auto xy = project(q.data()); out["query_xy"] = {xy.first, xy.second}; }
+    if (basis && useVector) { auto xy = project(*basis, q.data()); out["query_xy"] = {xy.first, xy.second}; }
     out["took_us"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     return out;
   }
@@ -615,7 +614,7 @@ class Collection {
     limit = std::clamp<size_t>(limit, 10, 5000);
     json out = {{"points", json::array()}, {"group_field", nullptr}, {"groups", json::array()}};
     if (liveCount_ < 3) return out;
-    ensureBasis();
+    const std::shared_ptr<const Basis> basis = ensureBasis();
     std::vector<uint32_t> sample = sampleLive(limit);
     // Colour by the text field with the fewest distinct values (between 2 and 16).
     std::map<std::string, std::unordered_map<std::string, size_t>> seen;
@@ -636,7 +635,7 @@ class Collection {
       out["groups"] = groups;
     }
     for (uint32_t i : sample) {
-      auto xy = project(vec(i));
+      auto xy = project(*basis, vec(i));
       int g = -1;
       if (!field.empty() && docs_[i].meta.is_object()) {
         auto it = docs_[i].meta.find(field);
@@ -939,7 +938,7 @@ class Collection {
       hnsw_.take(std::move(graph));
       liveCount_ = docs_.size();
       dead_ = 0;
-      { std::lock_guard bl(basisMu_); basis_.ok = false; }
+      { std::lock_guard bl(basisMu_); basis_.reset(); }
       ++version_;
     }
     snapshotLocked();
@@ -1005,7 +1004,7 @@ class Collection {
     if (closed_) throw NotFound("the collection '" + cfg_.name + "' has been deleted");
   }
 
-  struct Basis { bool ok = false; size_t count = 0; uint64_t version = 0; std::vector<float> mean, c1, c2; };
+  struct Basis { size_t count = 0; uint64_t version = 0; std::vector<float> mean, c1, c2; };
 
   static long long intField(const json& req, const char* name, long long fallback) {
     if (!req.is_object() || !req.contains(name) || req[name].is_null()) return fallback;
@@ -1294,23 +1293,27 @@ class Collection {
     return out;
   }
 
-  std::pair<float, float> project(const float* v) const {
-    std::lock_guard bl(basisMu_);
+  std::shared_ptr<const Basis> currentBasis() const { std::lock_guard bl(basisMu_); return basis_; }
+
+  std::pair<float, float> project(const Basis& basis, const float* v) const {
     float x = 0, y = 0;
     for (size_t j = 0; j < cfg_.dim; ++j) {
-      float c = v[j] - basis_.mean[j];
-      x += c * basis_.c1[j];
-      y += c * basis_.c2[j];
+      float c = v[j] - basis.mean[j];
+      x += c * basis.c1[j];
+      y += c * basis.c2[j];
     }
     return {x, y};
   }
 
-  // Top two principal components of a sample, by power iteration.
-  void ensureBasis() const {
-    std::lock_guard bl(basisMu_);
+  // Top two principal components of a sample, by power iteration. It can take
+  // a second for long vectors, so only other maps wait for it; searches use the
+  // last one until it is ready.
+  std::shared_ptr<const Basis> ensureBasis() const {
+    std::lock_guard one(basisWork_);
+    const std::shared_ptr<const Basis> last = currentBasis();
     // Counted in changes, not documents: replacing them all leaves the count as
     // it was but can turn the directions of greatest spread right round.
-    if (basis_.ok && (version_ - basis_.version) * 4 <= basis_.count) return;
+    if (last && (version_ - last->version) * 4 <= last->count) return last;
     std::vector<uint32_t> s = sampleLive(2000);
     const size_t d = cfg_.dim;
     Basis b;
@@ -1342,10 +1345,12 @@ class Collection {
     };
     b.c1 = component(nullptr);
     b.c2 = component(&b.c1);
-    b.ok = true;
     b.count = liveCount_;
     b.version = version_;
-    basis_ = std::move(b);
+    const auto made = std::make_shared<const Basis>(std::move(b));
+    std::lock_guard bl(basisMu_);
+    basis_ = made;
+    return made;
   }
 
   Config cfg_;
@@ -1373,8 +1378,9 @@ class Collection {
   uint64_t version_ = 0, snapshotVersion_ = 0;
   mutable std::mutex filtersMu_;
   mutable std::vector<std::shared_ptr<const Kept>> filters_;   // most recently used first
-  mutable std::mutex basisMu_;
-  mutable Basis basis_;
+  mutable std::mutex basisWork_;   // held by whoever is computing a new one
+  mutable std::mutex basisMu_;     // held only to read or replace the pointer
+  mutable std::shared_ptr<const Basis> basis_;
 };
 
 }  // namespace quarry
