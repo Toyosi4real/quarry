@@ -2629,6 +2629,24 @@ void testListLargeMetadata() {
   CHECK(seen == 30 && pages == 2);
 }
 
+void testFilterLongList() {
+  // The same values, alone and among enough others to be looked up by hash.
+  const json wanted = json::array({"red", 7, true, json::array({"a", "b"}), nullptr});
+  json longer = wanted;
+  for (int i = 0; i < 50; ++i) longer.push_back("other-" + std::to_string(i));
+  const Filter few = Filter::parse({{"f", {{"in", wanted}}}}), many = Filter::parse({{"f", {{"in", longer}}}});
+  const Filter none = Filter::parse({{"f", {{"nin", longer}}}});
+  size_t passed = 0;
+  for (const json& value : {json("red"), json("blue"), json(7), json(7.0), json(8), json("7"), json(true), json(false), json(nullptr),
+                            json::array({"a", "b"}), json::array({"blue", "red"}), json::array({"blue", 7}), json::array({"blue"}), json::object()}) {
+    const json meta = {{"f", value}};
+    CHECK(few.matches(meta) == many.matches(meta) && many.matches(meta) != none.matches(meta));
+    passed += many.matches(meta) ? 1 : 0;
+  }
+  CHECK(passed == 8);
+  CHECK(many.matches({{"f", "other-31"}}) && !many.matches({{"g", "red"}}) && none.matches({{"g", "red"}}));
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2690,6 +2708,7 @@ int main(int argc, char** argv) {
     {"a log that does not fit the settings is refused, not skipped", testSettingsMismatch},
     {"searches go on while a benchmark runs and a write waits for it", testSearchDuringBench},
     {"pages of documents with large metadata stay within bounds", testListLargeMetadata},
+    {"a long list in a filter means the same as a short one", testFilterLongList},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -29,7 +30,9 @@ inline void refuseUnknown(const json& object, const std::string& where, std::ini
 class Filter {
  public:
   enum class Op { Eq, Ne, Lt, Lte, Gt, Gte, In, Nin, Exists };
-  struct Cond { std::string field; Op op; json value; };
+  // For 'in' and 'nin' with more than a few strings, those are in `words`, to
+  // be looked up rather than compared one by one, and the rest in `value`.
+  struct Cond { std::string field; Op op; json value; std::unordered_set<std::string> words = {}; };
 
   static Filter parse(const json& j) {
     Filter f;
@@ -67,6 +70,13 @@ class Filter {
         if ((o == Op::Lt || o == Op::Lte || o == Op::Gt || o == Op::Gte) && !op.value().is_number() && !op.value().is_string())
           throw std::invalid_argument("'" + name + "' on '" + it.key() + "' needs a number or a string");
         f.conds_.push_back({it.key(), o, op.value()});
+        if ((o == Op::In || o == Op::Nin) && op.value().size() > 8) {
+          Cond& c = f.conds_.back();
+          c.value = json::array();
+          for (const json& x : op.value()) {
+            if (x.is_string()) c.words.insert(x.get<std::string>()); else c.value.push_back(x);
+          }
+        }
       }
     }
     return f;
@@ -88,7 +98,8 @@ class Filter {
         case Op::Ne: ok = !equals(v, c.value); break;
         case Op::In:
         case Op::Nin:
-          for (const json& x : c.value) if (equals(v, x)) { ok = true; break; }
+          ok = holdsOne(v, c.words);
+          for (const json& x : c.value) { if (ok) break; ok = equals(v, x); }
           if (c.op == Op::Nin) ok = !ok;
           break;
         case Op::Exists: ok = c.value.get<bool>(); break;
@@ -127,6 +138,14 @@ class Filter {
 
   static bool same(const json& a, const json& b) {
     return a.is_number() && b.is_number() ? compareNumbers(a, b) == 0 : a == b;
+  }
+
+  // Whether the field is one of `words`, or a list that contains one.
+  static bool holdsOne(const json& field, const std::unordered_set<std::string>& words) {
+    if (words.empty()) return false;
+    if (field.is_string()) return words.count(field.get_ref<const std::string&>()) > 0;
+    if (field.is_array()) for (const json& x : field) if (x.is_string() && words.count(x.get_ref<const std::string&>())) return true;
+    return false;
   }
 
   static bool equals(const json& field, const json& want) {
