@@ -730,10 +730,15 @@ async function loadAdmin() {
 }
 // Runs an admin action, shows what it said or why it failed, then reloads the tab.
 async function adminDo(busy, fn) {
-  adm.busy = busy; adm.error = ''; adm.flash = ''; render();
-  try { adm.flash = (await fn()) || ''; } catch (e) { adm.error = e.message; }
+  // What was typed stays in place while it runs, and after it if it failed.
+  const typed = [...document.querySelectorAll('#view input[id], #view select[id]')].map((el) => [el.id, el.value]);
+  const putBack = () => { for (const [id, value] of typed) { const el = document.getElementById(id); if (el) el.value = value; } };
+  adm.busy = busy; adm.error = ''; adm.flash = ''; render(); putBack();
+  let failed = false;
+  try { adm.flash = (await fn()) || ''; } catch (e) { adm.error = e.message; failed = true; }
   adm.busy = '';
   await loadAdmin();
+  if (failed) putBack();
 }
 // A button that asks for a second click before doing something that cannot be
 // undone. A double click is one click made by habit, so it does not count as two.
