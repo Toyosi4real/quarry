@@ -537,16 +537,22 @@ function degreeChart(hist) {
     ticks.map((t) => s('text', { x: padL + t * bw + bw / 2, y: H - 6, 'text-anchor': 'middle' }, String(t))));
 }
 
+// What the last action on each collection said, kept while this page is open:
+// the cards are drawn afresh after each.
+let cardNotes = {};
 function collectionCard(c) {
   const total = Math.max(1, c.vector_bytes + c.graph_bytes + c.text_bytes);
   const mem = [['Vectors', c.vector_bytes], ['Graph', c.graph_bytes], ['Text', c.text_bytes]];
-  const note = h('span', { class: 'note muted small' });
-  const act = (text, fn, cls) => h('button', { type: 'button', class: cls || '', onclick: async (e) => { e.target.disabled = true; note.className = 'note muted small'; note.textContent = 'Working…'; try { note.textContent = await fn(); } catch (err) { note.className = 'note error'; note.textContent = err.message; } e.target.disabled = false; } }, text);
-  let armed = false;
-  const del = h('button', { type: 'button', class: 'danger', onclick: async () => {
-    if (!armed) { armed = true; del.textContent = 'Click again to delete for good'; setTimeout(() => { armed = false; del.textContent = 'Delete'; }, 4000); return; }
-    try { await api(`/api/collections/${c.name}`, { method: 'DELETE' }); await refresh(true); } catch (err) { note.className = 'note error'; note.textContent = err.message; }
-  } }, 'Delete');
+  const said = cardNotes[c.name] || {};
+  const note = h('span', { class: said.bad ? 'note error' : 'note muted small', role: 'status' }, said.text);
+  const run = async (fn) => {
+    note.className = 'note muted small'; note.textContent = 'Working…';
+    try { cardNotes[c.name] = { text: await fn() }; } catch (err) { cardNotes[c.name] = { text: err.message, bad: true }; }
+    await refresh(false);
+    if (route() === 'collections') render();
+  };
+  const act = (text, fn) => h('button', { type: 'button', onclick: (e) => { e.target.disabled = true; run(fn); } }, text);
+  const del = confirmButton('Delete', 'Click again to delete for good', () => run(() => api(`/api/collections/${c.name}`, { method: 'DELETE' }).then(() => '')));
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', {}, c.name), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' },
       h('span', { class: 'pill plain' }, `${c.dim} dimensions`), h('span', { class: 'pill plain' }, c.metric), h('span', { class: 'pill plain' }, c.embedder === 'hash' ? 'built-in embedder' : 'client vectors'), h('span', { class: 'pill plain' }, c.persistent ? 'on disk' : 'in memory'))),
@@ -565,7 +571,7 @@ function collectionCard(c) {
         c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
           : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
     h('div', { class: 'actions' },
-      act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); await refresh(true); return r.dropped ? `Dropped ${int(r.dropped)} deleted documents.` : 'Nothing to compact.'; }),
+      act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted documents.` : 'Nothing to compact.'; }),
       c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, del, note));
 }
 
@@ -974,6 +980,7 @@ $('#theme').addEventListener('click', () => {
   document.documentElement.dataset.theme = next; localStorage.setItem('quarry-theme', next); render();
 });
 addEventListener('hashchange', async () => {
+  cardNotes = {};
   const params = hashParams();
   if (route() === 'search' && (params.get('q') || params.get('like'))) {   // a link followed, or typed into this tab
     Object.assign(state.q, { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {}, like: null });
