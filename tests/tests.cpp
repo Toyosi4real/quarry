@@ -2919,6 +2919,22 @@ void testCheckpoint() {
   fs::remove_all(dir);
 }
 
+void testUnsavedGraph() {
+  const std::string dir = tempDir("unsaved");
+  {
+    Database db(dir);
+    db.create(Database::parseConfig({{"name", "a"}, {"dim", 16}}))->upsert(sampleDocs());
+    db.create(Database::parseConfig({{"name", "b"}, {"dim", 16}}));
+    {
+      FileSizeLimit limit(100);
+      CHECK((db.flushAll() == std::vector<std::string>{"a"}));
+    }
+    CHECK(!fs::exists(dir + "/a/graph.snap") && !fs::exists(dir + "/a/graph.snap.tmp"));
+    CHECK(db.flushAll().empty() && fs::exists(dir + "/a/graph.snap"));
+  }
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2995,6 +3011,7 @@ int main(int argc, char** argv) {
     {"verification compares the contents of documents, not only their ids", testVerifyContents},
     {"a saved graph whose copies run in a ring is refused", testTwinRing},
     {"the graph is saved while the server runs, once enough has changed", testCheckpoint},
+    {"a graph that cannot be saved at the end is reported", testUnsavedGraph},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

@@ -209,7 +209,12 @@ class Database {
   }
 
   void checkpointAll() { for (auto& c : list()) c->checkpoint(); }
-  void flushAll() { for (auto& c : list()) c->flush(); }
+  // Saves every graph that changed. Returns the names of those it could not save.
+  std::vector<std::string> flushAll() {
+    std::vector<std::string> failed;
+    for (auto& c : list()) if (!c->flush()) failed.push_back(c->config().name);
+    return failed;
+  }
 
  private:
   std::string dir_;

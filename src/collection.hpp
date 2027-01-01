@@ -869,9 +869,10 @@ class Collection {
 
   // Saves a snapshot only if something changed since the last one. A failed
   // write is tried again at the next flush; the log alone is enough to restart.
-  void flush() {
+  // Returns false if it could not be written.
+  bool flush() {
     std::lock_guard writer(writeMu_);
-    if (!closed_ && version_ != snapshotVersion_) snapshotLocked();
+    return closed_ || version_ == snapshotVersion_ || snapshotLocked();
   }
 
   // Saves a snapshot if enough changed since the last one: a tenth of the
