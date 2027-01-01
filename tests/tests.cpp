@@ -265,31 +265,37 @@ void testWal() {
   {
     Wal w;
     CHECK(w.open(path, [](std::string_view, uint64_t) {}) == 0);
-    w.append("first"); w.append(""); w.append(std::string(5000, 'x'));
+    w.append("first"); w.append("2"); w.append(std::string(5000, 'x'));
+    CHECK_THROWS(w.append(""));
     w.sync();
-    CHECK(w.size() == 8 + 5 + 8 + 8 + 5000);
+    CHECK(w.size() == 8 + 5 + 8 + 1 + 8 + 5000);
   }
   std::vector<std::string> seen;
   std::vector<uint64_t> ends;
   auto collect = [&](std::string_view p, uint64_t end) { seen.emplace_back(p); ends.push_back(end); };
   { Wal w; CHECK(w.open(path, collect) == 0); }
-  CHECK(seen.size() == 3 && seen[0] == "first" && seen[1].empty() && seen[2].size() == 5000);
-  CHECK(ends.size() == 3 && ends[0] == 13 && ends[2] == 5029);
+  CHECK(seen.size() == 3 && seen[0] == "first" && seen[1] == "2" && seen[2].size() == 5000);
+  CHECK(ends.size() == 3 && ends[0] == 13 && ends[2] == 5030);
 
   // A write cut short: the last record loses its tail.
-  fs::resize_file(path, 5029 - 100);
+  fs::resize_file(path, 5030 - 100);
   seen.clear();
   { Wal w; CHECK(w.open(path, collect) == 4908); w.append("after"); w.sync(); }
   CHECK(seen.size() == 2);
-  CHECK(fs::file_size(path) == 21 + 13);
+  CHECK(fs::file_size(path) == 22 + 13);
   seen.clear();
   { Wal w; CHECK(w.open(path, collect) == 0); }
   CHECK(seen.size() == 3 && seen[2] == "after");
+  // Zeros after the last record, as some file systems leave after a power cut.
+  fs::resize_file(path, 35 + 4096);
+  seen.clear();
+  { Wal w; CHECK(w.open(path, collect) == 4096); }
+  CHECK(seen.size() == 3 && fs::file_size(path) == 35);
 
   // A flipped byte fails the checksum; that record and everything after it go.
   { std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary); f.seekp(10); f.put('X'); }
   seen.clear();
-  { Wal w; CHECK(w.open(path, collect) == 34); }
+  { Wal w; CHECK(w.open(path, collect) == 35); }
   CHECK(seen.empty());
   fs::remove_all(dir);
 }

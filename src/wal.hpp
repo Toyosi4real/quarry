@@ -1,6 +1,8 @@
 // Append-only log. Each record is [length u32][crc32 u32][payload], little
 // endian. A record cut short by a crash fails its length or checksum and the
-// file is truncated back to the last whole record when it is next opened.
+// file is truncated back to the last whole record when it is next opened. No
+// record is empty: a power cut can leave a stretch of zeros at the end of a
+// file, which would read as any number of empty records, checksums included.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -158,7 +160,7 @@ class Wal {
       for (;;) {
         uint32_t head[2];
         if (std::fread(head, 1, 8, f) != 8) break;
-        if (head[0] > kMaxRecord) break;
+        if (head[0] == 0 || head[0] > kMaxRecord) break;
         payload.resize(head[0]);
         if (head[0] && std::fread(payload.data(), 1, head[0], f) != head[0]) break;
         if (crc32(payload.data(), payload.size()) != head[1]) break;
@@ -205,6 +207,7 @@ class Wal {
   void append(std::string_view payload) {
     // Reading stops at a record over the limit as if it were damage, which
     // would lose it and everything after it at the next start.
+    if (payload.empty()) throw std::length_error("a log record cannot be empty");
     if (payload.size() > kMaxRecord) throw std::length_error("a log record cannot be larger than 64 MB");
     uint32_t head[2] = {uint32_t(payload.size()), crc32(payload.data(), payload.size())};
     pending_.append(reinterpret_cast<const char*>(head), 8);
