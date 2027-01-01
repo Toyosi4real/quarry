@@ -38,6 +38,15 @@ inline void appendChar(std::string& out, char32_t c) {
   else { out.push_back(char(0xF0 | (c >> 18))); out.push_back(char(0x80 | ((c >> 12) & 0x3F))); out.push_back(char(0x80 | ((c >> 6) & 0x3F))); out.push_back(char(0x80 | (c & 0x3F))); }
 }
 
+// The first `limit` bytes of a text, or a few less so as not to end inside a
+// character. `cut` is added to show that something is missing.
+inline std::string clip(std::string text, size_t limit, std::string_view cut = "...") {
+  if (text.size() <= limit) return text;
+  while (limit > 0 && (static_cast<unsigned char>(text[limit]) & 0xC0) == 0x80) --limit;
+  text.resize(limit);
+  return text.append(cut);
+}
+
 // Characters outside ASCII that separate words: punctuation, spaces, symbols.
 // Keep in step with WORD in ui/app.js.
 inline bool separates(char32_t c) {

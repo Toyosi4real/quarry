@@ -395,17 +395,13 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     if (admin->slow.isSlow(us)) {
       // What was asked and how it was answered; never the hits themselves.
-      auto clipped = [](std::string text, size_t limit) {
-        if (text.size() > limit) { text.resize(limit); text += "..."; }
-        return text;
-      };
       json e = {{"at", nowMs()}, {"collection", c->config().name}, {"total_us", us}, {"engine_us", out["took_us"]},
                 {"mode", out["mode"]}, {"plan", out["plan"]}, {"k", out["k"]}, {"hits", out["hits"].size()},
                 {"matched", out["matched"]}, {"total", out["total"]}, {"ef", out.contains("ef") ? out["ef"] : json()},
-                {"text", b.contains("text") && b["text"].is_string() ? json(clipped(b["text"].get<std::string>(), 200)) : json()},
+                {"text", b.contains("text") && b["text"].is_string() ? json(clip(b["text"].get<std::string>(), 200)) : json()},
                 {"has_vector", b.contains("vector") && !b["vector"].is_null()}, {"like", b.contains("like") ? b["like"] : json()},
                 {"exact", b.contains("exact") && b["exact"].is_boolean() && b["exact"].get<bool>()},
-                {"filter", b.contains("filter") && !b["filter"].is_null() ? json(clipped(b["filter"].dump(-1, ' ', false, json::error_handler_t::replace), 300)) : json()}};
+                {"filter", b.contains("filter") && !b["filter"].is_null() ? json(clip(b["filter"].dump(-1, ' ', false, json::error_handler_t::replace), 300)) : json()}};
       admin->slow.add(std::move(e));
     }
     return out;

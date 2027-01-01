@@ -2771,6 +2771,13 @@ void testDemoResumes() {
   CHECK(demo::resumeAt(c, 50) == 50);   // somebody deleted one
 }
 
+void testClip() {
+  CHECK(clip("short", 10) == "short" && clip("exactly", 7) == "exactly" && clip("longer text", 6) == "longer...");
+  const std::string word = "caf\xc3\xa9s";   // the accented letter is bytes 3 and 4
+  CHECK(clip(word, 3) == "caf..." && clip(word, 4) == "caf..." && clip(word, 5) == "caf\xc3\xa9...");
+  CHECK(clip("\xf0\x9f\x94\x8d", 3) == "..." && clip("\xbf\xbf\xbf", 2) == "...");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2840,6 +2847,7 @@ int main(int argc, char** argv) {
     {"a path called with the wrong method says which it takes", testWrongMethod},
     {"the console is not sent again to a browser that has it", testConsoleCaching},
     {"a sample catalogue stopped part-way is finished at the next start", testDemoResumes},
+    {"long texts are cut between characters", testClip},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
