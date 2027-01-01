@@ -939,10 +939,16 @@ function adminSlow() {
 function adminAudit() {
   const au = adm.data.audit;
   if (!au) return waiting('Reading the audit trail');
+  const kept = au.retained;
   const who = (a) => a.kind === 'key' ? a.name : a.kind === 'server-key' ? 'start key' : a.kind === 'open' ? 'open access' : 'unknown';
   const value = (k, v) => /bytes/.test(k) && typeof v === 'number' ? bytes(v) : Array.isArray(v) ? v.join(', ') : typeof v === 'number' ? (Number.isInteger(v) ? int(v) : String(v)) : String(v);
   const detail = (d) => Object.entries(d || {}).map(([k, v]) => k === 'error' ? h('span', { class: 'bad-text' }, sentence(String(v))) : h('span', { class: 'tag' }, `${label(k)} `, h('b', {}, value(k, v))));
-  return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Admin actions'), h('span', { class: 'muted small' }, `${int(au.total)} recorded${au.total > au.entries.length ? `, latest ${au.entries.length} shown` : ''} · ${au.persistent ? 'kept in .quarry/audit.log, across restarts' : 'kept in memory until the server stops'}`)),
+  return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Admin actions'), h('span', { class: 'muted small' }, `${int(au.total)} kept${au.total > au.entries.length ? `, latest ${int(au.entries.length)} shown` : ''}`)),
+    au.entries.length > 0 && h('div', { class: 'card-body', style: 'border-bottom:1px solid var(--line)' },
+      h('p', {}, 'Kept from ', h('b', {}, when(kept.oldest)), ' to ', h('b', {}, when(kept.newest))),
+      h('p', { class: 'muted small', style: 'margin-top:4px' }, au.persistent
+        ? `${bytes(kept.bytes)} of at most ${bytes(kept.max_bytes)}, in ${kept.files} of up to ${kept.max_files} files: .quarry/audit.log and older ones numbered after it. When they are full the oldest file is deleted to make room.`
+        : 'Held in memory until the server stops, the latest 2,000 at most.')),
     au.entries.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Who'), h('th', {}, 'Action'), h('th', {}, 'On'), h('th', {}, 'Details'), h('th', {}, 'Result'))),
       h('tbody', {}, au.entries.map((e) => h('tr', {}, h('td', { class: 'nowrap', title: ago(e.at) }, stamp(e.at)), h('td', { class: 'nowrap', title: e.from ? `from ${e.from}` : '' }, who(e.actor)), h('td', { class: 'mono nowrap' }, e.action), h('td', { class: 'mono' }, e.target || '–'),
         h('td', { class: 'wrap' }, h('div', { class: 'meta', style: 'margin:0' }, detail(e.detail))), h('td', {}, h('span', { class: `pill ${e.ok ? 'ok' : 'bad'}` }, e.ok ? 'done' : 'refused')))))))

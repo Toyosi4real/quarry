@@ -19,6 +19,8 @@ expect(2 "unknown command 'srve'" srve)
 expect(2 "unknown option '--prot'" serve --prot 80)
 expect(2 "--port needs a value" serve --port)
 expect(2 "--port must be a whole number from 0 to 65535, got '70000'" serve --port 70000)
+expect(2 "--audit-size must be a whole number from 1 to 100000, got '0'" serve --audit-size 0)
+expect(2 "--audit-files must be a whole number from 2 to 100, got '1'" serve --audit-files 1)
 expect(2 "got '80x'" serve --port 80x)
 expect(2 "--k must be a whole number from 1 to 100" bench --k 0)
 # An argument that is empty, as from a variable that is not set. A list would

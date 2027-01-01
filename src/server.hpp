@@ -663,7 +663,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     onlyParams(req, {"limit"});
     const size_t limit = std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 100), 1), AuditLog::kKept);
     return json{{"entries", admin->audit.recent(limit)}, {"total", admin->audit.total()},
-                {"persistent", admin->audit.persistent()}};
+                {"persistent", admin->audit.persistent()}, {"retained", admin->audit.retained()}};
   }));
 
   svr.set_error_handler([fail, routes](const Request& req, Response& res) {

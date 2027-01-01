@@ -36,6 +36,9 @@ const char* kHelp =
     "                   on the API (more keys can be made on the Admin page).\n"
     "                   QUARRY_KEY in the environment does the same without\n"
     "                   showing the key in the list of running programs\n"
+    "  --audit-size <n> most megabytes the audit log may take on disk (default 20)\n"
+    "  --audit-files <n> files it is split into; the oldest is deleted to make\n"
+    "                   room for new entries (default 5)\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -75,6 +78,7 @@ int serve(Args& a) {
   std::string host = "127.0.0.1", data = "quarry-data", key;
   bool demoMode = false, memory = false;
   size_t demoSize = 12000;
+  AuditLimits audit;
   while (a.more()) {
     std::string f = a.next();
     if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
@@ -90,6 +94,8 @@ int serve(Args& a) {
       if (key.empty()) { std::fprintf(stderr, "quarry: --key must not be empty (leave it out to run without a key)\n"); return 2; }
     }
     else if (f == "--memory") memory = true;
+    else if (f == "--audit-size") audit.bytes = uint64_t(a.number(f, 1, 100000)) << 20;
+    else if (f == "--audit-files") audit.files = size_t(a.number(f, 2, 100));
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
@@ -122,7 +128,7 @@ int serve(Args& a) {
 
   std::unique_ptr<Admin> admin;
   try {
-    admin = std::make_unique<Admin>(memory ? std::string() : data);
+    admin = std::make_unique<Admin>(memory ? std::string() : data, audit);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "quarry: %s\n", e.what());
     return 1;

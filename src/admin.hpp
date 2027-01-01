@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -280,41 +281,77 @@ struct Caller {
   }
 };
 
+// How much of the audit trail is kept on disk: at most `bytes`, spread over at
+// most `files` files.
+struct AuditLimits {
+  uint64_t bytes = 20u << 20;
+  size_t files = 5;
+};
+
 // The audit trail: one record per admin action, appended to a checksummed log
-// and flushed to disk before the action is reported as done.
+// and flushed to disk before the action is reported as done. A full log is
+// renamed to audit.log.1, the one before it to audit.log.2 and so on, and the
+// oldest is deleted to make room, so together they never pass the limit.
 class AuditLog {
  public:
-  static constexpr size_t kKept = 2000;  // most recent entries held in memory
+  static constexpr size_t kKept = 2000;      // most recent entries held in memory
+  static constexpr size_t kMaxEntry = 8000;  // bytes; a longer one loses its details
 
-  explicit AuditLog(const std::string& file) : file_(file) {
+  explicit AuditLog(const std::string& file, AuditLimits limits = {}) : file_(file), limits_(limits) {
+    if (limits_.files < 2) throw std::invalid_argument("the audit log needs at least 2 files, or a full one would take the whole trail with it");
+    if (perFile() < kMaxEntry + kHead) throw std::invalid_argument("the audit log needs at least " + std::to_string(kMaxEntry + kHead) + " bytes for each of its files");
     if (file_.empty()) return;
-    wal_.open(file_, [this](std::string_view payload, uint64_t) {
-      json e = json::parse(payload.begin(), payload.end(), nullptr, false);
-      if (!e.is_object()) return;
-      ++total_;
-      entries_.push_back(std::move(e));
-      if (entries_.size() > kKept) entries_.pop_front();
-    });
+    std::error_code ec;
+    fs::remove(file_ + ".tmp", ec);   // left by a trim that a crash interrupted
+    findOlder();
+    for (auto it = older_.rbegin(); it != older_.rend(); ++it) {
+      const Wal::Scan found = Wal::scan(pathOf(it->number), [&](std::string_view payload, uint64_t) { load(*it, payload); });
+      if (found.error || found.good < found.fileSize)
+        std::fprintf(stderr, "quarry: %s is damaged; the %llu entries before the damage are shown\n", pathOf(it->number).c_str(), static_cast<unsigned long long>(it->entries));
+    }
+    wal_.open(file_, [this](std::string_view payload, uint64_t) { load(current_, payload); });
+    // The limits may be lower than last time, and the log of a version that
+    // had none can be of any size. Should this fail, the next entry tries again.
+    try {
+      while (older_.size() > limits_.files - 1 || (!older_.empty() && bytesLocked() > limits_.bytes)) dropOldest();
+      if (wal_.size() > limits_.bytes) trimCurrent();
+    } catch (const std::exception& err) {
+      std::fprintf(stderr, "quarry: the audit log is larger than its limit: %s\n", err.what());
+    }
   }
 
   bool persistent() const { return !file_.empty(); }
   const std::string& file() const { return file_; }
+  // Entries kept, in every file; not those deleted to make room.
   uint64_t total() const { std::lock_guard lk(mu_); return total_; }
 
   void record(const Caller& who, const std::string& from, const std::string& action, const std::string& target,
               json detail, bool ok) {
-    json e = {{"at", nowMs()}, {"action", action}, {"target", target}, {"actor", who.toJson()},
+    // A refused request can carry a name of any length.
+    json e = {{"at", nowMs()}, {"action", action}, {"target", clip(target, 300)}, {"actor", who.toJson()},
               {"from", from}, {"ok", ok}, {"detail", std::move(detail)}};
+    std::string text = e.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (text.size() > kMaxEntry) {
+      json less = {{"shortened", true}};
+      if (e["detail"].is_object() && e["detail"].contains("error") && e["detail"]["error"].is_string())
+        less["error"] = clip(e["detail"]["error"].get<std::string>(), 500);
+      e["detail"] = std::move(less);
+      text = e.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
     std::lock_guard lk(mu_);
-    if (wal_.isOpen()) {
+    if (persistent()) {
       // The action has already happened; failing to note it must not undo it
       // or hide it from the caller, so the entry is kept in memory regardless.
-      try { wal_.append(e.dump(-1, ' ', false, json::error_handler_t::replace)); wal_.sync(); }
-      catch (const std::exception& err) { std::fprintf(stderr, "quarry: audit entry not written to %s: %s\n", file_.c_str(), err.what()); }
+      try {
+        if (!wal_.isOpen()) wal_.open(file_, [](std::string_view, uint64_t) {});
+        const uint64_t need = kHead + text.size();
+        if (wal_.size() > 0 && wal_.size() + need > perFile()) rotate();
+        while (!older_.empty() && bytesLocked() + need > limits_.bytes) dropOldest();
+        wal_.append(text);
+        wal_.sync();
+      } catch (const std::exception& err) { std::fprintf(stderr, "quarry: audit entry not written to %s: %s\n", file_.c_str(), err.what()); }
     }
-    ++total_;
-    entries_.push_back(std::move(e));
-    if (entries_.size() > kKept) entries_.pop_front();
+    note(current_, std::move(e));
   }
 
   // Newest first.
@@ -325,10 +362,157 @@ class AuditLog {
     return out;
   }
 
+  // What is kept: the times of the oldest and newest entries, and the space
+  // they take out of what they may.
+  json retained() const {
+    std::lock_guard lk(mu_);
+    json oldest, newest;
+    if (!entries_.empty()) {
+      newest = entries_.back().value("at", json());
+      oldest = entries_.front().value("at", json());
+    }
+    if (persistent()) {
+      if (current_.entries) oldest = current_.first;
+      for (const File& f : older_) if (f.entries) oldest = f.first;
+    }
+    json out = {{"oldest", oldest}, {"newest", newest}};
+    if (persistent()) {
+      out["bytes"] = bytesLocked();
+      out["max_bytes"] = limits_.bytes;
+      out["files"] = older_.size() + 1;
+      out["max_files"] = limits_.files;
+    }
+    return out;
+  }
+
  private:
+  static constexpr uint64_t kHead = 8;   // what the log adds to each record
+
+  struct File {
+    unsigned number = 0;     // audit.log.<number>; 0 for the one being written
+    uint64_t bytes = 0;      // kept for the older files only
+    uint64_t entries = 0;
+    json first;              // when its first entry was made
+  };
+
+  uint64_t perFile() const { return limits_.files ? limits_.bytes / limits_.files : 0; }
+  std::string pathOf(unsigned number) const { return number ? file_ + "." + std::to_string(number) : file_; }
+  uint64_t bytesLocked() const {
+    uint64_t n = wal_.size();
+    for (const File& f : older_) n += f.bytes;
+    return n;
+  }
+
+  void load(File& f, std::string_view payload) {
+    json e = json::parse(payload.begin(), payload.end(), nullptr, false);
+    if (e.is_object()) note(f, std::move(e));
+  }
+
+  void note(File& f, json e) {
+    if (f.entries++ == 0) f.first = e.value("at", json());
+    ++total_;
+    entries_.push_back(std::move(e));
+    if (entries_.size() > kKept) {
+      entries_.pop_front();
+      if (!persistent()) --total_;
+    }
+  }
+
+  void findOlder() {
+    const std::string prefix = fs::path(file_).filename().string() + ".";
+    std::error_code ec;
+    for (fs::directory_iterator it(parentOf(file_), ec), end; !ec && it != end; it.increment(ec)) {
+      const std::string name = it->path().filename().string();
+      if (name.rfind(prefix, 0) != 0) continue;
+      const std::string digits = name.substr(prefix.size());
+      if (digits.empty() || digits.size() > 6 || digits[0] == '0' || digits.find_first_not_of("0123456789") != std::string::npos) continue;
+      std::error_code e2;
+      if (!it->is_regular_file(e2)) continue;
+      File f;
+      f.number = unsigned(std::stoul(digits));
+      f.bytes = uint64_t(it->file_size(e2));
+      if (e2) continue;
+      older_.push_back(std::move(f));
+    }
+    std::sort(older_.begin(), older_.end(), [](const File& a, const File& b) { return a.number < b.number; });
+  }
+
+  void dropOldest() {
+    const File& f = older_.back();
+    std::error_code ec;
+    fs::remove(pathOf(f.number), ec);
+    if (ec) throw std::runtime_error("cannot delete " + pathOf(f.number) + ": " + ec.message());
+    forget(f.entries);
+    older_.pop_back();
+  }
+
+  // Takes the oldest `n` entries off the count, and out of memory if they
+  // were still held there.
+  void forget(uint64_t n) {
+    total_ -= std::min(n, total_);
+    while (entries_.size() > total_) entries_.pop_front();
+  }
+
+  void move(const std::string& from, const std::string& to) {
+    if (std::rename(from.c_str(), to.c_str()) != 0)
+      throw std::runtime_error("cannot rename " + from + " to " + to + ": " + std::strerror(errno));
+  }
+
+  // Starts a new file. What is known about each one changes with its name, so
+  // that a step that fails leaves a state the next entry can carry on from.
+  void rotate() {
+    while (older_.size() > limits_.files - 2) dropOldest();
+    wal_.close();
+    // A crash half-way through the renames leaves a number unused, and only
+    // the files before that gap have to move.
+    size_t moving = 0;
+    while (moving < older_.size() && older_[moving].number == moving + 1) ++moving;
+    for (size_t i = moving; i-- > 0;) {
+      move(pathOf(older_[i].number), pathOf(older_[i].number + 1));
+      ++older_[i].number;
+    }
+    move(file_, pathOf(1));
+    File full = std::move(current_);
+    full.number = 1;
+    full.bytes = wal_.size();
+    older_.push_front(std::move(full));
+    current_ = File{};
+    wal_.open(file_, [](std::string_view, uint64_t) {});
+    syncDirectory(parentOf(file_));
+  }
+
+  // Cuts a single file that is over the limit by itself down to its newest
+  // entries, leaving room for one more file.
+  void trimCurrent() {
+    const uint64_t room = limits_.bytes - perFile();
+    std::deque<std::string> keep;
+    uint64_t bytes = 0;
+    Wal::scan(file_, [&](std::string_view payload, uint64_t) {
+      keep.emplace_back(payload);
+      bytes += kHead + payload.size();
+      while (bytes > room) { bytes -= kHead + keep.front().size(); keep.pop_front(); }
+    });
+    const std::string tmp = file_ + ".tmp";
+    Wal out;
+    out.open(tmp, [](std::string_view, uint64_t) {});
+    for (const std::string& payload : keep) out.append(payload);
+    out.sync();
+    out.close();
+    wal_.close();
+    move(tmp, file_);
+    syncDirectory(parentOf(file_));
+    entries_.clear();
+    total_ = 0;
+    current_ = File{};
+    wal_.open(file_, [this](std::string_view payload, uint64_t) { load(current_, payload); });
+  }
+
   std::string file_;
+  AuditLimits limits_;
   mutable std::mutex mu_;
   Wal wal_;
+  File current_;
+  std::deque<File> older_;   // newest first
   std::deque<json> entries_;
   uint64_t total_ = 0;
 };
@@ -710,10 +894,10 @@ inline uint64_t directoryBytes(const std::string& dir) {
 class Admin {
  public:
   // An empty `dataDir` keeps keys and the audit trail in memory.
-  explicit Admin(const std::string& dataDir)
+  explicit Admin(const std::string& dataDir, AuditLimits auditLimits = {})
       : dir_(prepare(dataDir)),
         keys(dir_.empty() ? std::string() : dir_ + "/keys.json"),
-        audit(dir_.empty() ? std::string() : dir_ + "/audit.log"),
+        audit(dir_.empty() ? std::string() : dir_ + "/audit.log", auditLimits),
         snapshots(dir_.empty() ? std::string() : dir_ + "/snapshots") {
     if (dir_.empty()) return;
     // Settings that cannot be read fall back to the defaults.

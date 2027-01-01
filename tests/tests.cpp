@@ -1388,6 +1388,133 @@ std::string checkStatus(const json& report, const std::string& name) {
   return "missing";
 }
 
+// Every file of the audit trail: how many there are and the space they take.
+std::pair<size_t, uint64_t> auditFiles(const std::string& dir) {
+  size_t files = 0;
+  uint64_t total = 0;
+  for (const auto& e : fs::directory_iterator(dir + "/.quarry"))
+    if (e.path().filename().string().rfind("audit.log", 0) == 0 && e.is_regular_file()) { ++files; total += e.file_size(); }
+  return {files, total};
+}
+
+void testAuditRotation() {
+  const std::string dir = tempDir("auditrotation"), log = dir + "/.quarry/audit.log";
+  const AuditLimits limits{100000, 5};
+  auto write = [](AuditLog& a, int i) { a.record(Caller{}, "127.0.0.1", "test.entry", "shop", {{"n", i}}, true); };
+  // The entries kept are the newest ones, with none missing between them.
+  auto unbroken = [](const AuditLog& a, int newest) {
+    const json kept = a.recent(AuditLog::kKept);
+    if (kept.size() != a.total()) return false;
+    for (size_t i = 0; i < kept.size(); ++i) if (kept[i]["detail"]["n"] != newest - int(i)) return false;
+    return true;
+  };
+  const int n = 4000;
+  uint64_t kept = 0;
+  {
+    Admin admin(dir, limits);
+    uint64_t largest = 0, written = 0;
+    size_t most = 0;
+    for (int i = 0; i < n; ++i) {
+      write(admin.audit, i);
+      const auto [files, total] = auditFiles(dir);
+      largest = std::max(largest, total);
+      most = std::max(most, files);
+      if (i == 0) written = total;
+    }
+    CHECK(written * n > 4 * limits.bytes);          // it was filled several times over
+    CHECK(largest <= limits.bytes && most == limits.files);
+    CHECK(largest > limits.bytes * 3 / 4);          // and the room it has is used
+    kept = admin.audit.total();
+    CHECK(kept > 100 && kept < uint64_t(n) && unbroken(admin.audit, n - 1));
+    const json r = admin.audit.retained();
+    CHECK(r["bytes"] == auditFiles(dir).second && r["max_bytes"] == limits.bytes && r["files"] == auditFiles(dir).first && r["max_files"] == 5);
+    CHECK(r["oldest"] == admin.audit.recent(AuditLog::kKept).back()["at"] && r["newest"] == admin.audit.recent(1)[0]["at"]);
+  }
+  {
+    // A restart reads every file back, in order, and the range with them.
+    Database db(dir);
+    Admin admin(dir, limits);
+    CHECK(admin.audit.total() == kept && unbroken(admin.audit, n - 1));
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto r = cli.Get("/api/admin/audit?limit=5");
+    const json a = r ? json::parse(r->body) : json::object();
+    CHECK(a["entries"].size() == 5 && a["total"] == kept && a["retained"]["oldest"].get<long long>() <= a["retained"]["newest"].get<long long>());
+    CHECK(a["retained"]["max_bytes"] == limits.bytes);
+    // A refused request with an enormous name does not fill the log with it.
+    r = cli.Post("/api/admin/keys", json{{"name", std::string(1u << 20, 'x')}, {"role", "write"}}.dump(), "application/json");
+    CHECK(r && r->status == 400 && admin.audit.recent(1)[0]["target"].get<std::string>().size() < 400);
+    admin.audit.record(Caller{}, "", "test.long", std::string(5000, '\x01'), {{"error", std::string(50000, '\x01')}, {"other", std::string(50000, 'y')}}, false);
+    CHECK(admin.audit.recent(1)[0].dump().size() <= AuditLog::kMaxEntry && admin.audit.recent(1)[0]["detail"]["shortened"] == true);
+    CHECK(auditFiles(dir).second <= limits.bytes);
+  }
+  {
+    // Lower limits apply from the next start, and the newest entries stay.
+    Admin admin(dir, AuditLimits{40000, 2});
+    CHECK(auditFiles(dir).first <= 2 && auditFiles(dir).second <= 40000);
+    CHECK(admin.audit.recent(1)[0]["action"] == "test.long");
+  }
+  fs::remove_all(dir);
+
+  // The log of a version without a limit: one file, far over it.
+  fs::create_directories(dir + "/.quarry");
+  {
+    Wal w;
+    w.open(log, [](std::string_view, uint64_t) {});
+    for (int i = 0; i < 3000; ++i) w.append(json{{"at", 1000 + i}, {"action", "test.entry"}, {"detail", {{"n", i}}}}.dump());
+    w.sync();
+    CHECK(w.size() > limits.bytes);
+  }
+  {
+    AuditLog a(log, limits);
+    CHECK(auditFiles(dir).second <= limits.bytes && auditFiles(dir).first == 1 && a.total() > 500 && unbroken(a, 2999));
+    CHECK(a.retained()["oldest"] == 1000 + 3000 - (long long)(a.total()));
+    for (int i = 3000; i < 3400; ++i) { write(a, i); CHECK(auditFiles(dir).second <= limits.bytes); }
+    CHECK(unbroken(a, 3399));
+  }
+
+  // A crash between two renames leaves a number out; nothing is lost by it.
+  {
+    uint64_t before = 0;
+    { AuditLog a(log, limits); before = a.total(); }
+    CHECK(fs::exists(log + ".1") && fs::exists(log + ".2"));
+    for (int i = 5; i >= 2; --i) if (fs::exists(log + "." + std::to_string(i))) fs::rename(log + "." + std::to_string(i), log + "." + std::to_string(i + 1));
+    AuditLog a(log, limits);
+    CHECK(a.total() == before && unbroken(a, 3399));
+    for (int i = 3400; i < 4200; ++i) write(a, i);
+    CHECK(unbroken(a, 4199) && auditFiles(dir).second <= limits.bytes && auditFiles(dir).first <= 5);
+  }
+  {
+    // A file that cannot be renamed: entries stay in memory, the log does not
+    // grow past its share, and writing resumes once the way is clear.
+    for (int i = 1; i <= 6; ++i) fs::remove(log + "." + std::to_string(i));
+    fs::create_directories(log + ".1/in-the-way");
+    AuditLog a(log, limits);
+    int next = 4200;
+    for (int held = 0; held < 3 && next < 5000; ++next) {
+      const auto before = fs::file_size(log);
+      write(a, next);
+      if (fs::file_size(log) == before) ++held;
+    }
+    CHECK(next < 5000 && unbroken(a, next - 1) && fs::file_size(log) <= limits.bytes / limits.files);
+    fs::remove_all(log + ".1");
+    write(a, next);
+    CHECK(fs::is_regular_file(log + ".1") && unbroken(a, next));
+    AuditLog again(log, limits);
+    CHECK(again.recent(1)[0]["detail"]["n"] == next);
+  }
+  CHECK_THROWS(AuditLog(log, AuditLimits{100000, 1}));
+  CHECK_THROWS(AuditLog(log, AuditLimits{10000, 5}));
+
+  // In memory there is a limit too, and the count says what is kept.
+  AuditLog mem("");
+  for (int i = 0; i < int(AuditLog::kKept) + 10; ++i) write(mem, i);
+  CHECK(mem.total() == AuditLog::kKept && unbroken(mem, int(AuditLog::kKept) + 9) && !mem.retained().contains("max_bytes"));
+  fs::remove_all(dir);
+}
+
 void testVerify() {
   const std::string root = tempDir("verify"), dir = root + "/v";
   Config cfg;
@@ -3032,6 +3159,7 @@ int main(int argc, char** argv) {
     {"API keys: hashing, matching and persistence", testKeyStore},
     {"keys and roles enforced over HTTP", testAccess},
     {"audit trail survives restarts and torn writes", testAudit},
+    {"audit trail stays under its size limit", testAuditRotation},
     {"integrity check walks the graph and finds damaged files", testVerify},
     {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
     {"server status, request counts and the slow query log", testStatusAndSlowQueries},
