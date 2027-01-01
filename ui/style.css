@@ -49,7 +49,7 @@ h1, h2, h3, p { margin: 0; }
 .pill.vec { color: var(--vec); background: var(--vec-soft); } .pill.kw { color: var(--kw); background: var(--kw-soft); }
 #view { padding: 24px 28px 60px; outline: none; max-width: 1500px; }
 .banner { margin: 16px 28px 0; padding: 11px 14px; border-radius: 12px; border: 1px solid var(--line-2); background: var(--panel); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.banner.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.banner .spin { flex: none; } .banner .spin + span { flex: 1; min-width: 0; } .banner.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
 .progress { flex: 1; min-width: 120px; height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; }
 .progress i { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width .4s; }
 
