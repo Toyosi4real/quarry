@@ -2738,6 +2738,25 @@ void testWrongMethod() {
   CHECK(cli.Get("/api/collections/j/docs/none")->status == 404);   // the path is right, the document is not there
 }
 
+void testConsoleCaching() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  std::vector<std::string> tags;
+  for (const char* path : {"/", "/app.js", "/style.css"}) {
+    auto r = cli.Get(path);
+    CHECK(r && r->status == 200 && r->has_header("ETag"));
+    const std::string tag = r->get_header_value("ETag");
+    tags.push_back(tag);
+    r = cli.Get(path, httplib::Headers{{"If-None-Match", "W/" + tag}});
+    CHECK(r && r->status == 304 && r->body.empty() && r->get_header_value("ETag") == tag);
+    r = cli.Get(path, httplib::Headers{{"If-None-Match", "\"older\""}});
+    CHECK(r && r->status == 200 && !r->body.empty());
+  }
+  CHECK(tags[0] != tags[1] && tags[1] != tags[2]);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2805,6 +2824,7 @@ int main(int argc, char** argv) {
     {"misspelt parameters in the address are refused", testUnknownParameters},
     {"a name no collection can have is answered as a missing collection", testImpossibleNames},
     {"a path called with the wrong method says which it takes", testWrongMethod},
+    {"the console is not sent again to a browser that has it", testConsoleCaching},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

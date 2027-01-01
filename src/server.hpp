@@ -284,10 +284,15 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return s == "true";
   };
 
+  // A browser keeps these and asks each time whether its copy is still good.
   auto asset = [](Asset (*get)(), const char* type) {
-    return [get, type](const Request&, Response& res) {
+    const Asset file = get();
+    const std::string tag = "\"" + sha256Hex(std::string_view(reinterpret_cast<const char*>(file.data), file.size)).substr(0, 16) + "\"";
+    return [get, type, tag](const Request& req, Response& res) {
       Asset a = get();
       res.set_header("Cache-Control", "no-cache");
+      res.set_header("ETag", tag);
+      if (req.get_header_value("If-None-Match").find(tag) != std::string::npos) { res.status = 304; return; }
       res.set_content(reinterpret_cast<const char*>(a.data), a.size, type);
     };
   };
