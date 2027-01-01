@@ -264,7 +264,7 @@ function viewSearch() {
       h('div', { class: 'map-wrap' }, h('canvas', { id: 'map', role: 'img', 'aria-label': 'Scatter plot of sampled document vectors with the query and results marked' })),
       groups.length ? h('div', { class: 'legend' }, h('span', { class: 'muted small', style: 'align-self:center;margin-right:4px' }, `Highlight ${label(state.map.group_field)}`),
         groups.map((g, i) => h('button', { type: 'button', class: `chip${state.group === i ? ' on' : ''}`, 'aria-pressed': String(state.group === i), onclick: () => { state.group = state.group === i ? -1 : i; render(); } }, g))) : null,
-      h('p', { class: 'caption muted small' }, 'Each dot is a document, placed by the two directions in which the vectors differ most. Documents with similar wording sit together. Blue rings are the current results; the amber diamond is your query.')));
+      h('p', { class: 'caption muted small' }, `Each dot is a document, placed by the two directions in which the vectors differ most. Documents with ${(currentStats() || {}).embedder === 'hash' ? 'similar wording' : 'similar vectors'} sit together. Blue rings are the current results; the amber diamond is your query.`)));
   queueMicrotask(() => { paintResults(); wireMap(); });
   return h('div', { class: 'search-grid' }, left, side);
 }
@@ -584,7 +584,7 @@ function collectionCard(c) {
   const del = confirmButton('Delete', 'Click again to delete for good', () => run(() => api(`/api/collections/${c.name}`, { method: 'DELETE' }).then(() => '')));
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', {}, c.name), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' },
-      h('span', { class: 'pill plain' }, `${c.dim} dimensions`), h('span', { class: 'pill plain' }, c.metric), h('span', { class: 'pill plain' }, c.embedder === 'hash' ? 'built-in embedder' : 'client vectors'), c.quantisation === 'int8' ? h('span', { class: 'pill plain' }, '8-bit vectors') : null, h('span', { class: 'pill plain' }, c.persistent ? 'on disk' : 'in memory'))),
+      h('span', { class: 'pill plain' }, `${c.dim} dimensions`), h('span', { class: 'pill plain' }, c.metric), h('span', { class: 'pill plain' }, c.embedder === 'hash' ? 'built-in embedder' : c.embedder === 'http' ? `model ${clip(c.model, 40)}` : 'client vectors'), c.quantisation === 'int8' ? h('span', { class: 'pill plain' }, '8-bit vectors') : null, h('span', { class: 'pill plain' }, c.persistent ? 'on disk' : 'in memory'))),
     h('div', { class: 'kpis' },
       [[int(c.count), 'documents'], [int(c.deleted), 'deleted, not yet compacted'], [bytes(total), 'in memory'], [c.persistent ? bytes(c.log_bytes) : 'none', 'log on disk'], [c.avg_degree.toFixed(1), 'links per document'], [String(c.max_level + 1), 'graph layers']]
         .map(([v, l]) => h('div', { class: 'kpi' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l)))),
@@ -596,6 +596,7 @@ function collectionCard(c) {
           h('tbody', {}, c.levels.length ? c.levels.slice().reverse().map((l) => h('tr', {}, h('td', {}, l.level === 0 ? '0\u00a0(base)' : String(l.level)), h('td', { class: 'num mono' }, int(l.nodes)))) : h('tr', {}, h('td', { colspan: 2, class: 'muted' }, 'Empty'))))),
       h('div', {}, h('div', { class: 'section-title' }, 'Links per document, base layer'), c.count ? degreeChart(c.degree_hist) : h('p', { class: 'muted' }, 'No documents yet.'),
         h('p', { class: 'muted small', style: 'margin-top:8px' }, `Each document links to up to ${c.m * 2} neighbours in the base layer and ${c.m} in the layers above. Built with ef_construction ${c.ef_construction}.`),
+        c.embedding ? h('p', { class: 'muted small' }, `Texts become vectors at ${c.endpoint}. Since the server started, ${int(c.embedding.texts_sent)} were sent in ${int(c.embedding.calls)} ${c.embedding.calls === 1 ? 'call' : 'calls'} and ${int(c.embedding.from_cache)} came from the cache.`) : null,
         c.repeated_vectors ? h('p', { class: 'muted small' }, `${int(c.repeated_vectors)} ${c.repeated_vectors === 1 ? 'entry has' : 'entries have'} exactly the same vector as an earlier one. They are kept beside it rather than linked, and are not counted above.`) : null,
         c.recovered_from_snapshot ? h('p', { class: 'muted small' }, 'On the last start the graph was restored from its snapshot instead of being rebuilt.') : null,
         c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
@@ -609,25 +610,31 @@ function viewCollections() {
   const err = h('div', { class: 'error', style: 'margin-top:10px' });
   const f = { name: h('input', { type: 'text', id: 'c-name', placeholder: 'articles', autocomplete: 'off' }), dim: h('input', { type: 'number', id: 'c-dim', value: 384, min: 2, max: 4096 }),
     metric: h('select', { id: 'c-metric' }, ['cosine', 'dot', 'l2'].map((m) => h('option', { value: m }, m))),
-    embedder: h('select', { id: 'c-emb' }, h('option', { value: 'hash' }, 'Built-in (text in, no model)'), h('option', { value: 'none' }, 'None (I send vectors)')),
+    embedder: h('select', { id: 'c-emb' }, h('option', { value: 'hash' }, 'Built-in (text in, no model)'), h('option', { value: 'http' }, 'A model at an address'), h('option', { value: 'none' }, 'None (I send vectors)')),
+    endpoint: h('input', { type: 'text', id: 'c-endpoint', placeholder: 'http://127.0.0.1:11434/v1/embeddings', autocomplete: 'off', spellcheck: 'false' }), model: h('input', { type: 'text', id: 'c-model', placeholder: 'the name it goes by there', autocomplete: 'off', spellcheck: 'false' }),
     quantisation: h('select', { id: 'c-quant' }, h('option', { value: 'none' }, 'Full precision'), h('option', { value: 'int8' }, '8-bit, about ¼ the memory')),
     m: h('input', { type: 'number', id: 'c-m', value: 16, min: 4, max: 64 }), efc: h('input', { type: 'number', id: 'c-efc', value: 200, min: 8, max: 1000 }) };
   const create = async () => {
     err.textContent = '';
     try {
-      await api('/api/collections', { body: { name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value, quantisation: f.quantisation.value, m: Number(f.m.value), ef_construction: Number(f.efc.value) } });
+      const model = f.embedder.value === 'http' ? { endpoint: f.endpoint.value.trim(), model: f.model.value.trim() } : {};
+      await api('/api/collections', { body: { ...model, name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value, quantisation: f.quantisation.value, m: Number(f.m.value), ef_construction: Number(f.efc.value) } });
       state.current = f.name.value.trim(); localStorage.setItem('quarry-collection', state.current);
       await refresh(true);
     } catch (e) { err.textContent = e.message; }
   };
-  for (const el of [f.name, f.dim, f.m, f.efc]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
+  for (const el of [f.name, f.dim, f.endpoint, f.model, f.m, f.efc]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
   const field = (lab, el) => h('div', { class: 'f' }, h('label', { for: el.id }, lab), el);
+  // Asked for only when a model is to be called.
+  const remote = h('div', { class: 'form', style: 'grid-column:1/-1;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))' }, field('Endpoint (OpenAI embeddings format)', f.endpoint), field('Model', f.model));
+  const showRemote = () => { remote.style.display = f.embedder.value === 'http' ? '' : 'none'; };
+  f.embedder.addEventListener('change', showRemote); showRemote();
   return h('div', { style: 'display:grid;gap:20px' },
     state.collections.length ? h('div', { class: 'grid-2' }, state.collections.map(collectionCard)) : h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one below, then add documents through the API.'),
     h('section', { class: 'card', style: 'max-width:900px' }, h('div', { class: 'card-head' }, h('h2', {}, 'New collection')),
-      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Vectors in memory', f.quantisation), field('Links (m)', f.m), field('Build effort', f.efc),
+      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Vectors in memory', f.quantisation), field('Links (m)', f.m), field('Build effort', f.efc), remote,
         h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', type: 'button', onclick: create }, 'Create'))), err,
-        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. With 8-bit vectors the full ones stay on disk and decide the final order, so results are almost the same. None of these can be changed afterwards.'))));
+        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. With a model, they are the length of the vectors it gives. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. With 8-bit vectors the full ones stay on disk and decide the final order, so results are almost the same. None of these can be changed afterwards.'))));
 }
 
 // ---------- benchmark view ----------
@@ -696,7 +703,7 @@ function viewApi() {
   const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && codeBlock(code)));
   return h('div', { class: 'api' },
     h('p', { class: 'lead' }, 'Everything the console does goes through this HTTP API. Requests and responses are JSON.'),
-    block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document. "quantisation": "int8" keeps the vectors in memory as 8-bit codes, in about a quarter of the space, and the full ones on disk.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
+    block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "http" asks the model at "endpoint" for them, by the name in "model"; "none" means you send a vector with every document. "quantisation": "int8" keeps the vectors in memory as 8-bit codes, in about a quarter of the space, and the full ones on disk.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
     block('POST', '/api/collections/{name}/docs', 'Add or replace up to 10,000 documents. A document has an id, and text, a vector, or both. The batch is checked first: one bad document rejects all of it. A document sent again unchanged is left alone.', `curl -s ${o}/api/collections/${name}/docs${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"docs":[{"id":"a1","text":"Refund policy for annual plans","meta":{"team":"billing","year":2026}}]}'`),
     block('POST', '/api/collections/{name}/search', 'Search by text, by vector, or both, or with "like": the id of a stored document to find others near it. "mode" is hybrid, vector, keyword or auto. Filters accept a value, or lt, lte, gt, gte, ne, in, nin and exists; "$or" takes a list of filters of which one must hold. "offset" pages through the results. "fields" picks what each hit carries: any of text, meta and vector. With "explain": true every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, and the two parts that add up to its score.', `curl -s ${o}/api/collections/${name}/search${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"refund annual plan","k":5,"mode":"hybrid","explain":true,"filter":{"team":"billing","year":{"gte":2025}}}'`),
     block('GET', '/api/collections/{name}/docs/{id}', 'Fetch one document. Add ?vector=true to get its vector too.', `curl -s ${o}/api/collections/${name}/docs/a1${auth}`),
