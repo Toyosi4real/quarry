@@ -218,11 +218,11 @@ On an Apple M4, one core, release build.
 
 | Effort (`ef`) | Accuracy (recall@10) | Median query | Queries a second |
 |---:|---:|---:|---:|
-| 8 | 96.7% | 7 µs | 145,000 |
-| 16 | 99.2% | 9 µs | 111,000 |
-| 32 | 99.95% | 14 µs | 68,600 |
-| 64 | 100% | 24 µs | 40,400 |
-| 128 | 100% | 51 µs | 19,300 |
+| 8 | 96.7% | 6 µs | 151,000 |
+| 16 | 99.2% | 8 µs | 115,000 |
+| 32 | 99.95% | 14 µs | 71,000 |
+| 64 | 100% | 24 µs | 41,500 |
+| 128 | 100% | 50 µs | 19,800 |
 
 On the 12,000-product sample catalogue (256 dimensions), `ef` 16 finds 99.9% of true neighbours in 11 µs against 182 µs for an exact scan. A full hybrid search through the HTTP API, with filters, takes about 0.5 to 1.5 ms.
 
