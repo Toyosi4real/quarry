@@ -146,6 +146,8 @@ function rememberSearch(collection) {
   if (q.text.trim()) p.set('q', q.text.trim());
   if (q.mode !== 'hybrid') p.set('mode', q.mode);
   if (q.k !== 10) p.set('k', q.k);
+  if (q.alpha !== 0.5 && q.mode === 'hybrid' && !q.like) p.set('alpha', q.alpha);
+  if (q.ef !== 64) p.set('ef', q.ef);
   if (q.like) p.set('like', q.like.id);
   if (Object.keys(filter).length) p.set('filter', JSON.stringify(filter));
   history.replaceState(null, '', `#/search?${p}`);
@@ -156,6 +158,8 @@ function recallSearch(params) {
   if (params.get('q')) q.text = params.get('q');
   if (['hybrid', 'vector', 'keyword'].includes(params.get('mode'))) q.mode = params.get('mode');
   if (['5', '10', '20', '50'].includes(params.get('k'))) q.k = +params.get('k');
+  const number = (name, lo, hi) => { const v = parseFloat(params.get(name)); return v >= lo && v <= hi ? v : null; };
+  q.alpha = number('alpha', 0, 1) ?? q.alpha; q.ef = number('ef', 8, 512) ?? q.ef;
   if (params.get('like')) q.like = { id: params.get('like'), text: '' };
   let filter = null;
   try { filter = JSON.parse(params.get('filter')); } catch (e) { /* a damaged link: search without it */ }
@@ -971,7 +975,7 @@ $('#theme').addEventListener('click', () => {
 addEventListener('hashchange', async () => {
   const params = hashParams();
   if (route() === 'search' && (params.get('q') || params.get('like'))) {   // a link followed, or typed into this tab
-    Object.assign(state.q, { text: '', mode: 'hybrid', k: 10, filters: {}, like: null });
+    Object.assign(state.q, { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {}, like: null });
     if (params.get('in') && params.get('in') !== state.current) { state.current = params.get('in'); await loadCollections().catch(() => {}); await loadFacetsAndMap(true).catch(() => {}); }
     recallSearch(params); scheduleSearch(0);
   } else if (route() === 'search' && state.result) rememberSearch(state.current);
