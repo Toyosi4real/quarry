@@ -2522,6 +2522,19 @@ void testMapFollowsReplacements() {
   CHECK(width() > 95);
 }
 
+void testLongLists() {
+  Config cfg;
+  cfg.name = "l"; cfg.dim = 16;
+  Collection c(cfg, "");
+  json tags = json::array();
+  for (int i = 0; i < 60000; ++i) tags.push_back("tag-" + std::to_string(i));
+  c.upsert(json::array({{{"id", "a"}, {"text", "one"}, {"meta", {{"tags", tags}}}}}));
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(c.facets()["tags"]["more"] == true);
+  // Comparing each value with all before it took close to a minute.
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2578,6 +2591,7 @@ int main(int argc, char** argv) {
     {"pages of results fit together", testSearchPages},
     {"documents like a stored one", testSearchLike},
     {"the map is redrawn when documents are replaced", testMapFollowsReplacements},
+    {"a document with a very long list of tags", testLongLists},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

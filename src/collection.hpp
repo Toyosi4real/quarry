@@ -558,6 +558,7 @@ class Collection {
     auto lk = reading();
     struct Field { size_t strings = 0, numbers = 0, bools = 0; double lo = 0, hi = 0; std::unordered_map<std::string, size_t> values; bool overflow = false; };
     std::map<std::string, Field> fields;
+    std::unordered_set<std::string_view> listed;   // values already met in one list
     for (size_t i = 0; i < docs_.size(); ++i) {
       if (!live_[i] || !docs_[i].meta.is_object()) continue;
       for (auto it = docs_[i].meta.begin(); it != docs_[i].meta.end(); ++it) {
@@ -573,8 +574,9 @@ class Collection {
         } else if (v.is_array()) {
           // A list of tags: each one is a value a filter on this field can match.
           // Listed twice, it is still one document.
-          for (auto x = v.begin(); x != v.end(); ++x)
-            if (x->is_string() && std::find(v.begin(), x, *x) == x) text(x->get_ref<const std::string&>());
+          listed.clear();
+          for (const json& x : v)
+            if (x.is_string() && listed.insert(x.get_ref<const std::string&>()).second) text(x.get_ref<const std::string&>());
         } else if (v.is_number()) {
           double x = v.get<double>();
           if (f.numbers == 0) f.lo = f.hi = x; else { f.lo = std::min(f.lo, x); f.hi = std::max(f.hi, x); }
