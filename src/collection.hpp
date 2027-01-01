@@ -203,7 +203,8 @@ class Collection {
     size_t bytes = 0;
     for (size_t i = 0; i < page.size(); ++i) {
       if (i == limit || bytes > (16u << 20)) { out["next"] = std::string(page[i - 1].first); break; }
-      bytes += docs_[page[i].second].text.size() + (withVectors ? size_t(cfg_.dim) * 12 : 0);
+      const Doc& d = docs_[page[i].second];
+      bytes += d.text.size() + d.meta.dump().size() + (withVectors ? size_t(cfg_.dim) * 12 : 0);
       out["docs"].push_back(document(page[i].second, withVectors));
     }
     return out;

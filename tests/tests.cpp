@@ -2611,6 +2611,24 @@ void testSearchDuringBench() {
   CHECK(c.count() == 3001);
 }
 
+void testListLargeMetadata() {
+  Config cfg;
+  cfg.name = "p"; cfg.dim = 16;
+  Collection c(cfg, "");
+  const std::string note(1000000, 'n');
+  json docs = json::array();
+  for (int i = 0; i < 30; ++i) docs.push_back({{"id", "d" + std::to_string(100 + i)}, {"text", "short"}, {"meta", {{"note", note}}}});
+  c.upsert(docs);
+  size_t seen = 0, pages = 0;
+  for (json after = ""; !after.is_null(); ++pages) {
+    const json page = c.list(after.get<std::string>(), 1000, false);
+    CHECK(page["docs"].size() <= 18);   // about 16 MB, where all 30 used to come at once
+    seen += page["docs"].size();
+    after = page["next"];
+  }
+  CHECK(seen == 30 && pages == 2);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2671,6 +2689,7 @@ int main(int argc, char** argv) {
     {"a log that cannot be read is left as it is", testUnreadableLog},
     {"a log that does not fit the settings is refused, not skipped", testSettingsMismatch},
     {"searches go on while a benchmark runs and a write waits for it", testSearchDuringBench},
+    {"pages of documents with large metadata stay within bounds", testListLargeMetadata},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
