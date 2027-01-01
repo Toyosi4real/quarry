@@ -718,11 +718,13 @@ async function adminDo(busy, fn) {
   adm.busy = '';
   await loadAdmin();
 }
-// A button that asks for a second click before doing something that cannot be undone.
+// A button that asks for a second click before doing something that cannot be
+// undone. A double click is one click made by habit, so it does not count as two.
 function confirmButton(text, sure, fn) {
-  let armed = false;
+  let armed = false, since = 0;
   const b = h('button', { type: 'button', class: 'danger', onclick: () => {
-    if (!armed) { armed = true; b.textContent = sure; setTimeout(() => { armed = false; b.textContent = text; }, 4000); return; }
+    if (armed && Date.now() - since < 500) return;
+    if (!armed) { armed = true; since = Date.now(); b.textContent = sure; setTimeout(() => { armed = false; b.textContent = text; }, 4000); return; }
     b.disabled = true; fn();
   } }, text);
   return b;
