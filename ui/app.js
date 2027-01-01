@@ -584,12 +584,13 @@ function collectionCard(c) {
   const del = confirmButton('Delete', 'Click again to delete for good', () => run(() => api(`/api/collections/${c.name}`, { method: 'DELETE' }).then(() => '')));
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', {}, c.name), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' },
-      h('span', { class: 'pill plain' }, `${c.dim} dimensions`), h('span', { class: 'pill plain' }, c.metric), h('span', { class: 'pill plain' }, c.embedder === 'hash' ? 'built-in embedder' : 'client vectors'), h('span', { class: 'pill plain' }, c.persistent ? 'on disk' : 'in memory'))),
+      h('span', { class: 'pill plain' }, `${c.dim} dimensions`), h('span', { class: 'pill plain' }, c.metric), h('span', { class: 'pill plain' }, c.embedder === 'hash' ? 'built-in embedder' : 'client vectors'), c.quantisation === 'int8' ? h('span', { class: 'pill plain' }, '8-bit vectors') : null, h('span', { class: 'pill plain' }, c.persistent ? 'on disk' : 'in memory'))),
     h('div', { class: 'kpis' },
       [[int(c.count), 'documents'], [int(c.deleted), 'deleted, not yet compacted'], [bytes(total), 'in memory'], [c.persistent ? bytes(c.log_bytes) : 'none', 'log on disk'], [c.avg_degree.toFixed(1), 'links per document'], [String(c.max_level + 1), 'graph layers']]
         .map(([v, l]) => h('div', { class: 'kpi' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l)))),
     h('div', { class: 'card-body split' },
       h('div', {}, h('div', { class: 'section-title' }, 'Memory'), h('div', { class: 'mem' }, mem.map(([name, n]) => h('div', { class: 'mem-row' }, name, h('div', { class: 'track' }, h('i', { style: `width:${100 * n / total}%` })), h('span', { class: 'mono' }, bytes(n))))),
+        c.quantisation === 'int8' && c.vector_bytes ? h('p', { class: 'muted small', style: 'margin-top:8px' }, `The vectors would take ${bytes(c.full_vector_bytes)} in full. They are kept in memory as 8-bit codes, and the full ones are read from disk to rank the closest candidates.`) : null,
         h('div', { class: 'section-title', style: 'margin-top:18px' }, 'Graph layers'),
         h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Layer'), h('th', { class: 'num' }, 'Documents whose top layer this is'))),
           h('tbody', {}, c.levels.length ? c.levels.slice().reverse().map((l) => h('tr', {}, h('td', {}, l.level === 0 ? '0\u00a0(base)' : String(l.level)), h('td', { class: 'num mono' }, int(l.nodes)))) : h('tr', {}, h('td', { colspan: 2, class: 'muted' }, 'Empty'))))),
@@ -609,11 +610,12 @@ function viewCollections() {
   const f = { name: h('input', { type: 'text', id: 'c-name', placeholder: 'articles', autocomplete: 'off' }), dim: h('input', { type: 'number', id: 'c-dim', value: 384, min: 2, max: 4096 }),
     metric: h('select', { id: 'c-metric' }, ['cosine', 'dot', 'l2'].map((m) => h('option', { value: m }, m))),
     embedder: h('select', { id: 'c-emb' }, h('option', { value: 'hash' }, 'Built-in (text in, no model)'), h('option', { value: 'none' }, 'None (I send vectors)')),
+    quantisation: h('select', { id: 'c-quant' }, h('option', { value: 'none' }, 'Full precision'), h('option', { value: 'int8' }, '8-bit, about ¼ the memory')),
     m: h('input', { type: 'number', id: 'c-m', value: 16, min: 4, max: 64 }), efc: h('input', { type: 'number', id: 'c-efc', value: 200, min: 8, max: 1000 }) };
   const create = async () => {
     err.textContent = '';
     try {
-      await api('/api/collections', { body: { name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value, m: Number(f.m.value), ef_construction: Number(f.efc.value) } });
+      await api('/api/collections', { body: { name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value, quantisation: f.quantisation.value, m: Number(f.m.value), ef_construction: Number(f.efc.value) } });
       state.current = f.name.value.trim(); localStorage.setItem('quarry-collection', state.current);
       await refresh(true);
     } catch (e) { err.textContent = e.message; }
@@ -623,9 +625,9 @@ function viewCollections() {
   return h('div', { style: 'display:grid;gap:20px' },
     state.collections.length ? h('div', { class: 'grid-2' }, state.collections.map(collectionCard)) : h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one below, then add documents through the API.'),
     h('section', { class: 'card', style: 'max-width:900px' }, h('div', { class: 'card-head' }, h('h2', {}, 'New collection')),
-      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Links (m)', f.m), field('Build effort', f.efc),
+      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Vectors in memory', f.quantisation), field('Links (m)', f.m), field('Build effort', f.efc),
         h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', type: 'button', onclick: create }, 'Create'))), err,
-        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. None of these can be changed afterwards.'))));
+        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. With 8-bit vectors the full ones stay on disk and decide the final order, so results are almost the same. None of these can be changed afterwards.'))));
 }
 
 // ---------- benchmark view ----------
@@ -666,6 +668,7 @@ function viewBench() {
     bench.busy = ''; if (route() === 'benchmark') render();
   };
   const r = bench.results[c.name], busy = bench.busy === c.name, error = bench.errors[c.name];
+  const coded = r && r.quantisation === 'int8', percent = (v) => `${(v * 100).toFixed(2)}%`;
   const best = r && r.runs.find((x) => x.recall >= 0.99);
   return h('div', {},
     h('p', { class: 'lead' }, 'The graph index trades a little accuracy for a lot of speed. This runs real queries against this collection twice: once by comparing against every document (always right, slow), and once through the graph at several effort settings. Accuracy is the share of the true nearest neighbours the graph found.'),
@@ -679,9 +682,10 @@ function viewBench() {
           best ? [`${(r.exact.p50_us / best.p50_us).toFixed(1)}×`, 'faster at 99% accuracy or better'] : [`${(r.runs[r.runs.length - 1].recall * 100).toFixed(1)}%`, 'best accuracy reached'], [`${(Math.max(...r.runs.map((x) => x.recall)) * 100).toFixed(2)}%`, 'highest accuracy']]
           .map(([v, l]) => h('div', { class: 'kpi' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l)))),
         h('div', { class: 'card-body' }, benchChart(r)),
-        h('div', { class: 'card-body', style: 'padding-top:0' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Effort (ef)'), h('th', { class: 'num' }, 'Accuracy'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th percentile'), h('th', { class: 'num' }, 'Queries a second'))),
-          h('tbody', {}, r.runs.map((x) => h('tr', {}, h('td', { class: 'mono' }, x.ef), h('td', { class: 'num mono' }, `${(x.recall * 100).toFixed(2)}%`), h('td', { class: 'num mono' }, micros(x.p50_us)), h('td', { class: 'num mono' }, micros(x.p95_us)), h('td', { class: 'num mono' }, int(x.qps)))),
-            h('tr', {}, h('td', {}, 'Exact scan'), h('td', { class: 'num mono' }, '100.00%'), h('td', { class: 'num mono' }, micros(r.exact.p50_us)), h('td', { class: 'num mono' }, micros(r.exact.p95_us)), h('td', { class: 'num mono' }, int(r.exact.qps))))))]
+        h('div', { class: 'card-body', style: 'padding-top:0' }, h('div', { class: coded ? 'scroll' : '' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Effort (ef)'), h('th', { class: 'num' }, 'Accuracy'), coded && h('th', { class: 'num' }, 'Unquantised'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th percentile'), h('th', { class: 'num' }, 'Queries a second'))),
+          h('tbody', {}, r.runs.map((x) => h('tr', {}, h('td', { class: 'mono' }, x.ef), h('td', { class: 'num mono' }, percent(x.recall)), coded && h('td', { class: 'num mono' }, percent(x.recall_unquantised)), h('td', { class: 'num mono' }, micros(x.p50_us)), h('td', { class: 'num mono' }, micros(x.p95_us)), h('td', { class: 'num mono' }, int(x.qps)))),
+            h('tr', {}, h('td', {}, 'Exact scan'), h('td', { class: 'num mono' }, '100.00%'), coded && h('td', { class: 'num mono' }, '100.00%'), h('td', { class: 'num mono' }, micros(r.exact.p50_us)), h('td', { class: 'num mono' }, micros(r.exact.p95_us)), h('td', { class: 'num mono' }, int(r.exact.qps)))))),
+          coded && h('p', { class: 'muted small', style: 'margin-top:12px' }, `The vectors take ${bytes(r.vector_bytes)} of memory as 8-bit codes instead of ${bytes(r.full_vector_bytes)} in full. “Unquantised” is the accuracy of the same graph searched by the full vectors, which are read from disk for this measurement.`))]
         : h('div', { class: 'empty' }, h('b', {}, busy ? 'Measuring…' : 'No measurement yet'), busy ? 'This takes a few seconds.' : `Run it to see how the graph performs on the ${int(c.count)} documents in ${c.name}.`)));
 }
 
@@ -692,7 +696,7 @@ function viewApi() {
   const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && codeBlock(code)));
   return h('div', { class: 'api' },
     h('p', { class: 'lead' }, 'Everything the console does goes through this HTTP API. Requests and responses are JSON.'),
-    block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
+    block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document. "quantisation": "int8" keeps the vectors in memory as 8-bit codes, in about a quarter of the space, and the full ones on disk.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
     block('POST', '/api/collections/{name}/docs', 'Add or replace up to 10,000 documents. A document has an id, and text, a vector, or both. The batch is checked first: one bad document rejects all of it. A document sent again unchanged is left alone.', `curl -s ${o}/api/collections/${name}/docs${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"docs":[{"id":"a1","text":"Refund policy for annual plans","meta":{"team":"billing","year":2026}}]}'`),
     block('POST', '/api/collections/{name}/search', 'Search by text, by vector, or both, or with "like": the id of a stored document to find others near it. "mode" is hybrid, vector, keyword or auto. Filters accept a value, or lt, lte, gt, gte, ne, in, nin and exists; "$or" takes a list of filters of which one must hold. "offset" pages through the results. "fields" picks what each hit carries: any of text, meta and vector. With "explain": true every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, and the two parts that add up to its score.', `curl -s ${o}/api/collections/${name}/search${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"refund annual plan","k":5,"mode":"hybrid","explain":true,"filter":{"team":"billing","year":{"gte":2025}}}'`),
     block('GET', '/api/collections/{name}/docs/{id}', 'Fetch one document. Add ?vector=true to get its vector too.', `curl -s ${o}/api/collections/${name}/docs/a1${auth}`),

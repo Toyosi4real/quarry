@@ -45,7 +45,10 @@ const char* kHelp =
     "bench options:\n"
     "  --n <count>      vectors to index (default 50000)\n"
     "  --dim <d>        dimensions (default 128)\n"
-    "  --k <k>          neighbours per query (default 10)\n";
+    "  --k <k>          neighbours per query (default 10)\n"
+    "  --quantisation int8\n"
+    "                   measure the same vectors again with 8-bit codes in memory,\n"
+    "                   beside the first figures (writes a temporary folder)\n";
 
 struct Args {
   std::vector<std::string> v;
@@ -223,19 +226,18 @@ int serve(Args& a) {
   return 0;
 }
 
-int bench(Args& a) {
-  size_t n = 50000, dim = 128, k = 10;
-  while (a.more()) {
-    std::string f = a.next();
-    if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
-    else if (f == "--n") n = size_t(a.number(f, 1000, 5000000));
-    else if (f == "--dim") dim = size_t(a.number(f, 2, 4096));
-    else if (f == "--k") k = size_t(a.number(f, 1, 100));
-    else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
-  }
+// A folder for the life of the object.
+struct TemporaryFolder {
+  std::string path = (fs::temp_directory_path() / "quarry-bench-XXXXXX").string();
+  TemporaryFolder() { if (!::mkdtemp(path.data())) throw std::runtime_error("cannot make a temporary folder " + path + ": " + std::strerror(errno)); }
+  ~TemporaryFolder() { std::error_code ec; fs::remove_all(path, ec); }
+};
+
+// Indexes `n` generated vectors, the same ones each time, and measures searches.
+json benchOne(size_t n, size_t dim, size_t k, const std::string& quantisation, const std::string& dir) {
   Config cfg;
-  cfg.name = "bench"; cfg.dim = uint32_t(dim); cfg.embedder = "none";
-  Collection c(cfg, "");
+  cfg.name = "bench"; cfg.dim = uint32_t(dim); cfg.embedder = "none"; cfg.quantisation = quantisation;
+  Collection c(cfg, dir);
   // Clustered data: uniform random vectors in high dimensions are all nearly
   // equidistant, which says little about real embeddings.
   std::mt19937_64 rng(42);
@@ -257,11 +259,48 @@ int bench(Args& a) {
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("indexed %zu vectors of %zu dimensions in %.1f s (%.0f per second)\n", n, dim, secs, double(n) / secs);
   json r = c.bench({{"queries", 1000}, {"k", k}});
-  std::printf("exact scan:  p50 %.0f us, p95 %.0f us\n\n", r["exact"]["p50_us"].get<double>(), r["exact"]["p95_us"].get<double>());
-  std::printf("%6s  %9s  %9s  %9s  %9s\n", "ef", "recall", "p50 us", "p95 us", "per sec");
-  for (auto& run : r["runs"])
-    std::printf("%6d  %9.4f  %9.0f  %9.0f  %9.0f\n", run["ef"].get<int>(), run["recall"].get<double>(),
-                run["p50_us"].get<double>(), run["p95_us"].get<double>(), run["qps"].get<double>());
+  std::printf("exact scan:  p50 %.0f us, p95 %.0f us\n", r["exact"]["p50_us"].get<double>(), r["exact"]["p95_us"].get<double>());
+  return r;
+}
+
+int bench(Args& a) {
+  size_t n = 50000, dim = 128, k = 10;
+  std::string quantisation = "none";
+  while (a.more()) {
+    std::string f = a.next();
+    if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
+    else if (f == "--n") n = size_t(a.number(f, 1000, 5000000));
+    else if (f == "--dim") dim = size_t(a.number(f, 2, 4096));
+    else if (f == "--k") k = size_t(a.number(f, 1, 100));
+    else if (f == "--quantisation") {
+      quantisation = a.value(f);
+      if (quantisation != "none" && quantisation != "int8") { std::fprintf(stderr, "quarry: --quantisation must be none or int8, got '%s'\n", quantisation.c_str()); return 2; }
+    }
+    else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
+  }
+  try {
+    const json plain = benchOne(n, dim, k, "none", "");
+    std::printf("\n%6s  %9s  %9s  %9s  %9s\n", "ef", "recall", "p50 us", "p95 us", "per sec");
+    for (auto& run : plain["runs"])
+      std::printf("%6d  %9.4f  %9.0f  %9.0f  %9.0f\n", run["ef"].get<int>(), run["recall"].get<double>(),
+                  run["p50_us"].get<double>(), run["p95_us"].get<double>(), run["qps"].get<double>());
+    if (quantisation == "none") return 0;
+
+    std::printf("\nthe same with %s codes in memory and full vectors on disk\n", quantisation.c_str());
+    const TemporaryFolder folder;
+    const json coded = benchOne(n, dim, k, quantisation, folder.path);
+    const double before = double(plain["vector_bytes"].get<uint64_t>()) / double(n), after = double(coded["vector_bytes"].get<uint64_t>()) / double(n);
+    std::printf("memory for vectors:  %.0f bytes each instead of %.0f (%.2f times less)\n", after, before, before / after);
+    std::printf("\n%6s  %9s  %11s  %9s  %11s\n", "ef", "recall", "unquantised", "p50 us", "unquantised");
+    for (size_t i = 0; i < coded["runs"].size(); ++i) {
+      const json &x = coded["runs"][i], &y = plain["runs"][i];
+      std::printf("%6d  %9.4f  %11.4f  %9.0f  %11.0f\n", x["ef"].get<int>(), x["recall"].get<double>(), y["recall"].get<double>(),
+                  x["p50_us"].get<double>(), y["p50_us"].get<double>());
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "quarry: the benchmark failed: %s\n", e.what());
+    return 1;
+  }
   return 0;
 }
 

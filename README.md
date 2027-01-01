@@ -46,7 +46,7 @@ Open http://127.0.0.1:7700. `--demo` loads a generated catalogue of 12,000 produ
 quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
              [--memory] [--key <secret>] [--demo] [--demo-size <n>]
              [--audit-size <megabytes>] [--audit-files <n>]
-quarry bench [--n 50000] [--dim 128] [--k 10]
+quarry bench [--n 50000] [--dim 128] [--k 10] [--quantisation int8]
 ```
 
 `--key` gives the server a read-write key from the start: every API call then needs `Authorization: Bearer <secret>`. Setting `QUARRY_KEY` in the environment does the same and keeps the key out of the list of running programs. More keys, including read-only ones, are made on the Admin page (see [Administration](#administration)). Ctrl-C saves each graph and exits cleanly.
@@ -170,8 +170,8 @@ Vectors are most of the memory a collection takes. With `"quantisation": "int8"`
 
 - **Graph searches** walk by the 8-bit vectors, then put the candidates in order by their full ones, read from disk. Scores are those of the full vectors, to the last digit.
 - **Exact scans** stay exact. How far rounding can put a distance out is known, so a scan of the 8-bit vectors can rule out every document that could not be among the nearest and read only the others in full.
-- **What it costs**: some accuracy at low effort, where few candidates are kept, and a few reads per search. The system usually has those parts of the file in memory; when it does not, a search waits for the disk.
-- The benchmark of such a collection, in the API, gives the accuracy of the same graph walked by full vectors beside its own.
+- **What it costs**: some accuracy at low effort, where few candidates are kept (see [Measured](#measured)), and a few reads per search. The system usually has those parts of the file in memory; when it does not, a search waits for the disk.
+- The benchmark of such a collection, in the console and the API, gives the accuracy of the same graph walked by full vectors beside its own.
 
 It is set when the collection is created, like the other settings. The full vectors need a file to be in, so a server started with `--memory` refuses it.
 
@@ -245,6 +245,18 @@ On an Apple M4, one core, release build.
 | 128 | 100% | 50 µs | 19,800 |
 
 On the 12,000-product sample catalogue (256 dimensions), `ef` 16 finds 99.9% of true neighbours in 11 µs against 182 µs for an exact scan. A full hybrid search through the HTTP API, with filters, takes about 0.5 to 1.5 ms.
+
+With 8-bit vectors, `quarry bench --n 20000 --dim 128 --quantisation int8` indexes the same vectors twice, in full and quantised, and measures both with the same queries. Vectors take 140 bytes each in memory instead of 512, 3.66 times less. With `--n 5000 --dim 768` they take 780 instead of 3,072, 3.94 times less.
+
+| Effort (`ef`) | Recall@10, 8-bit | Recall@10, full vectors | Median query, 8-bit | Median query, full vectors |
+|---:|---:|---:|---:|---:|
+| 8 | 95.8% | 96.7% | 11 µs | 10 µs |
+| 16 | 99.1% | 99.2% | 16 µs | 12 µs |
+| 32 | 99.95% | 99.95% | 22 µs | 20 µs |
+| 64 | 100% | 100% | 32 µs | 34 µs |
+| 128 | 100% | 100% | 56 µs | 73 µs |
+
+Medians of three runs. The machine was doing other work at the time, so compare the two columns of times with each other and not with the table above. The parts of the log that were read were in the system's memory.
 
 These are small collections that fit in memory on one machine; the numbers say nothing about behaviour at hundreds of millions of vectors.
 
