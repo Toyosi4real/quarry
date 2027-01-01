@@ -140,9 +140,10 @@ int serve(Args& a) {
   std::thread loader;
   if (demoMode) {
     auto existing = db->find("catalogue");
-    if (!existing || existing->count() == 0) {
+    const size_t from = existing ? demo::resumeAt(*existing, demoSize) : 0;
+    if (from < demoSize) {
       demoTarget = demoSize;
-      loader = std::thread([&] {
+      loader = std::thread([&, from] {
         try {
           auto c = db->find("catalogue");
           if (!c) {
@@ -150,7 +151,7 @@ int serve(Args& a) {
             cfg.name = "catalogue"; cfg.dim = 256;
             c = db->create(cfg);
           }
-          for (size_t done = 0; done < demoSize && !stopRequested;) {
+          for (size_t done = from; done < demoSize && !stopRequested;) {
             json batch = json::array();
             for (size_t j = 0; j < 200 && done < demoSize; ++j, ++done) batch.push_back(demo::product(done));
             c->upsert(batch);

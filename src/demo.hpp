@@ -93,4 +93,16 @@ inline json product(uint64_t n) {
                     {"in_stock", rng() % 5 != 0}, {"year", 2022 + int(rng() % 5)}}}};
 }
 
+// Where to go on loading the first `wanted` products into `c`, or `wanted` if
+// there is nothing to do. Loading that was stopped part-way left the first so
+// many, in order. A catalogue with any other gap was changed by its user, whose
+// deletions must not be undone.
+template <class Collection>
+inline size_t resumeAt(const Collection& c, size_t wanted) {
+  const size_t have = c.count();
+  if (have == 0) return 0;
+  if (have >= wanted || !c.get(product(have - 1)["id"]) || c.get(product(have)["id"])) return wanted;
+  return have;
+}
+
 }  // namespace quarry::demo

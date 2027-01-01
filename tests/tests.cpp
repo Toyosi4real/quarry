@@ -2757,6 +2757,20 @@ void testConsoleCaching() {
   CHECK(tags[0] != tags[1] && tags[1] != tags[2]);
 }
 
+void testDemoResumes() {
+  Config cfg;
+  cfg.name = "catalogue"; cfg.dim = 32;
+  Collection c(cfg, "");
+  CHECK(demo::resumeAt(c, 50) == 0);
+  json docs = json::array();
+  for (uint64_t i = 0; i < 30; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  CHECK(demo::resumeAt(c, 50) == 30);
+  CHECK(demo::resumeAt(c, 30) == 30 && demo::resumeAt(c, 20) == 20);   // nothing to do
+  c.remove(demo::product(4)["id"]);
+  CHECK(demo::resumeAt(c, 50) == 50);   // somebody deleted one
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2825,6 +2839,7 @@ int main(int argc, char** argv) {
     {"a name no collection can have is answered as a missing collection", testImpossibleNames},
     {"a path called with the wrong method says which it takes", testWrongMethod},
     {"the console is not sent again to a browser that has it", testConsoleCaching},
+    {"a sample catalogue stopped part-way is finished at the next start", testDemoResumes},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
