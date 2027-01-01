@@ -990,6 +990,15 @@ function focusKeeper() {
     if (typing) now.setSelectionRange(typing[0], typing[1]);
   };
 }
+// On a phone the menus scroll sideways: brings the link of this page into sight.
+function showCurrent() {
+  for (const box of document.querySelectorAll('.rail, .tabs')) {
+    const on = box.querySelector('[aria-current]');
+    if (!on || box.scrollWidth <= box.clientWidth) continue;
+    const b = box.getBoundingClientRect(), a = on.getBoundingClientRect();
+    if (a.left < b.left || a.right > b.right) box.scrollLeft += a.left - b.left - (b.width - a.width) / 2;
+  }
+}
 function render() {
   const giveBack = focusKeeper();
   const r = route(), [title, view] = ROUTES[r];
@@ -998,6 +1007,7 @@ function render() {
   $('#nav').replaceChildren(...Object.entries(ROUTES).map(([key, [name, , paths]]) => h('a', { href: `#/${key}`, class: key === r ? 'on' : '', 'aria-current': key === r ? 'page' : null }, icon(paths), name)));
   $('#view').replaceChildren(state.meta || r === 'api' ? view() : state.refused ? h('div', { class: 'card empty' }, h('b', {}, 'The server did not let this page in'), state.refused) : waiting('Connecting'));
   giveBack();
+  showCurrent();
   $('#theme').textContent = document.documentElement.dataset.theme === 'dark' ? 'Light mode' : 'Dark mode';
 }
 async function refresh(force) {
