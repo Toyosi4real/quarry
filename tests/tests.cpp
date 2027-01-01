@@ -2845,6 +2845,33 @@ void testBenchRequest() {
   CHECK_THROWS(c.bench({{"k", 50}}));   // needs more documents than neighbours
 }
 
+void testVerifyContents() {
+  const std::string dir = tempDir("contents");
+  Config cfg;
+  cfg.name = "v"; cfg.dim = 32;
+  {
+    Collection c(cfg, dir + "/v");
+    writeFileAtomically(dir + "/v/config.json", cfg.toJson().dump());
+    json docs = sampleDocs();
+    docs.push_back({{"id", "odd"}, {"text", "caf\xc3\xa9 \n"}, {"meta", {{"n", 1e15}, {"x", 0.1}, {"u", 18446744073709551615ULL}, {"list", {1, 2.0, nullptr}}}}});
+    c.upsert(docs);
+    CHECK(c.verify()["status"] == "ok");
+    // The same document in every way but one word, in a record that is itself sound.
+    fs::create_directories(dir + "/other");
+    Collection other(cfg, dir + "/other");
+    docs[2]["text"] = "mechanical keyboard with black switches";
+    other.upsert(docs);
+    fs::copy_file(dir + "/other/docs.log", dir + "/v/docs.log", fs::copy_options::overwrite_existing);
+    const json v = c.verify();
+    CHECK(v["status"] == "fail");
+    bool named = false;
+    for (const json& check : v["checks"]) named = named || check["detail"] == "document 'c' in memory is not the one in the log";
+    CHECK(named);
+  }
+  { Collection c(cfg, dir + "/v"); CHECK(c.verify()["status"] == "ok"); }   // reread from disk, numbers and all
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2918,6 +2945,7 @@ int main(int argc, char** argv) {
     {"a snapshot is deleted in one step", testSnapshotDeletion},
     {"an open local server does not answer to public names", testRebinding},
     {"what a benchmark request may hold", testBenchRequest},
+    {"verification compares the contents of documents, not only their ids", testVerifyContents},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

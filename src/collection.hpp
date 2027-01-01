@@ -108,10 +108,7 @@ class Collection {
     // log cannot be written, nothing changes and the caller gets the error.
     if (logged()) {
       for (const Prepared& p : batch) {
-        Writer w;
-        w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.meta);
-        w.floats(p.vec.data(), p.vec.size());
-        wal_.append(w.buf);
+        wal_.append(documentRecord(p.doc.id, p.doc.text, p.meta, p.vec.data()));
       }
       wal_.sync();
     }
@@ -740,7 +737,7 @@ class Collection {
     // Read the log back from disk: every record must pass its checksum, and
     // replaying them must give exactly the documents held in memory.
     {
-      std::unordered_set<std::string> replayed;
+      std::unordered_map<std::string, uint32_t> replayed;   // id -> checksum of the record
       uint64_t malformed = 0;
       const Wal::Scan s = Wal::scan(walPath(), [&](std::string_view payload, uint64_t) {
         Reader r{payload};
@@ -749,7 +746,7 @@ class Collection {
           std::string id(r.str());
           r.str(); r.str();
           if (!r.ok || !r.raw(size_t(cfg_.dim) * sizeof(float)) || r.pos != payload.size()) { ++malformed; return; }
-          replayed.insert(std::move(id));
+          replayed[std::move(id)] = crc32(payload.data(), payload.size());
         } else if (op == 2) {
           std::string id(r.str());
           if (!r.ok) { ++malformed; return; }
@@ -765,8 +762,12 @@ class Collection {
       else if (s.fileSize != wal_.size()) problem = "the file docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
       else if (malformed) problem = plural(malformed, "record passes its checksum but does", "records pass their checksums but do") + " not describe a document";
       else if (replayed.size() != idmap_.size()) problem = "replaying the log gives " + std::to_string(replayed.size()) + " documents, but " + std::to_string(idmap_.size()) + " are held in memory";
-      else for (const auto& entry : idmap_)
-        if (!replayed.count(entry.first)) { problem = "document '" + entry.first + "' is in memory but not in the log"; break; }
+      else for (const auto& [id, iid] : idmap_) {
+        const auto it = replayed.find(id);
+        if (it == replayed.end()) { problem = "document '" + id + "' is in memory but not in the log"; break; }
+        const std::string record = documentRecord(docs_[iid].id, docs_[iid].text, docs_[iid].meta.dump(), vec(iid));
+        if (crc32(record.data(), record.size()) != it->second) { problem = "document '" + id + "' in memory is not the one in the log"; break; }
+      }
       note("Log file", problem.empty() ? "ok" : "fail", problem.empty()
         ? plural(s.records, "record", "records") + " in " + std::to_string(s.fileSize) + " bytes, every checksum matches, and replaying them gives the " + plural(idmap_.size(), "document", "documents") + " in memory"
         : problem);
@@ -908,10 +909,7 @@ class Collection {
         fresh.open(tmp, [](std::string_view, uint64_t) {});
         size_t written = 0;
         for (const uint32_t i : keep) {
-          Writer w;
-          w.u8(1); w.str(docs_[i].id); w.str(docs_[i].text); w.str(docs_[i].meta.dump());
-          w.floats(vec(i), cfg_.dim);
-          fresh.append(w.buf);
+          fresh.append(documentRecord(docs_[i].id, docs_[i].text, docs_[i].meta.dump(), vec(i)));
           if ((++written & 1023) == 0) fresh.sync();
         }
         fresh.sync();
@@ -1182,6 +1180,14 @@ class Collection {
     --liveCount_;
     ++dead_;
     bm25_.remove(iid, words);
+  }
+
+  // The log record that stores a document.
+  std::string documentRecord(const std::string& id, const std::string& text, const std::string& meta, const float* v) const {
+    Writer w;
+    w.u8(1); w.str(id); w.str(text); w.str(meta);
+    w.floats(v, cfg_.dim);
+    return std::move(w.buf);
   }
 
   // Returns false for a record that does not describe a document of this collection.
