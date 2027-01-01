@@ -33,6 +33,6 @@ jobs:
       - name: Limit address randomisation
         run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Build
-        run: cmake --build build -j 4 --target quarry_tests
+        run: cmake --build build -j 4
       - name: Test
         run: ctest --test-dir build --output-on-failure

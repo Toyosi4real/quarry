@@ -243,6 +243,7 @@ src/
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
 tests/tests.cpp   tests for every layer, including the HTTP API end to end
+tests/cli.cmake   tests for the command line
 ```
 
 On disk, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, the audit log and snapshots live in a `.quarry` folder beside the collections. A server locks its data directory while it runs, so a second one started on the same directory stops with an error instead of damaging the logs.
@@ -259,7 +260,7 @@ To run them with checks for memory errors and undefined behaviour, or for data r
 
 ```bash
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=address,undefined   # or thread
-cmake --build build-asan --target quarry_tests && ctest --test-dir build-asan --output-on-failure
+cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
 They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and the slow query log, and an audit trail that survives a restart and a torn write.
