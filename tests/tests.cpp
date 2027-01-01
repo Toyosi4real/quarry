@@ -2213,7 +2213,7 @@ void testUnreadableCollection() {
   fs::create_directory(dir + "/bad/docs.log");   // cannot be opened as a file, whoever runs the test
   Database db(dir);
   CHECK(db.list().size() == 1 && db.get("good")->count() == 5);
-  CHECK(db.skipped().size() == 1 && db.skipped()[0].first == "bad" && db.skipped()[0].second.find("cannot open log") == 0);
+  CHECK(db.skipped().size() == 1 && db.skipped()[0].first == "bad" && db.skipped()[0].second.find("cannot read log") == 0);
   CHECK_THROWS(db.create(Database::parseConfig({{"name", "bad"}})));
   fs::remove_all(dir);
 }
@@ -2535,6 +2535,27 @@ void testLongLists() {
   CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
 }
 
+void testUnreadableLog() {
+  const std::string dir = tempDir("noread"), path = dir + "/a.log";
+  fs::create_directories(dir);
+  auto ignore = [](std::string_view, uint64_t) {};
+  { Wal w; w.open(path, ignore); w.append("precious"); w.sync(); }
+  if (::geteuid() != 0) {   // the superuser can read everything
+    fs::permissions(path, fs::perms::owner_write);
+    const Wal::Scan s = Wal::scan(path, ignore);
+    CHECK(s.exists && s.error == EACCES);
+    Wal w;
+    CHECK_THROWS(w.open(path, ignore));   // it used to start again from an empty log
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+  }
+  Wal w;
+  std::string seen;
+  CHECK(w.open(path, [&](std::string_view p, uint64_t) { seen = p; }) == 0 && seen == "precious");
+  CHECK(!Wal::scan(dir + "/none.log", ignore).exists && Wal::scan(dir + "/none.log", ignore).error == 0);
+  CHECK(Wal::scan(dir, ignore).error != 0);   // a folder
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2592,6 +2613,7 @@ int main(int argc, char** argv) {
     {"documents like a stored one", testSearchLike},
     {"the map is redrawn when documents are replaced", testMapFollowsReplacements},
     {"a document with a very long list of tags", testLongLists},
+    {"a log that cannot be read is left as it is", testUnreadableLog},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

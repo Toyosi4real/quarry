@@ -749,6 +749,7 @@ class Collection {
       });
       std::string problem;
       if (!s.exists) problem = "the file docs.log is missing";
+      else if (s.error) problem = std::string("the file docs.log cannot be read: ") + std::strerror(s.error);
       else if (s.good != s.fileSize) problem = "the record at byte " + std::to_string(s.good) + " is cut short or fails its checksum; " + std::to_string(s.fileSize - s.good) + " bytes after it cannot be read";
       else if (s.fileSize != wal_.size()) problem = "the file docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
       else if (malformed) problem = plural(malformed, "record passes its checksum but does", "records pass their checksums but do") + " not describe a document";

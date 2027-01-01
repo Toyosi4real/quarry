@@ -142,13 +142,16 @@ class Wal {
 
   // What reading a log file found: how many whole records, how many bytes
   // they cover, and how long the file is.
-  struct Scan { bool exists = false; uint64_t good = 0, fileSize = 0, records = 0; };
+  // `error` is the system's reason when the file is there but cannot be read:
+  // then nothing is known about what it holds.
+  struct Scan { bool exists = false; int error = 0; uint64_t good = 0, fileSize = 0, records = 0; };
 
   // Reads a log without changing it, passing every whole record to
   // `onRecord(payload, offsetAfterRecord)` and stopping at the first that is
   // cut short or fails its checksum.
   static Scan scan(const std::string& path, const std::function<void(std::string_view, uint64_t)>& onRecord) {
     Scan s;
+    errno = 0;
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
       s.exists = true;
       std::string payload;
@@ -163,9 +166,13 @@ class Wal {
         ++s.records;
         onRecord(payload, s.good);
       }
+      if (std::ferror(f)) s.error = errno ? errno : EIO;
       std::fseek(f, 0, SEEK_END);
       s.fileSize = uint64_t(std::ftell(f));
       std::fclose(f);
+    } else if (errno != ENOENT) {
+      s.exists = true;
+      s.error = errno;
     }
     return s;
   }
@@ -177,6 +184,9 @@ class Wal {
     close();
     path_ = path;
     const Scan found = scan(path, onRecord);
+    // A disk that fails to read is not a write cut short: cutting the file
+    // there would throw away documents that may still be readable later.
+    if (found.error) throw std::runtime_error("cannot read log " + path + ": " + std::strerror(found.error));
     const uint64_t good = found.good, fileSize = found.fileSize;
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT, 0644);
     if (fd_ < 0) throw std::runtime_error("cannot open log " + path + ": " + std::strerror(errno));
