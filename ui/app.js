@@ -42,7 +42,7 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await res.json(); } catch (e) { /* not JSON */ }
   if (res.status === 401) { showKeyPrompt(); throw new Error('This server needs a key.'); }
-  if (res.status === 403) throw new Error('The key this console is signed in with is read-only, so it cannot do that. Sign in with a read-write key on the Admin page.');
+  if (res.status === 403 && state.meta && state.meta.role === 'read') throw new Error('The key this console is signed in with is read-only, so it cannot do that. Sign in with a read-write key on the Admin page.');
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
   return data;
 }
