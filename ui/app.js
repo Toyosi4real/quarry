@@ -128,11 +128,14 @@ function filterJson() {
   }
   return out;
 }
+// A collection of the caller's own vectors has nothing to turn typed text into
+// one, so its text can only be searched by keyword.
+const wordsOnly = () => { const c = currentStats(); return !!c && c.embedder === 'none'; };
 function requestBody() {
-  const q = state.q;
-  const body = q.like ? { like: q.like.id, k: q.k, explain: true } : { text: q.text.trim(), mode: q.mode, k: q.k, explain: true };
-  if (q.like || q.mode !== 'keyword') body.ef = q.ef;
-  if (!q.like && q.mode === 'hybrid') body.alpha = q.alpha;
+  const q = state.q, mode = wordsOnly() ? 'keyword' : q.mode;
+  const body = q.like ? { like: q.like.id, k: q.k, explain: true } : { text: q.text.trim(), mode, k: q.k, explain: true };
+  if (q.like || mode !== 'keyword') body.ef = q.ef;
+  if (!q.like && mode === 'hybrid') body.alpha = q.alpha;
   const f = filterJson();
   if (Object.keys(f).length) body.filter = f;
   return body;
@@ -200,9 +203,9 @@ function viewSearch() {
   const q = state.q;
   const input = h('input', { type: 'text', id: 'q', value: q.text, placeholder: `Search ${int(c.count)} documents in ${c.name}`, 'aria-label': 'Search text', autocomplete: 'off', spellcheck: 'false',
     oninput: (e) => { q.text = e.target.value; if (q.like) { q.like = null; render(); } scheduleSearch(); }, onkeydown: (e) => { if (e.key === 'Enter') scheduleSearch(0); } });
-  const lit = q.like ? '' : q.mode;
+  const lit = q.like ? '' : wordsOnly() ? 'keyword' : q.mode;
   const modes = [['hybrid', 'Hybrid'], ['vector', 'Vector'], ['keyword', 'Keyword']];
-  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Search mode' }, modes.map(([m, name]) => h('button', { type: 'button', class: lit === m ? 'on' : '', 'aria-pressed': String(lit === m),
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Search mode' }, modes.map(([m, name]) => h('button', { type: 'button', class: lit === m ? 'on' : '', 'aria-pressed': String(lit === m), disabled: wordsOnly() && m !== 'keyword',
     onclick: () => { q.mode = m; q.like = null; render(); scheduleSearch(0); } }, name)));
   const slider = (name, min, max, step, value, show, set, title) => {
     const out = h('output', { class: 'mono' }, show(value));
@@ -236,6 +239,7 @@ function viewSearch() {
       q.like && h('div', { class: 'liked', role: 'status' }, icon(LIKE_ICON), h('span', {}, 'Documents like ', h('b', { class: 'mono' }, q.like.id), q.like.text && h('span', { class: 'muted' }, ` ${q.like.text}`)),
         h('button', { type: 'button', class: 'link', onclick: () => { q.like = null; render(); scheduleSearch(0); $('#q').focus(); } }, q.text.trim() ? 'Back to the search' : 'Clear')),
       controls, examples,
+      wordsOnly() && !q.like && h('p', { class: 'muted small' }, 'The vectors in this collection came with the documents, so text typed here is matched by keyword. “More like this” on a result searches by vector.'),
       filterEls.length ? h('div', { class: 'filters' }, filterEls, h('div', { class: 'f', id: 'clear-filters', hidden: true }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
     h('div', { id: 'status', class: 'status', role: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
 
