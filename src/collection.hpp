@@ -106,7 +106,7 @@ class Collection {
     if (unchanged) *unchanged = sent - batch.size();
     // The batch reaches the disk before any of it becomes searchable: if the
     // log cannot be written, nothing changes and the caller gets the error.
-    if (wal_.isOpen()) {
+    if (logged()) {
       for (const Prepared& p : batch) {
         Writer w;
         w.u8(1); w.str(p.doc.id); w.str(p.doc.text); w.str(p.meta);
@@ -127,7 +127,7 @@ class Collection {
     std::lock_guard writer(writeMu_);
     refuseIfClosed();
     if (!idmap_.count(id)) return false;
-    if (wal_.isOpen()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
+    if (logged()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
     auto lk = changing();
     removeDoc(id);
     ++version_;
@@ -155,7 +155,7 @@ class Collection {
     } else {
       for (size_t i = 0; i < docs_.size(); ++i) if (live_[i] && f.matches(docs_[i].meta)) gone.push_back(docs_[i].id);
     }
-    if (wal_.isOpen()) {
+    if (logged()) {
       for (const std::string& id : gone) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); }
       wal_.sync();
     }
@@ -988,6 +988,15 @@ class Collection {
   std::unique_lock<std::shared_mutex> changing() {
     for (int i = 0; i < 1000 && waiting_.load() > 0; ++i) std::this_thread::yield();
     return std::unique_lock(mu_);
+  }
+
+  // Whether writes go to a log. One that should but cannot, because the log
+  // could not be opened again after a compaction, is refused: answering as if
+  // it were saved would lose it at the next start.
+  bool logged() const {
+    if (dir_.empty()) return false;
+    if (!wal_.isOpen()) throw std::runtime_error("the log of '" + cfg_.name + "' is not open, so nothing can be saved; restart the server");
+    return true;
   }
 
   void refuseIfClosed() const {

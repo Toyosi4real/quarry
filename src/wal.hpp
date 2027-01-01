@@ -294,7 +294,10 @@ class Wal {
   [[noreturn]] void rollback(const char* what) {
     const int err = errno;
     pending_.clear();
-    if (::ftruncate(fd_, off_t(size_)) == 0) ::lseek(fd_, off_t(size_), SEEK_SET);
+    // Even when the file cannot be cut, the next write must start where the
+    // last whole record ended: after a broken one it would never be read.
+    if (::ftruncate(fd_, off_t(size_)) != 0) std::fprintf(stderr, "quarry: cannot cut %s back after a failed write: %s\n", path_.c_str(), std::strerror(errno));
+    ::lseek(fd_, off_t(size_), SEEK_SET);
     throw std::runtime_error(what + std::string(std::strerror(err)));
   }
 
