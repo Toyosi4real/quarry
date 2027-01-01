@@ -2828,6 +2828,23 @@ void testRebinding() {
   CHECK(status(server.port, "search.example.com") == 200);
 }
 
+void testBenchRequest() {
+  Config cfg;
+  cfg.name = "b"; cfg.dim = 16;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 50; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  CHECK(c.bench(json::object())["runs"].size() == 6);
+  CHECK(c.bench({{"queries", nullptr}, {"k", nullptr}, {"efs", nullptr}})["runs"].size() == 6);
+  CHECK(c.bench({{"queries", 10}, {"efs", {20, 40}}})["runs"][1]["ef"] == 40);
+  CHECK_THROWS(c.bench(json::array()));
+  CHECK_THROWS(c.bench(json(nullptr)));
+  CHECK_THROWS(c.bench({{"efs", json::array()}}));
+  CHECK_THROWS(c.bench({{"efs", {1.5}}}));
+  CHECK_THROWS(c.bench({{"k", 50}}));   // needs more documents than neighbours
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2900,6 +2917,7 @@ int main(int argc, char** argv) {
     {"long texts are cut between characters", testClip},
     {"a snapshot is deleted in one step", testSnapshotDeletion},
     {"an open local server does not answer to public names", testRebinding},
+    {"what a benchmark request may hold", testBenchRequest},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

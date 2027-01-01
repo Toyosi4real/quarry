@@ -488,11 +488,12 @@ class Collection {
 
   // Measures the graph against an exact scan on this collection's own data.
   json bench(const json& req) const {
-    if (req.is_object()) refuseUnknown(req, "a benchmark", {"queries", "k", "efs"});
+    if (!req.is_object()) throw std::invalid_argument("a benchmark request must be an object");
+    refuseUnknown(req, "a benchmark", {"queries", "k", "efs"});
     size_t queries = size_t(std::clamp<long long>(intField(req, "queries", 200), 10, 2000));
     size_t k = size_t(std::clamp<long long>(intField(req, "k", 10), 1, 100));
     std::vector<size_t> efs = {8, 16, 32, 64, 128, 256};
-    if (req.is_object() && req.contains("efs")) {
+    if (req.contains("efs") && !req["efs"].is_null()) {
       if (!req["efs"].is_array() || req["efs"].empty() || req["efs"].size() > 12) throw std::invalid_argument("'efs' must be a list of 1 to 12 numbers");
       efs.clear();
       for (const json& e : req["efs"]) {
