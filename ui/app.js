@@ -947,14 +947,31 @@ const ROUTES = {
 const route = () => { const r = location.hash.replace(/^#\//, '').split('?')[0]; return ROUTES[r] ? r : 'search'; };
 // Links can carry a search, as rememberSearch() writes it, and #/benchmark?run=1 starts a run.
 const hashParams = () => new URLSearchParams(location.hash.split('?')[1] || '');
+// Finds the control that has the focus again once the page has been redrawn:
+// the one with the same id, link or label, and when several share it (a button
+// on every card), the same one of them. Without this each redraw would send
+// people who use the keyboard back to the top of the page.
+function focusKeeper() {
+  const el = document.activeElement, root = el && ['#nav', '#view'].find((at) => $(at) !== el && $(at).contains(el));
+  if (!root) return () => {};
+  const mark = (x) => x.id ? `#${x.id}` : `${x.tagName} ${x.getAttribute('href') || x.getAttribute('aria-label') || x.textContent}`;
+  const alike = () => [...$(root).querySelectorAll('a, button, input, select, summary')].filter((x) => mark(x) === wanted);
+  const wanted = mark(el), at = alike().indexOf(el), typing = el.tagName === 'INPUT' && el.type === 'text' ? [el.selectionStart, el.selectionEnd] : null;
+  return () => {
+    const now = alike()[at];
+    if (!now || document.activeElement === now) return;
+    now.focus({ preventScroll: true });
+    if (typing) now.setSelectionRange(typing[0], typing[1]);
+  };
+}
 function render() {
+  const giveBack = focusKeeper();
   const r = route(), [title, view] = ROUTES[r];
   $('#title').textContent = title;
   document.title = `${title} · Quarry`;
   $('#nav').replaceChildren(...Object.entries(ROUTES).map(([key, [name, , paths]]) => h('a', { href: `#/${key}`, class: key === r ? 'on' : '', 'aria-current': key === r ? 'page' : null }, icon(paths), name)));
-  const active = document.activeElement, keep = active && active.id === 'q' ? [active.selectionStart, active.selectionEnd] : null;
   $('#view').replaceChildren(state.meta || r === 'api' ? view() : state.refused ? h('div', { class: 'card empty' }, h('b', {}, 'The server did not let this page in'), state.refused) : waiting('Connecting'));
-  if (keep) { const q = $('#q'); if (q) { q.focus(); q.setSelectionRange(keep[0], keep[1]); } }
+  giveBack();
   $('#theme').textContent = document.documentElement.dataset.theme === 'dark' ? 'Light mode' : 'Dark mode';
 }
 async function refresh(force) {
