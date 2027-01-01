@@ -2688,6 +2688,22 @@ void testAdminUnknownFields() {
   fs::remove_all(dir);
 }
 
+void testUnknownParameters() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  db.create(Database::parseConfig({{"name", "j"}, {"dim", 16}}))->upsert(sampleDocs());
+  auto status = [&](const std::string& path) { auto r = cli.Get(path); return r ? r->status : 0; };
+  const std::string c = "/api/collections/j";
+  for (const std::string& good : {c + "/docs?limit=2&after=a&vector=true", c + "/docs/a?vector=true", c + "/map?n=50", std::string("/api/admin/slow?limit=5"), std::string("/api/admin/audit?limit=5")})
+    CHECK(status(good) == 200);
+  for (const std::string& bad : {c + "/docs?afer=a", c + "/docs/a?vectors=true", c + "/map?limit=50", std::string("/api/admin/slow?n=5"), std::string("/api/admin/audit?page=2")})
+    CHECK(status(bad) == 400);
+  auto r = cli.Get(c + "/docs?afer=a");
+  CHECK(r && json::parse(r->body)["error"] == "unknown parameter 'afer' in the address (it takes limit, after, vector)");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2752,6 +2768,7 @@ int main(int argc, char** argv) {
     {"a long list in a filter means the same as a short one", testFilterLongList},
     {"read-write keys revoked at the same moment do not lock everyone out", testKeyRace},
     {"misspelt fields in admin calls are refused", testAdminUnknownFields},
+    {"misspelt parameters in the address are refused", testUnknownParameters},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

@@ -229,6 +229,17 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     }
   };
 
+  // A parameter nobody reads is refused, as a field in a body is. Passing over a
+  // misspelt 'after' would send a program that walks the pages round for ever.
+  auto onlyParams = [](const Request& req, std::initializer_list<const char*> known) {
+    for (const auto& param : req.params) {
+      if (std::find(known.begin(), known.end(), param.first) != known.end()) continue;
+      std::string list;
+      for (const char* k : known) list += (list.empty() ? "" : ", ") + std::string(k);
+      throw std::invalid_argument("unknown parameter '" + param.first + "' in the address (it takes " + list + ")");
+    }
+  };
+
   // A whole number in the query string, or `fallback` when it is absent.
   // std::stoul alone would accept "-5" (wrapping to a huge value) and "50x".
   auto wholeParam = [](const Request& req, const char* name, size_t fallback) {
@@ -314,7 +325,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return json{{"upserted", n}, {"unchanged", unchanged}, {"count", c->count()}};
   }));
 
-  svr.Get(one + "/docs", api("GET /api/collections/{name}/docs", [&db, wholeParam, flagParam](const Request& req, Response&) {
+  svr.Get(one + "/docs", api("GET /api/collections/{name}/docs", [&db, onlyParams, wholeParam, flagParam](const Request& req, Response&) {
+    onlyParams(req, {"limit", "after", "vector"});
     return db.get(req.matches[1])->list(req.get_param_value("after"), wholeParam(req, "limit", 100), flagParam(req, "vector"));
   }));
 
@@ -328,7 +340,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   }));
 
   // Not (.+), which stops at a line break: an id may hold any character.
-  svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db, flagParam](const Request& req, Response&) {
+  svr.Get(one + "/docs/([\\s\\S]+)", api("GET /api/collections/{name}/docs/{id}", [&db, onlyParams, flagParam](const Request& req, Response&) {
+    onlyParams(req, {"vector"});
     auto d = db.get(req.matches[1])->get(req.matches[2], flagParam(req, "vector"));
     if (!d) throw NotFound("no document with id '" + req.matches[2].str() + "'");
     return *d;
@@ -366,7 +379,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   svr.Get(one + "/facets", api("GET /api/collections/{name}/facets", [&db](const Request& req, Response&) { return db.get(req.matches[1])->facets(); }));
 
-  svr.Get(one + "/map", api("GET /api/collections/{name}/map", [&db, wholeParam](const Request& req, Response&) {
+  svr.Get(one + "/map", api("GET /api/collections/{name}/map", [&db, onlyParams, wholeParam](const Request& req, Response&) {
+    onlyParams(req, {"n"});
     return db.get(req.matches[1])->map(wholeParam(req, "n", 1500));
   }));
 
@@ -550,7 +564,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
                 {"slow_queries", {{"threshold_ms", admin->slow.thresholdMs()}}}, {"audit_entries", admin->audit.total()}};
   }));
 
-  svr.Get("/api/admin/slow", api("GET /api/admin/slow", [admin, wholeParam](const Request& req, Response&) {
+  svr.Get("/api/admin/slow", api("GET /api/admin/slow", [admin, onlyParams, wholeParam](const Request& req, Response&) {
+    onlyParams(req, {"limit"});
     return admin->slow.toJson(std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 50), 1), SlowLog::kKept));
   }));
 
@@ -580,7 +595,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  svr.Get("/api/admin/audit", api("GET /api/admin/audit", [admin, wholeParam](const Request& req, Response&) {
+  svr.Get("/api/admin/audit", api("GET /api/admin/audit", [admin, onlyParams, wholeParam](const Request& req, Response&) {
+    onlyParams(req, {"limit"});
     const size_t limit = std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 100), 1), AuditLog::kKept);
     return json{{"entries", admin->audit.recent(limit)}, {"total", admin->audit.total()},
                 {"persistent", admin->audit.persistent()}};
