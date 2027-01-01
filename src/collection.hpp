@@ -874,6 +874,17 @@ class Collection {
     if (!closed_ && version_ != snapshotVersion_) snapshotLocked();
   }
 
+  // Saves a snapshot if enough changed since the last one: a tenth of the
+  // collection, and not under a thousand changes. After a crash only what was
+  // written since has to be added to the graph again. Called every so often
+  // while the server runs. Returns whether it saved one.
+  bool checkpoint() {
+    std::lock_guard writer(writeMu_);
+    const uint64_t changes = version_ - snapshotVersion_;
+    if (closed_ || dir_.empty() || changes < 1000 || changes * 10 < docs_.size()) return false;
+    return snapshotLocked();
+  }
+
   // Rewrites the log and rebuilds the indexes without deleted documents.
   // Returns how many were dropped. The new vectors, graph and word index are
   // built beside the old ones, so searches go on until they change places.
@@ -1263,7 +1274,9 @@ class Collection {
     // A graph that had to be rebuilt, or brought up to date with writes made
     // after it was saved, is worth saving at the next flush: otherwise every
     // start would do the same work again until something was written.
-    if (!docs_.empty() && (!loadedSnapshot_ || snapOffset < wal_.size())) ++version_;
+    // Counted as that many changes, so a checkpoint does not wait for the end.
+    if (!docs_.empty() && (!loadedSnapshot_ || snapOffset < wal_.size()))
+      version_ += std::max<size_t>(1, loadedSnapshot_ ? docs_.size() - snapCount : docs_.size());
   }
 
   bool snapshotLocked() {

@@ -181,6 +181,15 @@ int serve(Args& a) {
     while (!stopRequested) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     svr.stop();
   });
+  std::thread saver([&] {
+    for (int tenths = 1; !stopRequested; ++tenths) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (tenths % 300 != 0) continue;   // every half a minute
+      // Short of memory for a copy of the graph, it is left for the next time.
+      try { db->checkpointAll(); }
+      catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save the graphs: %s\n", e.what()); }
+    }
+  });
 
   // An IPv6 address goes in brackets in a link.
   const std::string linked = host.find(':') != std::string::npos ? "[" + host + "]" : host;
@@ -195,6 +204,7 @@ int serve(Args& a) {
 
   stopRequested = true;
   watcher.join();
+  saver.join();
   if (loader.joinable()) loader.join();
   db->flushAll();
   std::printf("stopped cleanly\n");

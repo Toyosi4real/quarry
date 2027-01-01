@@ -208,6 +208,7 @@ class Database {
     return out;
   }
 
+  void checkpointAll() { for (auto& c : list()) c->checkpoint(); }
   void flushAll() { for (auto& c : list()) c->flush(); }
 
  private:

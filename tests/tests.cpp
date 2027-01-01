@@ -2888,6 +2888,37 @@ void testTwinRing() {
   CHECK(!h.load(is) && h.size() == 0);
 }
 
+void testCheckpoint() {
+  const std::string dir = tempDir("checkpoint");
+  Config cfg;
+  cfg.name = "c"; cfg.dim = 16;
+  auto products = [](uint64_t from, uint64_t to) { json docs = json::array(); for (; from < to; ++from) docs.push_back(demo::product(from)); return docs; };
+  {
+    Collection c(cfg, dir + "/c");
+    c.upsert(products(0, 999));
+    CHECK(!c.checkpoint());
+    c.upsert(products(999, 1100));
+    CHECK(c.checkpoint() && fs::exists(dir + "/c/graph.snap"));
+    CHECK(!c.checkpoint());
+    c.upsert(products(1100, 1200));
+    CHECK(!c.checkpoint());
+    // As a crash leaves it: the log goes on past what the graph covers.
+    fs::create_directories(dir + "/crashed");
+    for (const char* f : {"docs.log", "graph.snap"}) fs::copy_file(dir + "/c/" + std::string(f), dir + "/crashed/" + f);
+  }
+  Collection c(cfg, dir + "/crashed");
+  CHECK(c.loadedFromSnapshot() && c.count() == 1200 && c.stats()["graph_nodes"] == 1200 && !c.checkpoint());
+  // With no graph to start from, the one it had to build is saved soon.
+  fs::create_directories(dir + "/bare");
+  fs::copy_file(dir + "/crashed/docs.log", dir + "/bare/docs.log");
+  Collection bare(cfg, dir + "/bare");
+  CHECK(!bare.loadedFromSnapshot() && bare.checkpoint() && !bare.checkpoint());
+  Collection memory(cfg, "");
+  memory.upsert(products(0, 1100));
+  CHECK(!memory.checkpoint());
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2963,6 +2994,7 @@ int main(int argc, char** argv) {
     {"what a benchmark request may hold", testBenchRequest},
     {"verification compares the contents of documents, not only their ids", testVerifyContents},
     {"a saved graph whose copies run in a ring is refused", testTwinRing},
+    {"the graph is saved while the server runs, once enough has changed", testCheckpoint},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
