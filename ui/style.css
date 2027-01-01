@@ -97,7 +97,7 @@ input[type="range"] { accent-color: var(--accent); width: 120px; }
 .hit { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 12px; padding: 14px 16px; transition: border-color .15s, transform .15s; }
 .hit:hover, .hit.hot { border-color: var(--line-2); transform: translateY(-1px); }
 .hit .n { font: 600 13px var(--mono); color: var(--faint); padding-top: 2px; }
-.hit .text { font-size: 14.5px; line-height: 1.45; }
+.hit .text { font-size: 14.5px; line-height: 1.45; overflow-wrap: anywhere; } .tag { overflow-wrap: anywhere; }
 .hit .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .tag { font-size: 12px; padding: 2px 8px; border-radius: 7px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
 .tag b { color: var(--text); font-weight: 560; }

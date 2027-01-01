@@ -26,6 +26,9 @@ const bytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1
 const micros = (us) => us < 1000 ? `${Math.round(us)} µs` : us < 1e6 ? `${(us / 1000).toFixed(us < 10000 ? 2 : 1)} ms` : `${(us / 1e6).toFixed(2)} s`;
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const label = (k) => k.replace(/_/g, ' ');
+// The start of a long text, not ending inside a character.
+const clip = (t, n) => t.length > n ? `${t.slice(0, n).replace(/[\ud800-\udbff]$/, '').trimEnd()}…` : t;
+const LONG_TEXT = 600;
 const shown = (k, v) => typeof v === 'number' ? (k === 'price' ? `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : Number.isInteger(v) ? String(v) : String(+v.toFixed(3))) : typeof v === 'boolean' ? (v ? 'yes' : 'no') : v === null ? 'none' : Array.isArray(v) ? v.map((x) => shown(k, x)).join(', ') : typeof v === 'object' ? JSON.stringify(v) : String(v);
 
 const state = {
@@ -33,7 +36,7 @@ const state = {
   key: sessionStorage.getItem('quarry-key') || '',
   q: { text: '', mode: 'hybrid', alpha: 0.5, k: 10, ef: 64, filters: {}, like: null },
   facets: null, map: null, result: null, group: -1, hot: null, facetsFor: '', lastError: '',
-  open: new Set(), compare: [],
+  open: new Set(), whole: new Set(), compare: [],
 };
 
 async function api(path, opts = {}) {
@@ -136,7 +139,7 @@ function requestBody() {
 }
 const LIKE_ICON = ['M15 9a6 6 0 1 1-12 0 6 6 0 0 1 12 0z', 'M21 15a6 6 0 1 1-12 0 6 6 0 0 1 12 0z'];
 function likeThis(hit) {
-  state.q.like = { id: hit.id, text: (hit.text || '').length > 90 ? `${hit.text.slice(0, 90)}…` : hit.text };
+  state.q.like = { id: hit.id, text: clip(hit.text || '', 90) };
   render(); scheduleSearch(0);
   scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   const back = document.querySelector('.liked button'); if (back) back.focus({ preventScroll: true });
@@ -274,7 +277,7 @@ function paintResults() {
     paintResults.last = sig;
     // Panels and the comparison follow a result while it stays on the page.
     const present = new Set(r.hits.map((x) => x.id));
-    for (const id of [...state.open]) if (!present.has(id)) state.open.delete(id);
+    for (const kept of [state.open, state.whole]) for (const id of [...kept]) if (!present.has(id)) kept.delete(id);
     state.compare = state.compare.filter((id) => present.has(id));
     const toggle = (i, kind, change) => () => { change(); paintResults(); const b = document.querySelector(`[data-${kind}="${i}"]`); if (b) b.focus(); };
     const picked = state.compare.map((id) => r.hits.findIndex((x) => x.id === id));
@@ -285,11 +288,12 @@ function paintResults() {
       const tot = (vw + kw) || 1;
       const open = !!e && state.open.has(hit.id), comparing = state.compare.includes(hit.id);
       const words = open && e.keyword ? new Map(e.keyword.terms.filter((t) => t.tf > 0).map((t) => [t.term, t.score])) : null;
+      const text = state.whole.has(hit.id) ? hit.text : clip(hit.text || '', LONG_TEXT);
       return h('article', { class: `card hit${fresh ? ' fresh' : ''}${open ? ' open' : ''}${comparing ? ' picked' : ''}`, style: `animation-delay:${Math.min(i, 12) * 18}ms`, onmouseenter: () => { state.hot = hit.id; drawMap(); }, onmouseleave: () => { state.hot = null; drawMap(); } },
         h('div', { class: 'n' }, String(i + 1).padStart(2, '0')),
         h('div', {},
-          h('div', { class: 'text' }, hit.text ? (words && words.size ? markWords(hit.text, words) : hit.text) : h('span', { class: 'muted' }, '(no text stored)')),
-          h('div', { class: 'meta' }, Object.entries(hit.meta || {}).map(([key, val]) => h('span', { class: 'tag' }, `${label(key)} `, h('b', {}, shown(key, val))))),
+          h('div', { class: 'text' }, text ? (words && words.size ? markWords(text, words) : text) : h('span', { class: 'muted' }, '(no text stored)')),
+          h('div', { class: 'meta' }, Object.entries(hit.meta || {}).map(([key, val]) => h('span', { class: 'tag' }, `${label(key)} `, h('b', {}, clip(shown(key, val), 160))))),
           h('div', { class: 'why' },
             f && h('span', { class: 'bar', title: `Share of this result's score from each ranking: ${Math.round(100 * vw / tot)}% vector, ${Math.round(100 * kw / tot)}% keyword` }, h('i', { class: 'v', style: `width:${100 * vw / tot}%` }), h('i', { class: 'k', style: `width:${100 * kw / tot}%` })),
             v ? h('span', { class: 'pill vec' }, `Vector #${v.rank} · ${v.similarity.toFixed(3)}`) : r.mode === 'hybrid' && h('span', { class: 'muted' }, 'not in vector top list'),
@@ -302,6 +306,9 @@ function paintResults() {
             r.hits.length > 1 && h('button', { type: 'button', class: `link${comparing ? ' on' : ''}`, 'data-cmp': i, 'aria-pressed': String(comparing), title: 'Put two results side by side',
               onclick: toggle(i, 'cmp', () => { state.compare = comparing ? state.compare.filter((id) => id !== hit.id) : [...state.compare, hit.id].slice(-2); }) },
               icon(['M8 4v16', 'M16 4v16', 'M4 8h4', 'M16 16h4']), comparing ? 'Comparing' : 'Compare'),
+            (hit.text || '').length > LONG_TEXT && h('button', { type: 'button', class: 'link', 'data-whole': i, 'aria-expanded': String(text === hit.text),
+              onclick: toggle(i, 'whole', () => { if (text === hit.text) state.whole.delete(hit.id); else state.whole.add(hit.id); }) },
+              icon(['M6 9l6 6 6-6']), text === hit.text ? 'Show less' : `Show all ${int(hit.text.length)} characters`),
             h('button', { type: 'button', class: 'link', title: 'Find the documents whose vectors are nearest to this one', onclick: () => likeThis(hit) }, icon(LIKE_ICON), 'More like this')),
           open && explainPanel(r, hit, i)));
     }));
