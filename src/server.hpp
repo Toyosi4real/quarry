@@ -434,6 +434,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post("/api/admin/keys", api("POST /api/admin/keys", [admin, body, audited, startKey](const Request& req, Response& res) {
     const json b = body(req);
     if (!b.is_object() || !b.contains("name") || !b["name"].is_string()) throw std::invalid_argument("'name' is required");
+    refuseUnknown(b, "a new key", {"name", "role"});
     Role role = Role::None;
     if (!b.contains("role") || !b["role"].is_string() || !KeyStore::parseRole(b["role"].get<std::string>(), role))
       throw std::invalid_argument("'role' must be read or write");
@@ -469,6 +470,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post("/api/admin/snapshots", api("POST /api/admin/snapshots", [&db, admin, body, audited](const Request& req, Response& res) {
     const json b = body(req);
     if (!b.is_object() || !b.contains("collection") || !b["collection"].is_string()) throw std::invalid_argument("'collection' is required");
+    refuseUnknown(b, "a new snapshot", {"collection", "name"});
     std::string name;
     if (b.contains("name") && !b["name"].is_null()) {
       if (!b["name"].is_string()) throw std::invalid_argument("'name' must be a string");
@@ -497,6 +499,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const std::string name = req.matches[1];
     const json b = body(req);
     if (!b.is_object() || !b.contains("as") || !b["as"].is_string()) throw std::invalid_argument("send {\"as\": \"<new collection name>\"}");
+    refuseUnknown(b, "a restore", {"as"});
     const std::string as = b["as"].get<std::string>();
     return audited(req, "snapshot.restore", validSnapshotName(name) ? name : "(refused name)", [&](json& detail) {
       detail = {{"as", validName(as) ? as : "(refused name)"}};
@@ -568,6 +571,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     if (!b.is_object() || !b.contains("slow_query_ms") || !b["slow_query_ms"].is_number() ||
         !(b["slow_query_ms"].get<double>() >= 0.0) || b["slow_query_ms"].get<double>() > SlowLog::kMaxMs)
       throw std::invalid_argument("'slow_query_ms' must be a number from 0 to 600000");
+    refuseUnknown(b, "the settings", {"slow_query_ms"});
     return audited(req, "settings.change", "slow_query_ms", [&](json& detail) {
       detail = {{"from", admin->slow.thresholdMs()}};
       admin->setSlowQueryMs(b["slow_query_ms"].get<double>());

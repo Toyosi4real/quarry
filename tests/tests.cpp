@@ -2665,6 +2665,29 @@ void testKeyRace() {
   }
 }
 
+void testAdminUnknownFields() {
+  const std::string dir = tempDir("adminfields");
+  {
+    Database db(dir);
+    Admin admin(dir);
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    db.create(Database::parseConfig({{"name", "shop"}, {"dim", 16}}));
+    auto refused = [&](const std::string& path, const json& b, const std::string& field) {
+      auto r = cli.Post(path, b.dump(), "application/json");
+      return r && r->status == 400 && json::parse(r->body)["error"].get<std::string>().find("unknown field '" + field + "'") == 0;
+    };
+    CHECK(refused("/api/admin/snapshots", {{"collection", "shop"}, {"nmae", "before"}}, "nmae"));
+    CHECK(refused("/api/admin/snapshots/x/restore", {{"as", "y"}, {"overwrite", true}}, "overwrite"));
+    CHECK(refused("/api/admin/keys", {{"name", "ops"}, {"role", "write"}, {"expires", "soon"}}, "expires"));
+    CHECK(refused("/api/admin/settings", {{"slow_query_ms", 5}, {"audit", false}}, "audit"));
+    CHECK(admin.snapshots.list().empty() && admin.keys.size() == 0 && admin.slow.thresholdMs() == 20.0);
+  }
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2728,6 +2751,7 @@ int main(int argc, char** argv) {
     {"pages of documents with large metadata stay within bounds", testListLargeMetadata},
     {"a long list in a filter means the same as a short one", testFilterLongList},
     {"read-write keys revoked at the same moment do not lock everyone out", testKeyRace},
+    {"misspelt fields in admin calls are refused", testAdminUnknownFields},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
