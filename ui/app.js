@@ -83,11 +83,15 @@ function showLoading(count, target) {
 }
 
 // ---------- collections ----------
+const forgetResults = () => { state.q.filters = {}; state.q.like = null; state.result = null; state.group = -1; state.lastError = ''; };
 const currentStats = () => state.collections.find((c) => c.name === state.current) || null;
 async function loadCollections() {
   const data = await api('/api/collections');
   state.collections = data.collections;
-  if (!currentStats()) state.current = state.collections.length ? state.collections[0].name : '';
+  if (!currentStats()) {   // it was deleted, here or elsewhere: its results and filters go with it
+    state.current = state.collections.length ? state.collections[0].name : '';
+    forgetResults();
+  }
   const sel = $('#collection');
   sel.replaceChildren(...(state.collections.length ? state.collections.map((c) => h('option', { value: c.name, selected: c.name === state.current }, `${c.name} · ${int(c.count)}`)) : [h('option', { value: '' }, 'No collections yet')]));
   sel.disabled = !state.collections.length;
@@ -974,7 +978,7 @@ async function boot() {
 
 $('#collection').addEventListener('change', async (e) => {
   state.current = e.target.value; localStorage.setItem('quarry-collection', state.current);
-  state.q.filters = {}; state.q.like = null; state.result = null; state.group = -1; state.lastError = '';
+  forgetResults();
   await loadFacetsAndMap(true); render(); scheduleSearch(0);
 });
 $('#theme').addEventListener('click', () => {
@@ -989,6 +993,7 @@ addEventListener('hashchange', async () => {
     if (params.get('in') && params.get('in') !== state.current) { state.current = params.get('in'); await loadCollections().catch(() => {}); await loadFacetsAndMap(true).catch(() => {}); }
     recallSearch(params); scheduleSearch(0);
   } else if (route() === 'search' && state.result) rememberSearch(state.current);
+  else if (route() === 'search') scheduleSearch(0);   // what is in the box, if anything
   if (route() === 'collections') await loadCollections().catch(() => {});
   render(); if (route() === 'admin') loadAdmin();
 });
