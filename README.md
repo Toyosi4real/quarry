@@ -253,6 +253,8 @@ On disk, a collection is a folder holding `config.json`, `docs.log` (records of 
 ctest --test-dir build --output-on-failure
 ```
 
+To run some of them, give the test program part of a name: `./build/quarry_tests snapshots`.
+
 To run them with checks for memory errors and undefined behaviour, or for data races, as CI does on every push:
 
 ```bash

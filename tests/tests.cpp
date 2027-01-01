@@ -2522,7 +2522,8 @@ void testMapFollowsReplacements() {
   CHECK(width() > 95);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
     {"graph index finds true neighbours", testHnswRecall},
@@ -2578,12 +2579,16 @@ int main() {
     {"documents like a stored one", testSearchLike},
     {"the map is redrawn when documents are replaced", testMapFollowsReplacements},
   };
+  size_t ran = 0;
   for (auto& [name, fn] : tests) {
+    if (std::string(name).find(only) == std::string::npos) continue;
+    ++ran;
     int before = failures;
     std::printf("%s\n", name);
     try { fn(); } catch (const std::exception& e) { ++failures; std::printf("    FAILED with an unexpected error: %s\n", e.what()); }
     std::printf("  %s\n", failures == before ? "ok" : "FAILED");
   }
+  if (ran == 0) { std::printf("no test has '%s' in its name\n", only.c_str()); return 2; }
   std::printf("\n%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }
