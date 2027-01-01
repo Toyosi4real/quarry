@@ -21,6 +21,7 @@ Asset uiStyleCss();
 struct ServerOptions {
   std::string key;                       // a read-write key given at start; empty = none
   Admin* admin = nullptr;                // keys and audit trail; null = kept in memory by the server
+  bool localOnly = false;                // bound to this machine's own address
   bool demo = false;
   std::atomic<size_t>* demoTarget = nullptr;
   std::string version;
@@ -70,6 +71,24 @@ inline const std::string& themeScriptHash() {
     return "sha256-" + httplib::detail::base64_encode(std::string(digest.begin(), digest.end()));
   }();
   return hash;
+}
+
+// Whether a Host header could only come from someone who meant this machine or
+// its network. A web page can point a name of its own at 127.0.0.1 after it has
+// loaded, and the browser then treats this server as part of that site; but
+// it still says the name. Addresses, names without a dot and endings that are
+// never given out on the public internet cannot be used that way.
+inline bool privateHost(std::string host) {
+  if (!host.empty() && host[0] == '[') return true;
+  host = host.substr(0, host.find(':'));
+  if (!host.empty() && host.back() == '.') host.pop_back();
+  const size_t dot = host.rfind('.');
+  if (dot == std::string::npos) return true;
+  std::string last = host.substr(dot + 1);
+  std::transform(last.begin(), last.end(), last.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  if (!last.empty() && last.find_first_not_of("0123456789") == std::string::npos) return true;
+  for (const char* ending : {"localhost", "local", "internal", "test"}) if (last == ending) return true;
+  return false;
 }
 
 // The methods that a path takes, as an Allow header lists them, or nothing if
@@ -205,7 +224,8 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     return from.empty() || (from != req.get_header_value("Host") && from != req.get_header_value("X-Forwarded-Host"));
   };
 
-  svr.set_pre_routing_handler([ownAdmin, admin, enforced, identify, needsWrite, fromAnotherSite, fail](const Request& req, Response& res) {
+  const bool localOnly = opt.localOnly;
+  svr.set_pre_routing_handler([localOnly, ownAdmin, admin, enforced, identify, needsWrite, fromAnotherSite, fail](const Request& req, Response& res) {
     res.set_header("X-Content-Type-Options", "nosniff");
     res.set_header("Referrer-Policy", "no-referrer");
     if (req.path.rfind("/api/", 0) == 0) res.set_header("Cache-Control", "no-store");   // documents, and once a new key
@@ -219,6 +239,11 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     if (req.path.rfind("/api/", 0) == 0 && !enforced() && fromAnotherSite(req)) {
       admin->metrics.forbidden.fetch_add(1, std::memory_order_relaxed);
       fail(res, 403, "this request came from a page on another site (" + req.get_header_value("Origin") + "), which may not change this server");
+      return httplib::Server::HandlerResponse::Handled;
+    }
+    if (localOnly && req.path.rfind("/api/", 0) == 0 && !enforced() && !privateHost(req.get_header_value("Host"))) {
+      admin->metrics.forbidden.fetch_add(1, std::memory_order_relaxed);
+      fail(res, 403, "this server has no key and answers only to localhost, not to the name '" + req.get_header_value("Host") + "'; set a key to reach it under another name");
       return httplib::Server::HandlerResponse::Handled;
     }
     if (req.path.rfind("/api/", 0) != 0 || req.path == "/api/meta" || !enforced())

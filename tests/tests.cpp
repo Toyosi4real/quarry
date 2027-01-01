@@ -2799,6 +2799,35 @@ void testSnapshotDeletion() {
   fs::remove_all(dir);
 }
 
+void testRebinding() {
+  Database db("");
+  ServerOptions opt;
+  opt.localOnly = true;
+  auto status = [](int port, const std::string& host, const httplib::Headers& more = {}) {
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers headers = more;
+    headers.emplace("Host", host);
+    auto r = cli.Get("/api/collections", headers);
+    return r ? r->status : 0;
+  };
+  {
+    Running server(db, opt);
+    for (const char* host : {"127.0.0.1:7700", "localhost:7700", "LocalHost", "[::1]:7700", "192.168.1.20", "workstation", "app.localhost:80", "host.docker.internal:7700", "mac.local", "localhost."})
+      CHECK(status(server.port, host) == 200);
+    for (const char* host : {"evil.example", "evil.example:7700", "127.0.0.1.evil.com", "localhost.evil.com:80", "evil.com."})
+      CHECK(status(server.port, host) == 403);
+  }
+  {
+    opt.key = "s3cret";   // with a key, the name does not matter: the page does not have it
+    Running server(db, opt);
+    CHECK(status(server.port, "search.example.com", {{"Authorization", "Bearer s3cret"}}) == 200);
+  }
+  opt.key.clear();
+  opt.localOnly = false;
+  Running server(db, opt);
+  CHECK(status(server.port, "search.example.com") == 200);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2870,6 +2899,7 @@ int main(int argc, char** argv) {
     {"a sample catalogue stopped part-way is finished at the next start", testDemoResumes},
     {"long texts are cut between characters", testClip},
     {"a snapshot is deleted in one step", testSnapshotDeletion},
+    {"an open local server does not answer to public names", testRebinding},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
