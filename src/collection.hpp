@@ -495,7 +495,9 @@ class Collection {
         efs.push_back(size_t(std::clamp<long long>(wholeNumber(e), 1, 4000)));
       }
     }
-    auto lk = reading();
+    // Writes wait until it is done, and wait here rather than at the lock that
+    // searches use: one queued there for seconds would hold up every search.
+    std::lock_guard writer(writeMu_);
     if (liveCount_ < k + 1) throw std::invalid_argument("the collection needs more than " + std::to_string(k) + " documents to benchmark");
     std::vector<uint32_t> liveIds;
     liveIds.reserve(liveCount_);

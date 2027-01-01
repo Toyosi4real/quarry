@@ -2592,6 +2592,25 @@ void testSettingsMismatch() {
   fs::remove_all(dir);
 }
 
+void testSearchDuringBench() {
+  Config cfg;
+  cfg.name = "b"; cfg.dim = 64;
+  Collection c(cfg, "");
+  json docs = json::array();
+  for (uint64_t i = 0; i < 3000; ++i) docs.push_back(demo::product(i));
+  c.upsert(docs);
+  std::atomic<bool> measuring{true};
+  std::atomic<size_t> during{0};
+  std::thread bench([&] { c.bench({{"queries", 1000}, {"efs", {256, 256, 256}}}); measuring = false; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  std::thread writer([&] { c.upsert(json::array({demo::product(3000)})); });
+  while (measuring) { c.search({{"text", "standing desk"}}); ++during; }
+  bench.join();
+  writer.join();
+  CHECK(during > 20);   // it was one or two: the waiting write shut searches out
+  CHECK(c.count() == 3001);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2651,6 +2670,7 @@ int main(int argc, char** argv) {
     {"a document with a very long list of tags", testLongLists},
     {"a log that cannot be read is left as it is", testUnreadableLog},
     {"a log that does not fit the settings is refused, not skipped", testSettingsMismatch},
+    {"searches go on while a benchmark runs and a write waits for it", testSearchDuringBench},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
