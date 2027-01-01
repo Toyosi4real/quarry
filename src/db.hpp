@@ -44,6 +44,12 @@ class Database {
   // An empty `dir` keeps everything in memory.
   explicit Database(std::string dir) : dir_(std::move(dir)) {
     if (dir_.empty()) return;
+    // Made private to its owner, as the documents in it may be. One that is
+    // already there keeps the permissions it was given.
+    if (!fs::exists(dir_)) {
+      fs::create_directories(dir_);
+      fs::permissions(dir_, fs::perms::owner_all);
+    }
     fs::create_directories(dir_ + "/.quarry");
     lock_ = std::make_unique<DirectoryLock>(dir_ + "/.quarry/lock");
     std::vector<fs::path> dropped;   // left by a deletion that was interrupted

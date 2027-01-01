@@ -2935,6 +2935,18 @@ void testUnsavedGraph() {
   fs::remove_all(dir);
 }
 
+void testPrivateDirectory() {
+  const std::string dir = tempDir("private");
+  { Database db(dir + "/new/data"); }
+  CHECK(fs::status(dir + "/new/data").permissions() == fs::perms::owner_all);
+  const fs::perms shared = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
+  fs::create_directories(dir + "/old");
+  fs::permissions(dir + "/old", shared);
+  { Database db(dir + "/old"); }
+  CHECK(fs::status(dir + "/old").permissions() == shared);
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3012,6 +3024,7 @@ int main(int argc, char** argv) {
     {"a saved graph whose copies run in a ring is refused", testTwinRing},
     {"the graph is saved while the server runs, once enough has changed", testCheckpoint},
     {"a graph that cannot be saved at the end is reported", testUnsavedGraph},
+    {"a new data directory is private and an existing one is left as it is", testPrivateDirectory},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
