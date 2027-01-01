@@ -85,6 +85,20 @@ function showLoading(count, target) {
     h('div', { class: 'progress' }, h('i', { style: `width:${(100 * count / target).toFixed(1)}%` })));
 }
 
+// A block of code with a button that copies it.
+async function copyText(button, text, el) {
+  const was = button.textContent;
+  try { await navigator.clipboard.writeText(text); button.textContent = 'Copied'; } catch (e) {   // only allowed over HTTPS and on this machine
+    const r = document.createRange(); r.selectNodeContents(el); getSelection().removeAllRanges(); getSelection().addRange(r);
+    button.textContent = 'Selected: press copy';
+  }
+  setTimeout(() => { button.textContent = was; }, 2500);
+}
+function codeBlock(code) {
+  const pre = h('pre', {}, code), button = h('button', { type: 'button', class: 'ghost', onclick: () => copyText(button, code, pre) }, 'Copy');
+  return h('div', { class: 'code' }, pre, button);
+}
+
 // ---------- collections ----------
 const forgetResults = () => { state.q.filters = {}; state.q.like = null; state.result = null; state.group = -1; state.lastError = ''; };
 const currentStats = () => state.collections.find((c) => c.name === state.current) || null;
@@ -319,7 +333,7 @@ function paintResults() {
   }
   const c = currentStats();
   const curl = `curl -s ${location.origin}/api/collections/${c ? c.name : ''}/search \\\n  -H 'Content-Type: application/json'${state.key ? " \\\n  -H 'Authorization: Bearer <key>'" : ''} \\\n  -d '${JSON.stringify(requestBody()).replace(/'/g, "'\\''")}'`;
-  req.replaceChildren(h('details', {}, h('summary', {}, 'Show this search as an API request'), h('pre', {}, curl)));
+  req.replaceChildren(h('details', {}, h('summary', {}, 'Show this search as an API request'), codeBlock(curl)));
   drawMap();
 }
 
@@ -675,7 +689,7 @@ function viewBench() {
 function viewApi() {
   const c = currentStats(), name = c ? c.name : 'articles', o = location.origin;
   const auth = state.meta && state.meta.needs_key ? " \\\n  -H 'Authorization: Bearer <key>'" : '';
-  const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && h('pre', {}, code)));
+  const block = (verb, path, text, code) => h('section', { class: 'card' }, h('div', { class: 'card-body' }, h('h3', {}, h('span', { class: `verb ${verb === 'POST' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)), h('p', { class: 'muted' }, text), code && codeBlock(code)));
   return h('div', { class: 'api' },
     h('p', { class: 'lead' }, 'Everything the console does goes through this HTTP API. Requests and responses are JSON.'),
     block('POST', '/api/collections', 'Create a collection. "embedder": "hash" turns text into vectors inside Quarry; "none" means you send a vector with every document.', `curl -s ${o}/api/collections${auth} \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"articles","dim":384,"metric":"cosine","embedder":"hash"}'`),
@@ -813,7 +827,7 @@ function adminKeys() {
   });
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
   const nk = adm.newKey;
-  const copy = h('button', { type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(nk.secret); copy.textContent = 'Copied'; } catch (e) { const r = document.createRange(); r.selectNodeContents($('#new-secret')); getSelection().removeAllRanges(); getSelection().addRange(r); copy.textContent = 'Selected: press copy'; } } }, 'Copy');
+  const copy = h('button', { type: 'button', onclick: () => copyText(copy, nk.secret, $('#new-secret')) }, 'Copy');
   return [
     first ? h('div', { class: 'notice warn' }, h('span', { class: 'pill' }, 'Open access'), h('span', { class: 'grow' }, 'No API keys exist, so anyone who can reach this server can search it, change it and manage it. Create a read-write key to close it: from then on every API call needs a key.'))
       : h('div', { class: 'notice good' }, h('span', { class: 'pill ok' }, 'Keys enforced'),
