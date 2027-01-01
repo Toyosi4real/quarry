@@ -544,7 +544,8 @@ function collectionCard(c) {
         h('p', { class: 'muted small', style: 'margin-top:8px' }, `Each document links to up to ${c.m * 2} neighbours in the base layer and ${c.m} in the layers above. Built with ef_construction ${c.ef_construction}.`),
         c.repeated_vectors ? h('p', { class: 'muted small' }, `${int(c.repeated_vectors)} ${c.repeated_vectors === 1 ? 'entry has' : 'entries have'} exactly the same vector as an earlier one. They are kept beside it rather than linked, and are not counted above.`) : null,
         c.recovered_from_snapshot ? h('p', { class: 'muted small' }, 'On the last start the graph was restored from its snapshot instead of being rebuilt.') : null,
-        c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
+        c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
+          : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
     h('div', { class: 'actions' },
       act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); await refresh(true); return r.dropped ? `Dropped ${int(r.dropped)} deleted documents.` : 'Nothing to compact.'; }),
       c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, del, note));

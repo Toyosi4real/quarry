@@ -104,7 +104,9 @@ int serve(Args& a) {
   for (auto& c : db->list()) {
     std::printf("loaded '%s': %zu documents%s", c->config().name.c_str(), c->count(),
                 c->loadedFromSnapshot() ? " (graph restored from snapshot)" : "");
-    if (c->tornBytes()) std::printf(", dropped %llu bytes of an unfinished write", static_cast<unsigned long long>(c->tornBytes()));
+    if (!c->setAside().empty())
+      std::printf(", without what followed a damaged record: %llu bytes, copied to %s", static_cast<unsigned long long>(c->tornBytes()), c->setAside().c_str());
+    else if (c->tornBytes()) std::printf(", dropped %llu bytes of an unfinished write", static_cast<unsigned long long>(c->tornBytes()));
     std::printf("\n");
   }
 

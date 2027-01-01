@@ -74,6 +74,8 @@ class Collection {
 
   const Config& config() const { return cfg_; }
   uint64_t tornBytes() const { return tornBytes_; }
+  // The file that the end of a damaged log was copied to at start, or empty.
+  const std::string& setAside() const { return setAside_; }
   bool loadedFromSnapshot() const { return loadedSnapshot_; }
 
   size_t count() const { auto lk = reading(); return liveCount_; }
@@ -475,6 +477,7 @@ class Collection {
     out["persistent"] = !dir_.empty();
     out["recovered_from_snapshot"] = loadedSnapshot_;
     out["torn_bytes_dropped"] = tornBytes_;
+    out["damaged_log_copy"] = setAside_.empty() ? json() : json(fs::path(setAside_).filename().string());
     return out;
   }
 
@@ -1206,6 +1209,7 @@ class Collection {
       if (pending && end > snapOffset) finish();
       applyRecord(payload, !pending);
     });
+    setAside_ = wal_.setAside();
     finish();
     // A snapshot that claims more log than exists belongs to a different log.
     if (loadedSnapshot_ && snapOffset > wal_.size()) {
@@ -1343,6 +1347,7 @@ class Collection {
   size_t liveCount_ = 0, dead_ = 0;
   Wal wal_;
   uint64_t tornBytes_ = 0;
+  std::string setAside_;
   bool loadedSnapshot_ = false;
   bool closed_ = false;   // guarded by writeMu_
   uint64_t version_ = 0, snapshotVersion_ = 0;

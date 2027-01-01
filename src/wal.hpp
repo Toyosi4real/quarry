@@ -181,7 +181,9 @@ class Wal {
 
   // Replays every whole record through `onRecord(payload, offsetAfterRecord)`,
   // drops a torn tail, then leaves the log open for appending. Returns the
-  // number of bytes dropped.
+  // number of bytes dropped. When whole records follow the one that cannot be
+  // read, it was not a write cut short but damage further up, and what is cut
+  // off is first copied to a file of its own, setAside().
   uint64_t open(const std::string& path, const std::function<void(std::string_view, uint64_t)>& onRecord) {
     close();
     path_ = path;
@@ -190,6 +192,12 @@ class Wal {
     // there would throw away documents that may still be readable later.
     if (found.error) throw std::runtime_error("cannot read log " + path + ": " + std::strerror(found.error));
     const uint64_t good = found.good, fileSize = found.fileSize;
+    setAside_.clear();
+    if (fileSize > good && recordsFollow(path, good)) {
+      setAside_ = path + ".damaged";
+      for (int i = 2; ::access(setAside_.c_str(), F_OK) == 0; ++i) setAside_ = path + ".damaged-" + std::to_string(i);
+      if (!copyTail(path, good, setAside_)) throw std::runtime_error("log " + path + " is damaged at byte " + std::to_string(good) + " and what follows cannot be copied to " + setAside_);
+    }
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT, 0644);
     if (fd_ < 0) throw std::runtime_error("cannot open log " + path + ": " + std::strerror(errno));
     if (!found.exists) syncDirectory(parentOf(path));
@@ -237,8 +245,52 @@ class Wal {
   }
 
   const std::string& path() const { return path_; }
+  // Where open() copied the end of a damaged log, or empty.
+  const std::string& setAside() const { return setAside_; }
 
  private:
+  // Whether a whole record starts anywhere after the unreadable one at `from`.
+  // The bytes of a document rarely look like the length of one that fits in the
+  // file, so few checksums are worked out; `budget` bounds them all the same.
+  static bool recordsFollow(const std::string& path, uint64_t from) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string tail;
+    if (std::fseek(f, long(from), SEEK_SET) == 0) {
+      std::vector<char> buf(1u << 20);
+      while (const size_t got = std::fread(buf.data(), 1, buf.size(), f)) tail.append(buf.data(), got);
+    }
+    std::fclose(f);
+    uint64_t budget = 1ull << 30;
+    for (size_t at = 1; at + 8 < tail.size(); ++at) {
+      uint32_t head[2];
+      std::memcpy(head, tail.data() + at, 8);
+      if (head[0] == 0 || head[0] > kMaxRecord || head[0] > tail.size() - at - 8) continue;
+      if (head[0] > budget) return true;   // cannot tell: keep it
+      budget -= head[0];
+      if (crc32(tail.data() + at + 8, head[0]) == head[1]) return true;
+    }
+    return false;
+  }
+
+  static bool copyTail(const std::string& path, uint64_t from, const std::string& to) {
+    FILE* in = std::fopen(path.c_str(), "rb");
+    FILE* out = in ? std::fopen(to.c_str(), "wb") : nullptr;
+    bool ok = in && out && std::fseek(in, long(from), SEEK_SET) == 0;
+    std::vector<char> buf(1u << 20);
+    while (ok) {
+      const size_t got = std::fread(buf.data(), 1, buf.size(), in);
+      if (got == 0) break;
+      ok = std::fwrite(buf.data(), 1, got, out) == got;
+    }
+    ok = ok && !std::ferror(in);
+    if (in) std::fclose(in);
+    if (out) ok = std::fclose(out) == 0 && ok;
+    ok = ok && syncFile(to);
+    if (!ok && out) ::unlink(to.c_str());
+    return ok;
+  }
+
   [[noreturn]] void rollback(const char* what) {
     const int err = errno;
     pending_.clear();
@@ -246,7 +298,7 @@ class Wal {
     throw std::runtime_error(what + std::string(std::strerror(err)));
   }
 
-  std::string path_;
+  std::string path_, setAside_;
   int fd_ = -1;
   std::atomic<uint64_t> size_{0};
   std::string pending_;

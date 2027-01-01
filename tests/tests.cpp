@@ -280,7 +280,7 @@ void testWal() {
   // A write cut short: the last record loses its tail.
   fs::resize_file(path, 5030 - 100);
   seen.clear();
-  { Wal w; CHECK(w.open(path, collect) == 4908); w.append("after"); w.sync(); }
+  { Wal w; CHECK(w.open(path, collect) == 4908 && w.setAside().empty()); w.append("after"); w.sync(); }
   CHECK(seen.size() == 2);
   CHECK(fs::file_size(path) == 22 + 13);
   seen.clear();
@@ -295,8 +295,19 @@ void testWal() {
   // A flipped byte fails the checksum; that record and everything after it go.
   { std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary); f.seekp(10); f.put('X'); }
   seen.clear();
-  { Wal w; CHECK(w.open(path, collect) == 35); }
+  { Wal w; CHECK(w.open(path, collect) == 35 && w.setAside() == path + ".damaged"); }
   CHECK(seen.empty());
+  // Whole records came after it, so they are kept beside the log, and a later
+  // copy does not replace an earlier one.
+  CHECK(fs::file_size(path + ".damaged") == 35);
+  {
+    Wal w;
+    w.open(path, collect);
+    CHECK(w.setAside().empty());
+    w.append("one"); w.append("two"); w.sync();
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary); f.seekp(3); f.put('\x7f');   // the length itself
+  }
+  { Wal w; CHECK(w.open(path, collect) == 22 && w.setAside() == path + ".damaged-2"); }
   fs::remove_all(dir);
 }
 
