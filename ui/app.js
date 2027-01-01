@@ -237,7 +237,7 @@ function viewSearch() {
         h('button', { type: 'button', class: 'link', onclick: () => { q.like = null; render(); scheduleSearch(0); $('#q').focus(); } }, q.text.trim() ? 'Back to the search' : 'Clear')),
       controls, examples,
       filterEls.length ? h('div', { class: 'filters' }, filterEls, h('div', { class: 'f', id: 'clear-filters', hidden: true }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
-    h('div', { id: 'status', class: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
+    h('div', { id: 'status', class: 'status', role: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
 
   const groups = (state.map && state.map.groups) || [];
   const side = h('aside', { class: 'side' },
