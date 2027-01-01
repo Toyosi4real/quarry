@@ -221,7 +221,6 @@ function viewSearch() {
     return h('div', { class: 'f' }, h('label', { for: id }, label(field)), h('select', { id, onchange: (e) => { cur.eq = e.target.value; scheduleSearch(0); } },
       h('option', { value: '' }, 'Any'), f.values.map((v) => h('option', { value: v.value, selected: cur.eq === v.value }, f.type === 'boolean' ? (v.value === 'true' ? 'Yes' : 'No') : `${v.value} (${int(v.count)})`))));
   }).filter(Boolean);
-  const anyFilter = Object.keys(filterJson()).length > 0;
   const examples = c.name === 'catalogue' ? h('div', { class: 'chips' }, EXAMPLES.map((t) => h('button', { type: 'button', class: 'chip', onclick: () => { q.text = t; $('#q').value = t; if (q.like) { q.like = null; render(); } scheduleSearch(0); } }, t))) : null;
 
   const left = h('div', {},
@@ -230,7 +229,7 @@ function viewSearch() {
       q.like && h('div', { class: 'liked', role: 'status' }, icon(LIKE_ICON), h('span', {}, 'Documents like ', h('b', { class: 'mono' }, q.like.id), q.like.text && h('span', { class: 'muted' }, ` ${q.like.text}`)),
         h('button', { type: 'button', class: 'link', onclick: () => { q.like = null; render(); scheduleSearch(0); $('#q').focus(); } }, q.text.trim() ? 'Back to the search' : 'Clear')),
       controls, examples,
-      filterEls.length ? h('div', { class: 'filters' }, filterEls, anyFilter && h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
+      filterEls.length ? h('div', { class: 'filters' }, filterEls, h('div', { class: 'f', id: 'clear-filters', hidden: true }, h('label', {}, '\u00a0'), h('button', { type: 'button', class: 'ghost', onclick: () => { q.filters = {}; render(); scheduleSearch(0); } }, 'Clear filters'))) : null),
     h('div', { id: 'status', class: 'status' }), h('div', { id: 'compare' }), h('div', { id: 'hits', class: 'hits' }), h('div', { id: 'request', style: 'margin-top:16px' }));
 
   const groups = (state.map && state.map.groups) || [];
@@ -249,6 +248,8 @@ function paintResults() {
   const status = $('#status'), hits = $('#hits'), req = $('#request'), cmp = $('#compare');
   if (!status) return;
   const r = state.result;
+  const clear = $('#clear-filters');
+  if (clear) clear.hidden = !Object.keys(filterJson()).length;
   cmp.replaceChildren();
   if (state.lastError) {
     status.replaceChildren(h('span', { class: 'error' }, state.lastError)); hits.replaceChildren(); req.replaceChildren(); drawMap(); return;
