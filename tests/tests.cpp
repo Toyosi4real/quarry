@@ -13,6 +13,7 @@
 
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 #include "demo.hpp"
 #include "server.hpp"
@@ -1397,6 +1398,136 @@ std::pair<size_t, uint64_t> auditFiles(const std::string& dir) {
   return {files, total};
 }
 
+// The server program, run as a user runs it.
+struct Program {
+  pid_t pid = -1;
+  int port = 0;
+  explicit Program(const std::string& dir) {
+    int out[2];
+    if (::pipe(out) != 0) throw std::runtime_error("no pipe");
+    pid = ::fork();
+    if (pid == 0) {
+      ::dup2(out[1], 1);
+      ::close(out[0]); ::close(out[1]);
+      ::unsetenv("QUARRY_KEY");
+      ::execl(QUARRY_BINARY, "quarry", "serve", "--port", "0", "--data", dir.c_str(), static_cast<char*>(nullptr));
+      ::_exit(127);
+    }
+    ::close(out[1]);
+    std::string said;
+    const std::string before = "listening on http://127.0.0.1:";
+    char buf[512];
+    while (said.find("(data in") == std::string::npos) {
+      const ssize_t n = ::read(out[0], buf, sizeof buf);
+      if (n <= 0) break;
+      said.append(buf, size_t(n));
+    }
+    output_ = out[0];
+    if (const size_t at = said.find(before); at != std::string::npos) port = std::atoi(said.c_str() + at + before.size());
+  }
+  // Ends it with a signal and returns the status waitpid gives.
+  int stop(int signal) {
+    int status = -1;
+    if (pid > 0) { ::kill(pid, signal); ::waitpid(pid, &status, 0); }
+    pid = -1;
+    return status;
+  }
+  ~Program() { stop(SIGKILL); ::close(output_); }
+
+ private:
+  int output_ = -1;
+};
+
+void testStatsAcrossRestarts() {
+  const std::string dir = tempDir("stats"), file = dir + "/.quarry/stats.json";
+  auto read = [](httplib::Client& cli, const char* path) { auto r = cli.Get(path); return r && r->status == 200 ? json::parse(r->body) : json::object(); };
+  auto routeNamed = [](const json& status, const std::string& name) {
+    for (const json& r : status["requests"]["routes"]) if (r["route"] == name) return r;
+    return json(json::object());
+  };
+  const std::string searches = "POST /api/collections/{name}/search";
+  json slow, status;
+  {
+    Program server(dir);
+    CHECK(server.port > 0);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { auto r = cli.Post(path, b.dump(), "application/json"); return r ? r->status : 0; };
+    CHECK(post("/api/collections", {{"name", "shop"}, {"dim", 64}}) == 201);
+    CHECK(post("/api/collections/shop/docs", {{"docs", sampleDocs()}}) == 200);
+    CHECK(post("/api/admin/settings", {{"slow_query_ms", 0}}) == 200);
+    for (const char* text : {"headphones", "coffee", "quiet keyboard"}) CHECK(post("/api/collections/shop/search", {{"text", text}, {"filter", {{"price", {{"gte", 1}}}}}}) == 200);
+    CHECK(post("/api/collections/shop/search", {{"k", 3}}) == 400);
+    slow = read(cli, "/api/admin/slow");
+    status = read(cli, "/api/admin/status");
+    CHECK(slow["entries"].size() == 3 && slow["persistent"] == true && routeNamed(status, searches)["count"] == 4);
+    const int ended = server.stop(SIGTERM);
+    CHECK(WIFEXITED(ended) && WEXITSTATUS(ended) == 0);
+  }
+  CHECK(fs::exists(file) && (fs::status(file).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+  {
+    // What the console asks for after the restart is what it got before.
+    Program server(dir);
+    httplib::Client cli("127.0.0.1", server.port);
+    CHECK(read(cli, "/api/admin/slow") == slow);
+    const json now = read(cli, "/api/admin/status");
+    CHECK(routeNamed(now, searches) == routeNamed(status, searches));
+    CHECK(now["requests"]["since"] == status["requests"]["since"] && now["requests"]["total"].get<uint64_t>() > status["requests"]["total"].get<uint64_t>());
+    CHECK(now["started_at"].get<long long>() > status["started_at"].get<long long>());
+    // And it goes on from there.
+    CHECK(cli.Post("/api/collections/shop/search", json{{"text", "lamp"}}.dump(), "application/json"));
+    CHECK(read(cli, "/api/admin/slow")["seen"] == 4 && routeNamed(read(cli, "/api/admin/status"), searches)["count"] == 5);
+    // Cleared stays cleared, even when the server is then killed.
+    auto r = cli.Delete("/api/admin/slow");
+    CHECK(r && r->status == 200);
+    server.stop(SIGKILL);
+  }
+  {
+    Program server(dir);
+    httplib::Client cli("127.0.0.1", server.port);
+    const json after = read(cli, "/api/admin/slow");
+    CHECK(after["entries"].empty() && after["seen"] == 4 && routeNamed(read(cli, "/api/admin/status"), searches)["count"] == 5);
+  }
+
+  // However many searches and routes there are, the file stays small.
+  {
+    Admin admin(dir);
+    const std::string wide(200, '\x01');
+    for (size_t i = 0; i < 5000; ++i)
+      admin.slow.add({{"at", 1}, {"collection", std::string(48, 'c')}, {"total_us", i}, {"engine_us", i}, {"mode", "hybrid"}, {"plan", "graph"},
+                      {"k", 10}, {"matched", 5}, {"total", 5}, {"text", wide}, {"filter", wide + wide.substr(0, 100)}});
+    for (int route = 0; route < 40; ++route)
+      for (int shift = 0; shift < 64; ++shift) for (uint64_t part = 0; part < 8; ++part) admin.metrics.route("GET /" + std::to_string(route)).add((8 + part) << shift >> 3, false);
+    admin.saveStats();
+    CHECK(fs::file_size(file) < (2u << 20));
+    Admin again(dir);
+    CHECK(again.slow.toJson(SlowLog::kKept) == admin.slow.toJson(SlowLog::kKept) && again.slow.toJson(1)["kept"] == SlowLog::kKept);
+    CHECK(again.metrics.route("GET /7").toJson() == admin.metrics.route("GET /7").toJson());
+  }
+  // A file that is damaged, or holds something else, costs its contents only.
+  const json entry = {{"at", 1}, {"collection", "c"}, {"total_us", 9}, {"engine_us", 8}, {"mode", "vector"}, {"plan", "graph"}, {"k", 1}, {"matched", 1}, {"total", 1}};
+  json noTime = entry, badMode = entry;
+  noTime.erase("total_us");
+  badMode["mode"] = 7;
+  const json counts = {{"route", "GET /x"}, {"count", 2}, {"errors", 0}, {"total_us", 6}, {"max_us", 3}, {"buckets", {{3, 2}}}};
+  json outside = counts;
+  outside["route"] = "GET /y";
+  outside["buckets"] = {{100000, 2}};
+  for (const std::string& text : {std::string("not json"), std::string(), std::string("[]"), std::string("{\"requests\": 5, \"slow\": []}"),
+                                  json{{"requests", {{"since", 5}, {"routes", {counts, outside, 3}}}}, {"slow", {{"seen", "x"}, {"entries", {entry, noTime, badMode, 4}}}}}.dump()}) {
+    { std::ofstream f(file, std::ios::trunc); f << text; }
+    Admin admin(dir);
+    const bool good = text.find("total_us") != std::string::npos;
+    CHECK(admin.slow.toJson(10)["entries"].size() == (good ? 1 : 0) && admin.slow.toJson(10)["seen"] == (good ? 1 : 0));
+    CHECK(admin.metrics.route("GET /x").count == (good ? 2 : 0) && admin.metrics.route("GET /y").count == 0);
+    CHECK(good ? admin.metrics.since() == 5 : admin.metrics.since() > 1600000000000LL);
+  }
+  // In memory there is no file.
+  Admin mem("");
+  mem.saveStats();
+  CHECK(!fs::exists("/stats.json"));
+  fs::remove_all(dir);
+}
+
 void testAuditRotation() {
   const std::string dir = tempDir("auditrotation"), log = dir + "/.quarry/audit.log";
   const AuditLimits limits{100000, 5};
@@ -1902,7 +2033,7 @@ void testStatusAndSlowQueries() {
     CHECK(st["access"]["keys"] == 2 && st["access"]["read_keys"] == 1 && st["access"]["write_keys"] == 1 && st["slow_queries"]["threshold_ms"] == 250.5);
   }
   {
-    // The threshold is a setting and survives a restart; the log itself does not.
+    // The threshold is a setting, kept as soon as it is changed.
     Admin admin(dir);
     CHECK(admin.slow.thresholdMs() == 250.5 && admin.slow.toJson(10)["entries"].empty());
     { std::ofstream f(dir + "/.quarry/settings.json", std::ios::trunc); f << "not json"; }
@@ -3163,6 +3294,7 @@ int main(int argc, char** argv) {
     {"integrity check walks the graph and finds damaged files", testVerify},
     {"snapshots: round trip, unsafe names, damage and restart", testSnapshots},
     {"server status, request counts and the slow query log", testStatusAndSlowQueries},
+    {"request timings and slow queries survive a restart", testStatsAcrossRestarts},
     {"copies of one vector do not cut the graph apart", testHnswDuplicates},
     {"vectors with very large and very small values", testExtremeVectors},
     {"whole numbers past the signed range are held to the limit", testLargeWholeNumbers},

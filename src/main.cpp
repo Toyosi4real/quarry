@@ -194,6 +194,8 @@ int serve(Args& a) {
       // Short of memory for a copy of the graph, it is left for the next time.
       try { db->checkpointAll(); }
       catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save the graphs: %s\n", e.what()); }
+      try { admin->saveStats(); }
+      catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save request timings and slow queries: %s\n", e.what()); }
     }
   });
 
@@ -212,6 +214,8 @@ int serve(Args& a) {
   watcher.join();
   saver.join();
   if (loader.joinable()) loader.join();
+  try { admin->saveStats(); }
+  catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save request timings and slow queries: %s\n", e.what()); }
   const std::vector<std::string> unsaved = db->flushAll();
   for (const std::string& name : unsaved)
     std::fprintf(stderr, "quarry: the graph of '%s' could not be saved (is the disk full?); every document is in its log, and the graph is rebuilt from that at the next start\n", name.c_str());

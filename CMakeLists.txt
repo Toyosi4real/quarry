@@ -45,5 +45,8 @@ target_link_libraries(quarry PRIVATE quarry_core)
 enable_testing()
 add_executable(quarry_tests tests/tests.cpp)
 target_link_libraries(quarry_tests PRIVATE quarry_core)
+# One test stops and starts the server itself.
+add_dependencies(quarry_tests quarry)
+target_compile_definitions(quarry_tests PRIVATE QUARRY_BINARY="$<TARGET_FILE:quarry>")
 add_test(NAME quarry_tests COMMAND quarry_tests)
 add_test(NAME command_line COMMAND ${CMAKE_COMMAND} -DQUARRY=$<TARGET_FILE:quarry> -DDIR=${CMAKE_BINARY_DIR} -P ${CMAKE_SOURCE_DIR}/tests/cli.cmake)

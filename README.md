@@ -22,7 +22,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
 - **Integrity checks**: one call reads a collection back (every link in the graph, every checksum in the log, the saved graph) and says what, if anything, is wrong.
 - **Snapshots**: a full copy of a collection taken while it keeps answering searches, restored later under a new name.
-- **Server status and a slow query log**: uptime, memory, data size, request counts and timing percentiles for every route, and the slowest recent searches with the plan that answered them.
+- **Server status and a slow query log**: uptime, memory, data size, request counts and timing percentiles for every route, and the slowest recent searches with the plan that answered them. Counts, timings and slow searches are kept across restarts.
 - **Audit trail**: every admin action, who did it and whether it worked, kept across restarts in files that never outgrow the size you set.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
 - **Console**: search with live filters, an explanation panel on every result and a side-by-side comparison of any two, a "More like this" button, a 2D map of the collection, index statistics, the benchmark, API examples, and an Admin page for everything in the last five points. Light and dark themes; works on a phone.
@@ -207,8 +207,9 @@ Snapshot names use `a-z`, `0-9`, `-` and `_` (1 to 80 characters), the same lett
 
 ### Status, slow queries and the audit trail
 
-- **Status** reports the version, uptime, memory held by the process now and at its peak, memory accounted for by vectors, graph and text, the size of the data directory, and for each route the number of requests and errors with median, 95th and 99th percentile and slowest handling time since the start. Calls turned away with 401 or 403 are counted.
-- **Slow queries**: a search that takes at least `slow_query_ms` (20 by default, kept across restarts) is noted with its text, filter, mode, plan, how many documents it searched and how long it spent in the engine. The latest 200 are kept in memory and listed slowest first. Set the threshold to 0 to note every search.
+- **Status** reports the version, uptime, memory held by the process now and at its peak, memory accounted for by vectors, graph and text, the size of the data directory, and for each route the number of requests and errors with median, 95th and 99th percentile and slowest handling time. Calls turned away with 401 or 403 are counted. Counting goes on across restarts, from the time given as `since`.
+- **Slow queries**: a search that takes at least `slow_query_ms` (20 by default, kept across restarts) is noted with its text, filter, mode, plan, how many documents it searched and how long it spent in the engine. The latest 200 are kept and listed slowest first. Set the threshold to 0 to note every search.
+- **Across restarts**: counts, timings and slow queries are written to `.quarry/stats.json`, readable by its owner only, every half a minute and when the server stops, so a crash loses half a minute of them at most. Each write replaces the last, and the file stays small however long the server runs. To start the counts again, stop the server and delete the file; a server started with `--memory` writes none.
 - **Audit trail**: creating or deleting a collection, compaction, verification, graph saves, snapshots, key changes and setting changes are each appended to `.quarry/audit.log` with the time, who did it (the key's name, never its value), the details and whether it worked or was refused. The file uses the same checksummed record format as the document log and is read back on start. Searches and document writes are not recorded.
 - **Size of the audit trail**: it takes at most 20 MB, in up to 5 files; `--audit-size` (in megabytes) and `--audit-files` change that. When `audit.log` has filled its share it becomes `audit.log.1`, the one before it `audit.log.2` and so on, and the oldest file is deleted to make room. The Admin page shows the period the kept entries cover. To keep more, copy the numbered files elsewhere or raise the limit. A log from a version without a limit, or from a run with a higher one, is brought under it at the next start by dropping the oldest entries.
 
@@ -249,7 +250,7 @@ tests/tests.cpp   tests for every layer, including the HTTP API end to end
 tests/cli.cmake   tests for the command line
 ```
 
-The data directory is created readable by its owner only. In it, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, the audit log and snapshots live in a `.quarry` folder beside the collections. A server locks its data directory while it runs, so a second one started on the same directory stops with an error instead of damaging the logs.
+The data directory is created readable by its owner only. In it, a collection is a folder holding `config.json`, `docs.log` (records of `[length][crc32][payload]`) and `graph.snap` (the graph plus the log offset it covers; anything after that offset is replayed on start). Keys, settings, request statistics, the audit log and snapshots live in a `.quarry` folder beside the collections. A server locks its data directory while it runs, so a second one started on the same directory stops with an error instead of damaging the logs.
 
 ## Tests
 
@@ -266,7 +267,7 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=add
 cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and the slow query log, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
 
 ## Limits
 
@@ -274,7 +275,6 @@ They cover distance functions, graph accuracy against brute force, BM25 ranking,
 - One process, one machine, everything in memory. No replication or sharding.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
-- Request timings and the slow query log start again from nothing at each restart.
 - Vectors are stored as 32-bit floats with no quantisation.
 
 ## Licence

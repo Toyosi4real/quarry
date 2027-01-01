@@ -791,7 +791,7 @@ function adminStatus() {
   const fact = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
   return [
     h('section', { class: 'card' }, kpiRow([[`v${st.version}`, 'version'], [span(st.uptime_s), `up since ${when(st.started_at)}`], [bytes(now != null ? now : mem.peak_resident_bytes), now != null ? 'memory in use' : 'most memory in use'],
-      [st.data.persistent ? bytes(st.data.bytes) : 'none', st.data.persistent ? 'data directory' : 'on disk: running in memory'], [int(rq.total), 'requests since start'], [int(rq.errors + rq.unauthorised + rq.forbidden), 'answered with an error']])),
+      [st.data.persistent ? bytes(st.data.bytes) : 'none', st.data.persistent ? 'data directory' : 'on disk: running in memory'], [int(rq.total), `requests since ${when(rq.since)}`], [int(rq.errors + rq.unauthorised + rq.forbidden), 'answered with an error']])),
     h('div', { class: 'grid-2' },
       h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Memory')),
         h('div', { class: 'card-body' }, h('div', { class: 'mem wide' }, rows.map(([name, n]) => h('div', { class: 'mem-row' }, name, h('div', { class: 'track' }, h('i', { style: `width:${100 * n / top}%` })), h('span', { class: 'mono' }, bytes(n))))),
@@ -806,12 +806,12 @@ function adminStatus() {
           fact('Turned away', `${int(rq.unauthorised)} without a key (401), ${int(rq.forbidden)} read-only (403)`),
           fact('Slow query threshold', `${st.slow_queries.threshold_ms} ms`),
           fact('Audit entries', int(st.audit_entries)), fact('Process id', String(st.pid)))))),
-    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Requests by route since start'), h('span', { class: 'muted small' }, 'refreshes every 5 seconds')),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Requests by route'), h('span', { class: 'muted small' }, 'refreshes every 5 seconds')),
       rq.routes.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Route'), h('th', { class: 'num' }, 'Requests'), h('th', { class: 'num' }, 'Errors'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th'), h('th', { class: 'num' }, '99th'), h('th', { class: 'num' }, 'Slowest'))),
         h('tbody', {}, rq.routes.map((r) => { const [verb, path] = r.route.split(' '); return h('tr', {}, h('td', { class: 'nowrap' }, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)),
           h('td', { class: 'num mono' }, int(r.count)), h('td', { class: `num mono${r.errors ? ' bad-text' : ''}` }, int(r.errors)), h('td', { class: 'num mono' }, micros(r.p50_us)), h('td', { class: 'num mono' }, micros(r.p95_us)), h('td', { class: 'num mono' }, micros(r.p99_us)), h('td', { class: 'num mono' }, micros(r.max_us))); }))))
         : h('div', { class: 'empty' }, h('b', {}, 'No requests yet')),
-      h('p', { class: 'muted small caption', style: 'padding-top:10px' }, 'Time spent handling each request inside the server, from every call since it started. Percentiles are exact below 16 µs and within an eighth above.'))];
+      h('p', { class: 'muted small caption', style: 'padding-top:10px' }, `Time spent handling each request inside the server, from every call since ${when(rq.since)}${st.data.persistent ? ', kept across restarts' : ''}. Percentiles are exact below 16 µs and within an eighth above.`))];
 }
 
 function adminKeys() {
@@ -922,10 +922,10 @@ function adminSlow() {
   const ms = h('input', { type: 'number', id: 'slow-ms', min: 0, max: 600000, step: 'any', value: sl.threshold_ms, style: 'width:110px' });
   const save = () => adminDo('slow', async () => { const r = await api('/api/admin/settings', { body: { slow_query_ms: Number(ms.value) } }); return `Searches that take ${r.slow_query_ms} ms or longer are now noted.`; });
   ms.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
-  return [h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Slowest recent searches'), h('span', { class: 'muted small' }, `${int(sl.seen)} noted since start · the latest ${sl.capacity} are kept`)),
+  return [h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Slowest recent searches'), h('span', { class: 'muted small' }, `${int(sl.seen)} noted since ${when(sl.since)} · the latest ${sl.capacity} are kept`)),
     h('div', { class: 'card-body', style: 'border-bottom:1px solid var(--line)' }, h('div', { class: 'inline-form' }, h('div', { class: 'f' }, h('label', { for: 'slow-ms' }, 'Note a search that takes at least (ms)'), ms), h('button', { type: 'button', class: 'primary', onclick: save }, 'Save threshold'),
       h('button', { type: 'button', onclick: () => loadAdmin() }, 'Refresh'), sl.entries.length ? h('button', { type: 'button', class: 'ghost', onclick: () => adminDo('slow', async () => { await api('/api/admin/slow', { method: 'DELETE' }); return 'Slow query log cleared.'; }) }, 'Clear log') : null),
-      h('p', { class: 'muted small', style: 'margin-top:10px' }, 'The threshold is kept across restarts; the log itself is held in memory. Set it to 0 to note every search.')),
+      h('p', { class: 'muted small', style: 'margin-top:10px' }, `${sl.persistent ? 'The threshold and the log are kept across restarts.' : 'The threshold and the log are held in memory until the server stops.'} Set the threshold to 0 to note every search.`)),
     sl.entries.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { class: 'num' }, 'Took'), h('th', {}, 'Query'), h('th', {}, 'Collection'), h('th', {}, 'Plan'), h('th', { class: 'num' }, 'Searched'), h('th', { class: 'num' }, 'In the engine'), h('th', {}, 'When'))),
       h('tbody', {}, sl.entries.map((e) => h('tr', {}, h('td', { class: 'num mono' }, h('b', {}, micros(e.total_us))),
         h('td', { class: 'wrap' }, e.text ? e.text : e.like != null ? [h('span', { class: 'muted' }, 'like '), h('span', { class: 'mono' }, String(e.like))] : h('span', { class: 'muted' }, e.has_vector ? '(vector only)' : '(no text)'), e.filter && h('div', { class: 'muted small mono' }, `filter ${e.filter}`)),
@@ -933,7 +933,7 @@ function adminSlow() {
         h('td', { class: 'nowrap' }, h('span', { class: 'pill plain' }, e.exact && e.plan === 'exact' ? 'exact scan, as asked' : planName(e.plan)), h('div', { class: 'muted small', style: 'margin-top:3px' }, `${e.mode} · top ${e.k}${e.ef != null && e.plan === 'graph' ? ` · ef ${e.ef}` : ''}`)),
         h('td', { class: 'num mono' }, e.matched < e.total ? `${int(e.matched)} of ${int(e.total)}` : int(e.total)),
         h('td', { class: 'num mono' }, micros(e.engine_us)), h('td', { class: 'nowrap', title: when(e.at) }, ago(e.at)))))))
-      : h('div', { class: 'empty' }, h('b', {}, 'Nothing slow'), `No search has taken ${sl.threshold_ms} ms or longer ${sl.seen ? 'since the log was cleared' : 'since the server started'}.`))];
+      : h('div', { class: 'empty' }, h('b', {}, 'Nothing slow'), `No search has taken ${sl.threshold_ms} ms or longer ${sl.seen ? 'since the log was cleared' : `since ${when(sl.since)}`}.`))];
 }
 
 function adminAudit() {

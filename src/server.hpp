@@ -630,13 +630,17 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
 
   svr.Get("/api/admin/slow", api("GET /api/admin/slow", [admin, onlyParams, wholeParam](const Request& req, Response&) {
     onlyParams(req, {"limit"});
-    return admin->slow.toJson(std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 50), 1), SlowLog::kKept));
+    json out = admin->slow.toJson(std::min<size_t>(std::max<size_t>(wholeParam(req, "limit", 50), 1), SlowLog::kKept));
+    out["since"] = admin->metrics.since();
+    out["persistent"] = admin->persistent();
+    return out;
   }));
 
   svr.Delete("/api/admin/slow", api("DELETE /api/admin/slow", [admin, audited](const Request& req, Response&) {
     return audited(req, "slow-log.clear", "", [&](json& detail) {
       const size_t n = admin->slow.clear();
       detail = {{"entries", n}};
+      admin->saveStats();   // now, or a crash would bring them back
       return json{{"cleared", n}};
     });
   }));

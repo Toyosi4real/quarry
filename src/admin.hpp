@@ -712,8 +712,8 @@ class Snapshots {
 
 // Requests and how long they took, for one route. Times go into buckets that
 // are exact below 16 microseconds and within an eighth above, so percentiles
-// cover every request since the start in a fixed, small amount of memory, and
-// recording one takes no lock.
+// cover every request counted in a fixed, small amount of memory, and recording
+// one takes no lock.
 struct RouteStats {
   static constexpr size_t kBuckets = 16 + 60 * 8;
 
@@ -764,6 +764,28 @@ struct RouteStats {
             {"max_us", maxUs.load(std::memory_order_relaxed)}};
   }
 
+  // The counters as they are kept in a file: of the buckets, those in use.
+  json save() const {
+    json used = json::array();
+    for (size_t i = 0; i < kBuckets; ++i)
+      if (const uint64_t n = buckets[i].load(std::memory_order_relaxed)) used.push_back(json::array({i, n}));
+    return {{"route", route}, {"count", count.load(std::memory_order_relaxed)}, {"errors", errors.load(std::memory_order_relaxed)},
+            {"total_us", totalUs.load(std::memory_order_relaxed)}, {"max_us", maxUs.load(std::memory_order_relaxed)}, {"buckets", std::move(used)}};
+  }
+
+  // Adds what save() wrote. Anything else is passed over whole.
+  void restore(const json& j) {
+    for (const char* k : {"count", "errors", "total_us", "max_us"}) if (!j.contains(k) || !j[k].is_number_unsigned()) return;
+    if (!j.contains("buckets") || !j["buckets"].is_array()) return;
+    for (const json& b : j["buckets"])
+      if (!b.is_array() || b.size() != 2 || !b[0].is_number_unsigned() || !b[1].is_number_unsigned() || b[0].get<uint64_t>() >= kBuckets) return;
+    for (const json& b : j["buckets"]) buckets[b[0].get<size_t>()].fetch_add(b[1].get<uint64_t>(), std::memory_order_relaxed);
+    count.fetch_add(j["count"].get<uint64_t>(), std::memory_order_relaxed);
+    errors.fetch_add(j["errors"].get<uint64_t>(), std::memory_order_relaxed);
+    totalUs.fetch_add(j["total_us"].get<uint64_t>(), std::memory_order_relaxed);
+    maxUs.store(std::max(maxUs.load(std::memory_order_relaxed), j["max_us"].get<uint64_t>()), std::memory_order_relaxed);
+  }
+
   const std::string route;
   std::atomic<uint64_t> count{0}, errors{0}, totalUs{0}, maxUs{0};
   std::array<std::atomic<uint64_t>, kBuckets> buckets{};
@@ -775,8 +797,32 @@ class Metrics {
   RouteStats& route(const std::string& label) {
     std::lock_guard lk(mu_);
     for (RouteStats& r : routes_) if (r.route == label) return r;
-    return routes_.emplace_back(label);
+    RouteStats& made = routes_.emplace_back(label);
+    for (const json& r : earlier_) if (r["route"] == label) made.restore(r);
+    return made;
   }
+
+  json save() const {
+    std::lock_guard lk(mu_);
+    json routes = json::array();
+    for (const RouteStats& r : routes_) if (r.count.load(std::memory_order_relaxed)) routes.push_back(r.save());
+    return {{"since", since_}, {"unauthorised", unauthorised.load(std::memory_order_relaxed)},
+            {"forbidden", forbidden.load(std::memory_order_relaxed)}, {"routes", std::move(routes)}};
+  }
+
+  // Takes what an earlier run saved. Its routes are held until each is asked
+  // for by name, so one that this version does not have is let go.
+  void restore(const json& j) {
+    if (!j.is_object() || !j.contains("since") || !j["since"].is_number_integer() || !j.contains("routes") || !j["routes"].is_array()) return;
+    std::lock_guard lk(mu_);
+    since_ = std::clamp(j["since"].get<long long>(), 0LL, since_);
+    if (j.contains("unauthorised") && j["unauthorised"].is_number_unsigned()) unauthorised = j["unauthorised"].get<uint64_t>();
+    if (j.contains("forbidden") && j["forbidden"].is_number_unsigned()) forbidden = j["forbidden"].get<uint64_t>();
+    for (const json& r : j["routes"]) if (r.is_object() && r.contains("route") && r["route"].is_string()) earlier_.push_back(r);
+  }
+
+  // When counting began, which may be several starts of the server ago.
+  long long since() const { std::lock_guard lk(mu_); return since_; }
 
   // Routes that have been called, busiest first.
   json toJson() const {
@@ -794,7 +840,7 @@ class Metrics {
     });
     const uint64_t noKey = unauthorised.load(std::memory_order_relaxed), readOnly = forbidden.load(std::memory_order_relaxed);
     return {{"total", total + noKey + readOnly}, {"errors", errors}, {"unauthorised", noKey}, {"forbidden", readOnly},
-            {"routes", std::move(routes)}};
+            {"since", since_}, {"routes", std::move(routes)}};
   }
 
   std::atomic<uint64_t> unauthorised{0}, forbidden{0};   // turned away before reaching a route
@@ -802,10 +848,12 @@ class Metrics {
  private:
   mutable std::mutex mu_;
   std::deque<RouteStats> routes_;
+  std::vector<json> earlier_;
+  long long since_ = nowMs();
 };
 
 // The slowest recent searches. A search that takes at least the threshold is
-// noted with its plan and timing; the most recent ones are kept in memory.
+// noted with its plan and timing; the most recent ones are kept.
 class SlowLog {
  public:
   static constexpr size_t kKept = 200;
@@ -827,6 +875,29 @@ class SlowLog {
     const size_t n = entries_.size();
     entries_.clear();
     return n;
+  }
+
+  json save() const {
+    std::lock_guard lk(mu_);
+    return {{"seen", seen_}, {"entries", entries_}};
+  }
+
+  // Takes what save() wrote, passing over entries that are not whole: the
+  // console and the sorting below count on these fields.
+  void restore(const json& j) {
+    if (!j.is_object() || !j.contains("entries") || !j["entries"].is_array()) return;
+    std::lock_guard lk(mu_);
+    for (const json& e : j["entries"]) {
+      if (!e.is_object()) continue;
+      bool whole = e.contains("total_us") && e["total_us"].is_number_unsigned();
+      for (const char* k : {"at", "engine_us", "k", "matched", "total"}) whole = whole && e.contains(k) && e[k].is_number();
+      for (const char* k : {"collection", "mode", "plan"}) whole = whole && e.contains(k) && e[k].is_string();
+      if (!whole) continue;
+      entries_.push_back(e);
+      if (entries_.size() > kKept) entries_.pop_front();
+    }
+    seen_ = entries_.size();
+    if (j.contains("seen") && j["seen"].is_number_unsigned()) seen_ = std::max(seen_, j["seen"].get<uint64_t>());
   }
 
   // Slowest first.
@@ -904,7 +975,29 @@ class Admin {
     std::ifstream f(dir_ + "/settings.json");
     const json j = f ? json::parse(f, nullptr, false) : json();
     if (j.is_object() && j.contains("slow_query_ms") && j["slow_query_ms"].is_number()) slow.setThresholdMs(j["slow_query_ms"].get<double>());
+    // So do counts and slow queries: a server must not fail to start over them.
+    if (std::ifstream s(statsFile()); s) {
+      const json kept = json::parse(s, nullptr, false);
+      if (kept.is_object()) {
+        metrics.restore(kept.value("requests", json()));
+        slow.restore(kept.value("slow", json()));
+      } else std::fprintf(stderr, "quarry: %s cannot be read, so request counts and slow queries start again\n", statsFile().c_str());
+    }
   }
+
+  // Writes the request counts and the slow query log to one file, replacing
+  // the last: its size depends on the number of routes and of slow queries
+  // kept, not on how long the server has run. Searches are in it, so it is
+  // readable by its owner only.
+  void saveStats() {
+    if (dir_.empty()) return;
+    std::lock_guard lk(statsMu_);
+    const std::string text = json{{"requests", metrics.save()}, {"slow", slow.save()}}.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+    if (text == statsSaved_) return;
+    writeFileAtomically(statsFile(), text, true);
+    statsSaved_ = text;
+  }
+  std::string statsFile() const { return dir_ + "/stats.json"; }
 
   // How long a search must take to be noted as slow. Kept across restarts.
   void setSlowQueryMs(double ms) {
@@ -927,6 +1020,8 @@ class Admin {
   }
 
   std::string dir_;
+  std::mutex statsMu_;
+  std::string statsSaved_;   // what the file holds
 
  public:
   KeyStore keys;
