@@ -348,10 +348,10 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post("/api/collections", api("POST /api/collections", [&db, body, audited](const Request& req, Response& res) {
     const json settings = body(req);
     const Config cfg = Database::parseConfig(settings);
-    refuseUnknown(settings, "the collection settings", {"name", "dim", "metric", "embedder", "m", "ef_construction"});
+    refuseUnknown(settings, "the collection settings", {"name", "dim", "metric", "embedder", "m", "ef_construction", "quantisation"});
     return audited(req, "collection.create", cfg.name, [&](json& detail) {
       auto c = db.create(cfg);
-      detail = {{"dim", cfg.dim}, {"metric", metricName(cfg.metric)}, {"embedder", cfg.embedder}};
+      detail = {{"dim", cfg.dim}, {"metric", metricName(cfg.metric)}, {"embedder", cfg.embedder}, {"quantisation", cfg.quantisation}};
       res.status = 201;
       return c->stats();
     });

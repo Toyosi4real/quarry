@@ -3267,6 +3267,218 @@ void testCharacterLimits() {
   CHECK_THROWS(c.upsert(json::array({{{"id", times(257, "a")}, {"text", "desk"}}})));
 }
 
+// Every true distance lies between the bounds that its code gives.
+void testQuantiseBounds() {
+  std::mt19937_64 rng(11);
+  std::normal_distribution<float> nd;
+  size_t outside = 0;
+  for (const size_t dim : {2, 3, 16, 31, 128, 1000}) {
+    for (const float size : {1.0f, 1e-30f, 1e-40f, 1e5f, 1e16f}) {
+      for (int round = 0; round < 40; ++round) {
+        std::vector<float> q(dim), v(dim);
+        // Sometimes the query is right beside the vector, sometimes far from it.
+        for (size_t j = 0; j < dim; ++j) { v[j] = nd(rng) * size; q[j] = round % 2 ? v[j] * 1.001f : nd(rng) * size * float(round + 1); }
+        if (round == 0) std::fill(v.begin(), v.end(), 0.0f);
+        for (const Metric m : {Metric::Cosine, Metric::Dot, Metric::L2}) {
+          if (m == Metric::Cosine && (!normalize(q.data(), dim) || !normalize(v.data(), dim))) continue;
+          std::vector<int8_t> code(dim), other(dim);
+          const Code c{code.data(), quantise(v.data(), code.data(), dim)};
+          const Bounds b = boundsOf(m, distance(m, q.data(), c, dim), std::sqrt(dot(q.data(), q.data(), dim)), c, dim);
+          const float d = distance(m, q.data(), v.data(), dim);
+          outside += d >= b.least && d <= b.most ? 0 : 1;
+          if (m != Metric::Cosine) continue;
+          const Code p{other.data(), quantise(q.data(), other.data(), dim)};
+          outside += std::fabs(distance(m, p, c, dim) - d) <= 0.02f * std::sqrt(float(dim)) / 2 ? 0 : 1;
+        }
+      }
+    }
+  }
+  CHECK(outside == 0);
+  // The longest vectors a collection takes.
+  std::vector<float> big(4, 4.5e18f), back(4, -4.5e18f);
+  std::vector<int8_t> a(4), z(4);
+  const Code ca{a.data(), quantise(big.data(), a.data(), 4)}, cz{z.data(), quantise(back.data(), z.data(), 4)};
+  CHECK(std::isfinite(distance(Metric::L2, ca, cz, 4)));
+  const Bounds far = boundsOf(Metric::L2, distance(Metric::L2, big.data(), cz, 4), 9e18f, cz, 4);
+  CHECK(far.least <= far.most && far.least >= 0);
+}
+
+// Whether verification passes everything but the settings file, which only a
+// database writes.
+bool sound(const Collection& c) {
+  const json r = c.verify();
+  return std::all_of(r["checks"].begin(), r["checks"].end(), [](const json& x) { return x["status"] == "ok" || x["name"] == "Settings file"; });
+}
+
+// A quantised collection beside one with the same documents that is not.
+void testQuantisedSearch() {
+  const std::string dir = tempDir("quantised");
+  const size_t n = 2500, dim = 48;
+  for (const char* metric : {"cosine", "dot", "l2"}) {
+    const std::string where = dir + "/" + metric;
+    Config plainCfg = Database::parseConfig({{"name", "plain"}, {"dim", dim}, {"metric", metric}, {"embedder", "none"}});
+    Config codedCfg = plainCfg;
+    codedCfg.quantisation = "int8";
+    Collection plain(plainCfg, where + "-plain");
+    auto coded = std::make_unique<Collection>(codedCfg, where + "-coded");
+    const std::vector<float> data = randomVectors(n, dim, 21, false), queries = randomVectors(30, dim, 22, false);
+    auto slice = [](const std::vector<float>& from, size_t i) { return std::vector<float>(from.begin() + long(i * dim), from.begin() + long((i + 1) * dim)); };
+    json docs = json::array();
+    for (size_t i = 0; i < n; ++i)   // every 50th is a copy of the one before, and some share a code but not a vector
+      docs.push_back({{"id", i}, {"vector", slice(data, i % 50 == 1 ? i - 1 : i)}, {"text", i % 3 ? "lamp" : "oak desk"}, {"meta", {{"n", i % 7}}}});
+    for (size_t i = 2; i < n; i += 50) { docs[i]["vector"] = docs[i - 2]["vector"]; docs[i]["vector"][0] = docs[i]["vector"][0].get<float>() * 1.000001f; }
+    auto same = [&] {
+      bool all = true;
+      for (size_t i = 0; i < 30; ++i) {
+        const json q = slice(queries, i);
+        // An exact scan, filtered or not, gives the same hits and scores to the
+        // last digit; so does the graph when it looks widely enough.
+        for (json ask : {json{{"exact", true}, {"k", 20}}, json{{"filter", {{"n", 3}}}, {"k", 7}}, json{{"ef", 2500}, {"k", 10}, {"explain", true}},
+                         json{{"ef", 2500}, {"k", 5}, {"filter", {{"n", {{"ne", 3}}}}}, {"text", "desk"}, {"explain", true}}, json{{"like", i * 5}, {"exact", true}, {"fields", {"vector"}}}}) {
+          if (!ask.contains("like")) ask["vector"] = q;
+          const json a = answer(plain.search(ask)), b = answer(coded->search(ask));
+          if (a == b) continue;
+          all = false;
+          std::printf("    %s differs for %s\n", metric, ask.dump().substr(0, 80).c_str());
+        }
+      }
+      return all;
+    };
+    for (Collection* c : {&plain, coded.get()}) c->upsert(docs);
+    CHECK(same());
+    CHECK(coded->get("7", true) == plain.get("7", true) && coded->list("", 50, true) == plain.list("", 50, true));
+    const json s = coded->stats(), p = plain.stats();
+    CHECK(s["quantisation"] == "int8" && p["quantisation"] == "none" && s["full_vector_bytes"] == p["vector_bytes"]);
+    CHECK(s["vector_bytes"] == n * (dim + 12) && p["vector_bytes"] == n * dim * 4);   // the code, its scale and where the vector is on disk
+    CHECK(sound(*coded));
+
+    // Sent again nothing is written; changed by the last digit it is, though the code may be the same.
+    size_t unchanged = 0;
+    CHECK(coded->upsert(docs, &unchanged) == n && unchanged == n && coded->stats()["log_bytes"] == s["log_bytes"]);
+    json nudged = docs[9];
+    nudged["vector"][0] = std::nextafter(nudged["vector"][0].get<float>(), 100.0f);
+    nudged["vector"][1] = nudged["vector"][1].get<float>() * 1.00001f;
+    for (Collection* c : {&plain, coded.get()}) {
+      c->upsert(json::array({nudged}), &unchanged);
+      CHECK(unchanged == 0);
+      c->patchMeta("12", {{"n", 3}});
+      for (size_t i = 0; i < n; i += 5) c->remove(std::to_string(i + 1));
+    }
+    CHECK(same());
+    CHECK(coded->compact() == plain.compact() && same() && sound(*coded));
+    for (Collection* c : {&plain, coded.get()}) c->upsert(json::array({docs[1], docs[6]}));   // written after the new log took over
+    CHECK(same() && coded->snapshot());
+    for (const bool withGraph : {true, false}) {
+      coded.reset();
+      if (!withGraph) fs::remove(where + "-coded/graph.snap");
+      coded = std::make_unique<Collection>(codedCfg, where + "-coded");
+      CHECK(coded->loadedFromSnapshot() == withGraph && same() && sound(*coded));
+    }
+    CHECK(coded->map(100)["points"].size() == 100 && coded->search({{"vector", slice(queries, 0)}})["hits"][0].contains("xy"));
+  }
+  fs::remove_all(dir);
+}
+
+void testQuantisedFiles() {
+  const std::string root = tempDir("quantised-files");
+  {
+    Database db(root);
+    Admin admin(root);
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    CHECK(post("/api/collections", {{"name", "q"}, {"quantisation", "int4"}})->status == 400);
+    CHECK(post("/api/collections", {{"name", "q"}, {"quantisation", true}})->status == 400);
+    CHECK(post("/api/collections", {{"name", "plain"}, {"dim", 64}, {"quantisation", "none"}})->status == 201);
+    CHECK(slurp(root + "/plain/config.json").find("quantisation") == std::string::npos);   // as older versions wrote it
+    auto r = post("/api/collections", {{"name", "q"}, {"dim", 64}, {"quantisation", "int8"}});
+    CHECK(r && r->status == 201 && json::parse(r->body)["quantisation"] == "int8");
+    auto c = db.get("q");
+    json docs = json::array();
+    for (uint64_t i = 0; i < 1200; ++i) docs.push_back(demo::product(i));
+    c->upsert(docs);
+    db.get("plain")->upsert(docs);
+    for (uint64_t i = 0; i < 1200; i += 9) c->remove(demo::product(i)["id"]);
+
+    // The benchmark gives accuracy beside that of the same graph with full vectors.
+    r = post("/api/collections/q/bench", {{"queries", 100}, {"efs", {16, 200}}});
+    const json bench = json::parse(r->body);
+    CHECK(r->status == 200 && bench["quantisation"] == "int8" && bench["vector_bytes"].get<double>() * 3 < bench["full_vector_bytes"].get<double>());
+    for (const json& run : bench["runs"]) CHECK(run["recall_unquantised"].get<double>() > 0.9 && std::fabs(run["recall"].get<double>() - run["recall_unquantised"].get<double>()) < 0.05);
+    CHECK(bench["runs"][1]["recall"] > 0.99);
+    CHECK(!json::parse(post("/api/collections/plain/bench", {{"queries", 10}, {"efs", {16}}})->body)["runs"][0].contains("recall_unquantised"));
+
+    // A snapshot is restored quantised, and answers the same.
+    const json ask = {{"text", "wireless headphones"}, {"k", 10}, {"explain", true}};
+    CHECK(post("/api/admin/snapshots", {{"collection", "q"}, {"name", "s"}})->status == 201);
+    CHECK(post("/api/admin/snapshots/s/restore", {{"as", "again"}})->status == 201);
+    CHECK(db.get("again")->config().quantised() && answer(db.get("again")->search(ask)) == answer(c->search(ask)));
+
+    // A full vector that changed on disk is found, and one that is gone is an
+    // error that says so rather than a wrong answer.
+    const std::string log = root + "/q/docs.log";
+    const auto size = fs::file_size(log);
+    c->upsert(json::array({{{"id", "last"}, {"text", "zebra crossing"}}}));
+    const auto grown = fs::file_size(log);
+    flipByte(log, grown - 2);
+    json v = c->verify();
+    CHECK(checkStatus(v, "Vectors") == "fail" && checkStatus(v, "Log file") == "fail" && checkStatus(v, "Graph") == "ok");
+    flipByte(log, grown - 2);
+    CHECK(c->verify()["status"] == "ok");
+    fs::resize_file(log, size);
+    v = c->verify();
+    CHECK(checkStatus(v, "Vectors") == "fail" && checkStatus(v, "Log file") == "fail");
+    r = post("/api/collections/q/search", {{"text", "zebra crossing"}});
+    CHECK(r && r->status == 500 && r->body.find("cannot read a vector back from docs.log") != std::string::npos);
+  }
+  // Without a data directory there is nowhere for the full vectors to be.
+  Database memory("");
+  bool said = false;
+  try { memory.create(Database::parseConfig({{"name", "q"}, {"quantisation", "int8"}})); }
+  catch (const std::invalid_argument& e) { said = std::string(e.what()).find("needs a server with a data directory") != std::string::npos; }
+  CHECK(said && memory.list().empty());
+  fs::remove_all(root);
+}
+
+// Searches read full vectors from the log while it is replaced by another.
+void testQuantisedDuringCompaction() {
+  const std::string dir = tempDir("quantised-busy");
+  Config cfg;
+  cfg.name = "q"; cfg.dim = 32; cfg.quantisation = "int8";
+  {
+    Collection c(cfg, dir);
+    json docs = json::array();
+    for (uint64_t i = 0; i < 1500; ++i) docs.push_back(demo::product(i));
+    c.upsert(docs);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> wrong{0}, done{0};
+    std::vector<std::thread> readers;
+    for (uint64_t t = 0; t < 3; ++t) readers.emplace_back([&, t] {
+      for (uint64_t i = t; !stop; i = (i + 7) % 500) {
+        // These documents stay, so each is always the one nearest to itself.
+        const json d = demo::product(i * 3);
+        try {
+          const json got = c.search({{"vector", (*c.get(d["id"], true))["vector"]}, {"exact", true}, {"k", 1}});
+          if (!(got["hits"][0]["score"].get<double>() > 0.99999)) ++wrong;
+        } catch (const std::exception&) { ++wrong; }
+        ++done;
+      }
+    });
+    for (uint64_t round = 1; round < 3; ++round) {
+      for (uint64_t i = round; i < 1500; i += 3) c.remove(demo::product(i)["id"]);
+      CHECK(c.compact() > 0);
+      c.upsert(docs);
+    }
+    while (done < 30) std::this_thread::yield();
+    stop = true;
+    for (auto& t : readers) t.join();
+    CHECK(wrong == 0 && sound(c));
+  }
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3350,6 +3562,10 @@ int main(int argc, char** argv) {
     {"changing some of the metadata of a document", testPatchMeta},
     {"choosing what each hit carries", testSearchFields},
     {"limits given in characters count characters, not bytes", testCharacterLimits},
+    {"8-bit codes bound the true distance", testQuantiseBounds},
+    {"a quantised collection answers as one that is not", testQuantisedSearch},
+    {"quantised collections: API, benchmark, snapshots and damaged files", testQuantisedFiles},
+    {"quantised searches go on while the log is replaced", testQuantisedDuringCompaction},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

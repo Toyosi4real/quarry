@@ -114,6 +114,36 @@ inline void writeFileAtomically(const std::string& path, const std::string& cont
   syncDirectory(parentOf(path));
 }
 
+// Reads parts of a file at any offset, from several threads at once. It goes on
+// reading the file it opened even after another has taken its name.
+class FileReader {
+ public:
+  FileReader() = default;
+  FileReader(const FileReader&) = delete;
+  FileReader& operator=(const FileReader&) = delete;
+  ~FileReader() { if (fd_ >= 0) ::close(fd_); }
+
+  void open(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) throw std::runtime_error("cannot open " + path + ": " + std::strerror(errno));
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = fd;
+  }
+  void swap(FileReader& other) { std::swap(fd_, other.fd_); }
+
+  void read(uint64_t offset, void* to, size_t n) const {
+    for (size_t done = 0; done < n;) {
+      const ssize_t got = ::pread(fd_, static_cast<char*>(to) + done, n - done, off_t(offset + done));
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) throw std::runtime_error(std::string("cannot read a vector back from docs.log: ") + (got < 0 ? std::strerror(errno) : "the file is shorter than it was"));
+      done += size_t(got);
+    }
+  }
+
+ private:
+  int fd_ = -1;
+};
+
 // Little helpers for building and reading record payloads.
 struct Writer {
   std::string buf;
@@ -136,6 +166,7 @@ struct Reader {
 class Wal {
  public:
   static constexpr uint32_t kMaxRecord = 64u << 20;
+  static constexpr uint64_t kHead = 8;   // bytes before each payload
 
   Wal() = default;
   Wal(const Wal&) = delete;

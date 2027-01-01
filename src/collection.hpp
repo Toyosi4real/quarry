@@ -46,19 +46,27 @@ struct Config {
   std::string embedder = "hash";  // "hash" or "none"
   int M = 16;
   int efConstruction = 200;
+  std::string quantisation = "none";  // "none" or "int8"
 
+  bool quantised() const { return quantisation != "none"; }
+  // Quantisation is left out when there is none, as in the settings files
+  // written before there was a choice.
   json toJson() const {
-    return {{"name", name}, {"dim", dim}, {"metric", metricName(metric)}, {"embedder", embedder},
-            {"m", M}, {"ef_construction", efConstruction}};
+    json out = {{"name", name}, {"dim", dim}, {"metric", metricName(metric)}, {"embedder", embedder},
+                {"m", M}, {"ef_construction", efConstruction}};
+    if (quantised()) out["quantisation"] = quantisation;
+    return out;
   }
 };
 
 class Collection {
  public:
-  // An empty `dir` keeps everything in memory.
+  // An empty `dir` keeps everything in memory, which a quantised collection
+  // cannot do: its full vectors are on disk.
   Collection(Config cfg, std::string dir)
-      : cfg_(std::move(cfg)), dir_(std::move(dir)),
-        hnsw_(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena_) {
+      : cfg_(std::move(cfg)), dir_(std::move(dir)), codes_(cfg_.dim), hnsw_(newGraph(arena_, codes_)) {
+    if (cfg_.quantised() && dir_.empty())
+      throw std::invalid_argument("a quantised collection keeps its full vectors on disk, so it needs a server with a data directory");
     if (!dir_.empty()) load();
   }
   Collection(const Collection&) = delete;
@@ -124,7 +132,7 @@ class Collection {
     p.doc.meta.merge_patch(patch);
     p.meta = p.doc.meta.dump();
     if (p.meta.size() > (1u << 20)) throw std::invalid_argument("'meta' would be longer than 1 MB");
-    p.vec.assign(vec(it->second), vec(it->second) + cfg_.dim);
+    p.vec = fullVector(it->second);
     if (!isStored(p)) {
       std::vector<Prepared> one;
       one.push_back(std::move(p));
@@ -311,7 +319,7 @@ class Collection {
       const auto it = idmap_.find(like);
       if (it == idmap_.end()) throw NotFound("no document with id '" + like + "'");
       itself = it->second;
-      if (useVector) q.assign(vec(itself), vec(itself) + cfg_.dim);
+      if (useVector) q = fullVector(itself);
     }
     const std::vector<uint8_t>* allow = nullptr;
     std::shared_ptr<const Kept> kept;
@@ -350,7 +358,7 @@ class Collection {
       if (useVector) {
         bool exact = wantExact || (!filter.empty() && matched <= exactLimit);
         if (exact) { vhits = exactScan(q.data(), want, allow); plan = "exact"; }
-        else { vhits = hnsw_.search(q.data(), want, std::max(ef, want), allow); plan = "graph"; }
+        else { vhits = graphSearch(q.data(), want, std::max(ef, want), allow); plan = "graph"; }
         leaveOut(vhits);
       }
       if (useKeyword) { khits = bm25_.search(terms, want, allow); leaveOut(khits); }
@@ -397,22 +405,23 @@ class Collection {
 
     const std::shared_ptr<const Basis> basis = currentBasis();
     json hits = json::array();
+    std::vector<float> scratch;
     for (const Row& r : ranked) {
       const Doc& d = docs_[r.iid];
       json h = {{"id", d.id}, {"score", r.score}};
       if (withText) h["text"] = d.text;
       if (withMeta) h["meta"] = d.meta;
-      if (withVector) h["values"] = std::vector<float>(vec(r.iid), vec(r.iid) + cfg_.dim);
+      if (withVector) h["values"] = fullVector(r.iid);
       h["vector"] = r.vrank ? json{{"rank", r.vrank}, {"similarity", r.vsim}} : json();
       h["keyword"] = r.krank ? json{{"rank", r.krank}, {"score", r.kscore}} : json();
-      if (basis) { auto xy = project(*basis, vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
+      if (basis) { auto xy = project(*basis, near(r.iid, scratch)); h["xy"] = {xy.first, xy.second}; }
       if (explain) {
         json e = {{"score", r.score}};
         std::string byVector, byKeyword;
         if (useVector) {
           // A hit that only the keyword list found is still measured against
           // the query, so the panel can say how far outside the list it fell.
-          const float dist = r.vrank ? r.vdist : distance(cfg_.metric, q.data(), vec(r.iid), cfg_.dim);
+          const float dist = r.vrank ? r.vdist : distance(cfg_.metric, q.data(), full(r.iid, scratch), cfg_.dim);
           e["vector"] = {{"rank", r.vrank ? json(r.vrank) : json()}, {"distance", dist},
                          {"similarity", r.vrank ? r.vsim : similarity(cfg_.metric, dist)},
                          {"metric", metricName(cfg_.metric)}, {"candidates", vhits.size()}};
@@ -493,7 +502,9 @@ class Collection {
     out["avg_degree"] = hs.avgDegree;
     out["degree_hist"] = hs.degreeHist;
     out["repeated_vectors"] = hs.copies;   // entries whose vector is exactly that of an earlier one
-    out["vector_bytes"] = arena_.size() * sizeof(float);
+    out["quantisation"] = cfg_.quantisation;
+    out["vector_bytes"] = vectorBytes();
+    out["full_vector_bytes"] = docs_.size() * cfg_.dim * sizeof(float);   // what they take, or would take, as 32-bit floats
     out["graph_bytes"] = hs.linkBytes;
     out["text_bytes"] = textBytes;
     out["terms"] = bm25_.terms();
@@ -537,12 +548,13 @@ class Collection {
     // itself: near real data, as real queries are, but not on top of a document.
     std::mt19937_64 rng(0xbe9c4);
     float scale = 0;
-    for (size_t i = 0; i < 32; ++i) { const float* v = vec(liveIds[rng() % liveIds.size()]); scale += std::sqrt(dot(v, v, cfg_.dim)); }
+    std::vector<float> scratch;
+    for (size_t i = 0; i < 32; ++i) { const float* v = full(liveIds[rng() % liveIds.size()], scratch); scale += std::sqrt(dot(v, v, cfg_.dim)); }
     scale /= 32.0f;
     std::normal_distribution<float> noise(0.0f, 0.5f * scale / std::sqrt(float(cfg_.dim)));
     std::vector<float> qs(queries * cfg_.dim);
     for (size_t i = 0; i < queries; ++i) {
-      const float* src = vec(liveIds[rng() % liveIds.size()]);
+      const float* src = full(liveIds[rng() % liveIds.size()], scratch);
       float* dst = qs.data() + i * cfg_.dim;
       for (size_t j = 0; j < cfg_.dim; ++j) dst[j] = src[j] + noise(rng);
       if (cfg_.metric == Metric::Cosine) normalize(dst, cfg_.dim);
@@ -566,21 +578,36 @@ class Collection {
       for (auto& h : hits) truth[i].push_back(h.second);
       std::sort(truth[i].begin(), truth[i].end());
     }
-    json out = {{"queries", queries}, {"k", k}, {"count", liveCount_}, {"dim", cfg_.dim}};
+    auto found = [&truth](size_t i, const std::vector<Hnsw::Cand>& hits) {
+      size_t n = 0;
+      for (const auto& h : hits) n += std::binary_search(truth[i].begin(), truth[i].end(), h.second) ? 1 : 0;
+      return n;
+    };
+    json out = {{"queries", queries}, {"k", k}, {"count", liveCount_}, {"dim", cfg_.dim}, {"quantisation", cfg_.quantisation},
+                {"vector_bytes", vectorBytes()}, {"full_vector_bytes", docs_.size() * cfg_.dim * sizeof(float)}};
     out["exact"] = summarise(times);
+    size_t wanted = 0;
+    for (const auto& t : truth) wanted += t.size();
+    auto share = [&wanted](size_t n) { return wanted ? double(n) / double(wanted) : 0.0; };
     json runs = json::array();
     for (size_t ef : efs) {
-      size_t found = 0, wanted = 0;
+      size_t right = 0;
       for (size_t i = 0; i < queries; ++i) {
         auto a = clock::now();
-        auto hits = hnsw_.search(qs.data() + i * cfg_.dim, k, ef, allow);
+        auto hits = graphSearch(qs.data() + i * cfg_.dim, k, ef, allow);
         times[i] = micros(a, clock::now());
-        for (auto& h : hits) found += std::binary_search(truth[i].begin(), truth[i].end(), h.second) ? 1 : 0;
-        wanted += truth[i].size();
+        right += found(i, hits);
       }
       json r = summarise(times);
       r["ef"] = ef;
-      r["recall"] = wanted ? double(found) / double(wanted) : 0.0;
+      r["recall"] = share(right);
+      // The same graph walked by full vectors, which are read from disk one at
+      // a time: what quantisation costs in accuracy, without loading them all.
+      if (cfg_.quantised()) {
+        size_t unquantised = 0;
+        for (size_t i = 0; i < queries; ++i) unquantised += found(i, graphSearch(qs.data() + i * cfg_.dim, k, ef, allow, true));
+        r["recall_unquantised"] = share(unquantised);
+      }
       runs.push_back(std::move(r));
     }
     out["runs"] = std::move(runs);
@@ -664,8 +691,9 @@ class Collection {
       out["group_field"] = field;
       out["groups"] = groups;
     }
+    std::vector<float> scratch;
     for (uint32_t i : sample) {
-      auto xy = project(*basis, vec(i));
+      auto xy = project(*basis, near(i, scratch));
       int g = -1;
       if (!field.empty() && docs_[i].meta.is_object()) {
         auto it = docs_[i].meta.find(field);
@@ -702,7 +730,7 @@ class Collection {
       std::string problem;
       size_t liveSeen = 0;
       for (uint8_t l : live_) liveSeen += l ? 1 : 0;
-      if (live_.size() != n || arena_.size() != n * size_t(cfg_.dim)) problem = "the document, vector and deletion tables have different lengths";
+      if (live_.size() != n || (cfg_.quantised() ? codes_.size() != n || where_.size() != n : arena_.size() != n * size_t(cfg_.dim))) problem = "the document, vector and deletion tables have different lengths";
       else if (liveSeen != liveCount_ || liveCount_ + dead_ != n) problem = "the count of live documents does not match the deletion table";
       else if (idmap_.size() != liveCount_) problem = "the id table has " + std::to_string(idmap_.size()) + " entries for " + std::to_string(liveCount_) + " live documents";
       else for (const auto& [id, iid] : idmap_)
@@ -715,18 +743,28 @@ class Collection {
 
     // Every stored number must be finite, and of length one where the metric assumes it.
     {
-      size_t notFinite = 0, notUnit = 0;
+      size_t notFinite = 0, notUnit = 0, notCoded = 0;
+      std::string unreadable;
+      std::vector<float> scratch;
+      std::vector<int8_t> code(cfg_.dim);
       for (size_t i = 0; i < n; ++i) {
-        const float* v = vec(uint32_t(i));
+        const float* v = nullptr;
+        try { v = full(uint32_t(i), scratch); } catch (const std::exception& e) { unreadable = e.what(); break; }
         bool finite = true;
         for (size_t j = 0; j < cfg_.dim; ++j) finite = finite && std::isfinite(v[j]);
         if (!finite) { ++notFinite; continue; }
-        if (cfg_.metric == Metric::Cosine && std::fabs(dot(v, v, cfg_.dim) - 1.0f) > 1e-3f) ++notUnit;
+        if (cfg_.metric == Metric::Cosine && std::fabs(dot(v, v, cfg_.dim) - 1.0f) > 1e-3f) { ++notUnit; continue; }
+        if (!cfg_.quantised()) continue;
+        const Code c = codes_[uint32_t(i)];
+        if (quantise(v, code.data(), cfg_.dim) != c.scale || std::memcmp(code.data(), c.v, cfg_.dim) != 0) ++notCoded;
       }
       const std::string shape = plural(n, "vector", "vectors") + " of " + std::to_string(cfg_.dim) + " dimensions";
-      if (notFinite) note("Vectors", "fail", plural(notFinite, "vector holds", "vectors hold") + " a value that is not a finite number");
+      if (!unreadable.empty()) note("Vectors", "fail", unreadable);
+      else if (notFinite) note("Vectors", "fail", plural(notFinite, "vector holds", "vectors hold") + " a value that is not a finite number");
       else if (notUnit) note("Vectors", "fail", plural(notUnit, "vector is", "vectors are") + " not of length one, which cosine distance assumes");
-      else note("Vectors", "ok", shape + ", all finite" + (cfg_.metric == Metric::Cosine ? " and of length one" : ""));
+      else if (notCoded) note("Vectors", "fail", "the 8-bit " + plural(notCoded, "copy in memory does", "copies in memory do") + " not match the full vector on disk");
+      else note("Vectors", "ok", shape + ", all finite" + (cfg_.metric == Metric::Cosine ? " and of length one" : "") +
+                                 (cfg_.quantised() ? "; each on disk matches its 8-bit copy in memory" : ""));
     }
 
     // Walk the whole graph.
@@ -782,18 +820,19 @@ class Collection {
         }
       });
       std::string problem;
+      std::vector<float> scratch;
       if (!s.exists) problem = "the file docs.log is missing";
       else if (s.error) problem = std::string("the file docs.log cannot be read: ") + std::strerror(s.error);
       else if (s.good != s.fileSize) problem = "the record at byte " + std::to_string(s.good) + " is cut short or fails its checksum; " + std::to_string(s.fileSize - s.good) + " bytes after it cannot be read";
       else if (s.fileSize != wal_.size()) problem = "the file docs.log is " + std::to_string(s.fileSize) + " bytes on disk but " + std::to_string(wal_.size()) + " were written";
       else if (malformed) problem = plural(malformed, "record passes its checksum but does", "records pass their checksums but do") + " not describe a document";
       else if (replayed.size() != idmap_.size()) problem = "replaying the log gives " + std::to_string(replayed.size()) + " documents, but " + std::to_string(idmap_.size()) + " are held in memory";
-      else for (const auto& [id, iid] : idmap_) {
+      else try { for (const auto& [id, iid] : idmap_) {
         const auto it = replayed.find(id);
         if (it == replayed.end()) { problem = "document '" + id + "' is in memory but not in the log"; break; }
-        const std::string record = documentRecord(docs_[iid].id, docs_[iid].text, docs_[iid].meta.dump(), vec(iid));
+        const std::string record = documentRecord(docs_[iid].id, docs_[iid].text, docs_[iid].meta.dump(), full(iid, scratch));
         if (crc32(record.data(), record.size()) != it->second) { problem = "document '" + id + "' in memory is not the one in the log"; break; }
-      }
+      } } catch (const std::exception& e) { problem = e.what(); }
       note("Log file", problem.empty() ? "ok" : "fail", problem.empty()
         ? plural(s.records, "record", "records") + " in " + std::to_string(s.fileSize) + " bytes, every checksum matches, and replaying them gives the " + plural(idmap_.size(), "document", "documents") + " in memory"
         : problem);
@@ -815,7 +854,7 @@ class Collection {
         rest << f.rdbuf();
         const std::string graph = rest.str();
         std::istringstream is(graph);
-        Hnsw saved(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena_);
+        Hnsw saved = newGraph(arena_, codes_);
         if (crc32(graph.data(), graph.size()) != crc) note("Graph file", "fail", "the file graph.snap fails its checksum");
         else if (offset > wal_.size()) note("Graph file", "fail", "the file graph.snap covers " + std::to_string(offset) + " bytes of log, more than the log holds");
         else if (!saved.load(is) || saved.size() != count) note("Graph file", "fail", "the file graph.snap passes its checksum but does not hold a graph for this collection");
@@ -924,14 +963,19 @@ class Collection {
     keep.reserve(liveCount_);
     for (uint32_t i = 0; i < docs_.size(); ++i) if (live_[i]) keep.push_back(i);
     std::vector<float> arena;
+    Codes codes(cfg_.dim);
+    std::vector<uint64_t> where;   // filled in as the new log is written
+    FileReader onDisk;
     std::unordered_map<std::string, uint32_t> idmap;
     Bm25 bm25;
-    Hnsw graph(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena);
-    arena.reserve(keep.size() * cfg_.dim);
+    Hnsw graph = newGraph(arena, codes);
+    if (cfg_.quantised()) { codes.reserve(keep.size()); where.reserve(keep.size()); }
+    else arena.reserve(keep.size() * cfg_.dim);
     idmap.reserve(keep.size());
     for (uint32_t i = 0; i < keep.size(); ++i) {
       const Doc& d = docs_[keep[i]];
-      arena.insert(arena.end(), vec(keep[i]), vec(keep[i]) + cfg_.dim);
+      if (cfg_.quantised()) codes.add(codes_[keep[i]]);
+      else arena.insert(arena.end(), vec(keep[i]), vec(keep[i]) + cfg_.dim);
       idmap[d.id] = i;
       bm25.add(i, tokenize(d.text));
       graph.insert(i);
@@ -946,11 +990,18 @@ class Collection {
         Wal fresh;
         fresh.open(tmp, [](std::string_view, uint64_t) {});
         size_t written = 0;
+        uint64_t end = 0;
+        std::vector<float> scratch;
         for (const uint32_t i : keep) {
-          fresh.append(documentRecord(docs_[i].id, docs_[i].text, docs_[i].meta.dump(), vec(i)));
+          const std::string record = documentRecord(docs_[i].id, docs_[i].text, docs_[i].meta.dump(), full(i, scratch));
+          fresh.append(record);
+          end += Wal::kHead + record.size();
+          if (cfg_.quantised()) where.push_back(end - vectorSize());
           if ((++written & 1023) == 0) fresh.sync();
         }
         fresh.sync();
+        // Searches read from the old file until the tables change places.
+        if (cfg_.quantised()) onDisk.open(tmp);
       } catch (...) {
         fs::remove(tmp, ec);
         throw;
@@ -975,6 +1026,9 @@ class Collection {
       for (const uint32_t i : keep) docs.push_back(std::move(docs_[i]));
       docs_.swap(docs);
       arena_.swap(arena);
+      codes_.swap(codes);
+      where_.swap(where);
+      onDisk_.swap(onDisk);
       live_.swap(live);
       idmap_.swap(idmap);
       std::swap(bm25_, bm25);
@@ -989,7 +1043,8 @@ class Collection {
   }
 
  private:
-  struct Prepared { Doc doc; std::string meta; std::vector<float> vec; };   // `meta` is doc.meta as text, for the log
+  // `meta` is doc.meta as text, for the log, and `where` the place of the vector there.
+  struct Prepared { Doc doc; std::string meta; std::vector<float> vec; uint64_t where = 0; };
   // Which documents a filter keeps, as the collection stood at `version`.
   struct Kept { std::string filter; uint64_t version = 0; std::vector<uint8_t> bitmap; size_t count = 0; };
 
@@ -1101,7 +1156,37 @@ class Collection {
 
   std::string walPath() const { return dir_ + "/docs.log"; }
   std::string snapshotPath() const { return dir_ + "/graph.snap"; }
+  size_t vectorSize() const { return size_t(cfg_.dim) * sizeof(float); }
+  Hnsw newGraph(const std::vector<float>& arena, const Codes& codes) const {
+    return cfg_.quantised() ? Hnsw(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &codes)
+                            : Hnsw(cfg_.dim, cfg_.metric, cfg_.M, cfg_.efConstruction, &arena);
+  }
+
+  // The stored vector, when all of them are in memory in full.
   const float* vec(uint32_t i) const { return arena_.data() + size_t(i) * cfg_.dim; }
+  // The stored vector to the last digit, read from the log into `scratch` if
+  // the collection is quantised.
+  const float* full(uint32_t i, std::vector<float>& scratch) const {
+    if (!cfg_.quantised()) return vec(i);
+    scratch.resize(cfg_.dim);
+    onDisk_.read(where_[i], scratch.data(), vectorSize());
+    return scratch.data();
+  }
+  std::vector<float> fullVector(uint32_t i) const {
+    std::vector<float> scratch;
+    const float* v = full(i, scratch);
+    return std::vector<float>(v, v + cfg_.dim);
+  }
+  // The stored vector as far as memory holds it: good enough for a picture.
+  const float* near(uint32_t i, std::vector<float>& scratch) const {
+    if (!cfg_.quantised()) return vec(i);
+    scratch.resize(cfg_.dim);
+    const Code c = codes_[i];
+    for (size_t j = 0; j < cfg_.dim; ++j) scratch[j] = float(c.v[j]) * c.scale;
+    return scratch.data();
+  }
+  // Memory the vectors take, with what it takes to find the full ones on disk.
+  size_t vectorBytes() const { return arena_.size() * sizeof(float) + codes_.bytes() + where_.size() * sizeof(uint64_t); }
 
   std::vector<float> readVector(const json& v, const std::string& where) const {
     if (!v.is_array() || v.size() != cfg_.dim)
@@ -1168,7 +1253,7 @@ class Collection {
   json document(uint32_t iid, bool withVector) const {
     const Doc& d = docs_[iid];
     json out = {{"id", d.id}, {"text", d.text}, {"meta", d.meta}};
-    if (withVector) out["vector"] = std::vector<float>(vec(iid), vec(iid) + cfg_.dim);
+    if (withVector) out["vector"] = fullVector(iid);
     return out;
   }
 
@@ -1177,7 +1262,8 @@ class Collection {
     const auto it = idmap_.find(p.doc.id);
     if (it == idmap_.end()) return false;
     const Doc& d = docs_[it->second];
-    return d.text == p.doc.text && std::memcmp(vec(it->second), p.vec.data(), p.vec.size() * sizeof(float)) == 0 && d.meta.dump() == p.meta;
+    std::vector<float> scratch;
+    return d.text == p.doc.text && d.meta.dump() == p.meta && std::memcmp(full(it->second, scratch), p.vec.data(), vectorSize()) == 0;
   }
 
   // Writes documents to the log, then to the indexes. The caller holds writeMu_.
@@ -1185,8 +1271,12 @@ class Collection {
     // The batch reaches the disk before any of it becomes searchable: if the
     // log cannot be written, nothing changes and the caller gets the error.
     if (logged()) {
-      for (const Prepared& p : batch) {
-        wal_.append(documentRecord(p.doc.id, p.doc.text, p.meta, p.vec.data()));
+      uint64_t end = wal_.size();
+      for (Prepared& p : batch) {
+        const std::string record = documentRecord(p.doc.id, p.doc.text, p.meta, p.vec.data());
+        wal_.append(record);
+        end += Wal::kHead + record.size();
+        p.where = end - vectorSize();
       }
       wal_.sync();
     }
@@ -1195,7 +1285,7 @@ class Collection {
       // wait for that.
       const Words words = tokenize(p.doc.text), old = wordsOf(p.doc.id);
       auto lk = changing();
-      addDoc(std::move(p.doc), p.vec.data(), words, old, true);
+      addDoc(std::move(p.doc), p.vec.data(), p.where, words, old, true);
       ++version_;
     }
   }
@@ -1209,12 +1299,14 @@ class Collection {
     return it == idmap_.end() ? Words() : tokenize(docs_[it->second].text);
   }
 
-  // `words` are those of the new text, `old` those of the document it replaces.
-  uint32_t addDoc(Doc&& d, const float* v, const Words& words, const Words& old, bool indexNow) {
+  // `where` is the place of the vector in the log, `words` are those of the new
+  // text and `old` those of the document it replaces.
+  uint32_t addDoc(Doc&& d, const float* v, uint64_t where, const Words& words, const Words& old, bool indexNow) {
     auto it = idmap_.find(d.id);
     if (it != idmap_.end()) { retire(it->second, old); }
     uint32_t iid = uint32_t(docs_.size());
-    arena_.insert(arena_.end(), v, v + cfg_.dim);
+    if (cfg_.quantised()) { codes_.add(v); where_.push_back(where); }
+    else arena_.insert(arena_.end(), v, v + cfg_.dim);
     bm25_.add(iid, words);
     idmap_[d.id] = iid;
     docs_.push_back(std::move(d));
@@ -1248,8 +1340,9 @@ class Collection {
     return std::move(w.buf);
   }
 
-  // Returns false for a record that does not describe a document of this collection.
-  bool applyRecord(std::string_view payload, bool indexNow) {
+  // `end` is where the record ends in the log. Returns false for one that does
+  // not describe a document of this collection.
+  bool applyRecord(std::string_view payload, uint64_t end, bool indexNow) {
     Reader r{payload};
     uint8_t op = r.u8();
     if (op == 1) {
@@ -1264,7 +1357,7 @@ class Collection {
       std::vector<float> v(cfg_.dim);
       std::memcpy(v.data(), raw, size_t(cfg_.dim) * sizeof(float));
       const Words words = tokenize(d.text), old = wordsOf(d.id);
-      addDoc(std::move(d), v.data(), words, old, indexNow);
+      addDoc(std::move(d), v.data(), end - vectorSize(), words, old, indexNow);
     } else if (op == 2) {
       std::string id(r.str());
       if (!r.ok) return false;
@@ -1305,12 +1398,13 @@ class Collection {
     uint64_t misfits = 0;
     tornBytes_ = wal_.open(walPath(), [&](std::string_view payload, uint64_t end) {
       if (pending && end > snapOffset) finish();
-      if (misfits || !applyRecord(payload, !pending)) ++misfits;
+      if (misfits || !applyRecord(payload, end, !pending)) ++misfits;
     });
     // Each of them passed its checksum, so it is the settings that are wrong.
     // Starting without them would show an empty or partial collection.
     if (misfits) throw std::runtime_error("docs.log holds documents that do not fit the settings in config.json (vectors of " + std::to_string(cfg_.dim) + " dimensions); put the original settings back");
     setAside_ = wal_.setAside();
+    if (cfg_.quantised()) onDisk_.open(walPath());
     finish();
     // A snapshot that claims more log than exists belongs to a different log.
     if (loadedSnapshot_ && snapOffset > wal_.size()) {
@@ -1344,11 +1438,66 @@ class Collection {
     // document is turned away by one comparison, so nothing is stored for it.
     std::vector<Hnsw::Cand> best;
     if (k == 0) return best;
-    best.reserve(k);
     const uint32_t n = uint32_t(docs_.size());
+    if (cfg_.quantised())
+      return closest(q, k, [&](const auto& consider) { for (uint32_t i = 0; i < n; ++i) if (!allow || (*allow)[i]) consider(i); });
+    best.reserve(k);
     for (uint32_t i = 0; i < n; ++i) {
       if (allow && !(*allow)[i]) continue;
       const Hnsw::Cand c{distance(cfg_.metric, q, vec(i), cfg_.dim), i};
+      if (best.size() < k) {
+        best.push_back(c);
+        std::push_heap(best.begin(), best.end());
+      } else if (c < best.front()) {
+        std::pop_heap(best.begin(), best.end());
+        best.back() = c;
+        std::push_heap(best.begin(), best.end());
+      }
+    }
+    std::sort_heap(best.begin(), best.end());
+    return best;
+  }
+
+  // The nearest `k` by way of the graph. Over codes the walk returns all it
+  // kept, and the closest of those are found by their full vectors. With
+  // `fullWalk` the walk itself goes by full vectors too, which is slow.
+  std::vector<Hnsw::Cand> graphSearch(const float* q, size_t k, size_t ef, const std::vector<uint8_t>* allow, bool fullWalk = false) const {
+    if (!cfg_.quantised()) return hnsw_.search(q, k, ef, allow);
+    std::vector<float> scratch;
+    const Hnsw::FullVector read = [&](uint32_t i) { return full(i, scratch); };
+    const std::vector<Hnsw::Cand> kept = hnsw_.search(q, std::max(k, ef), ef, allow, 0, fullWalk ? &read : nullptr);
+    return closest(q, k, [&](const auto& consider) { for (const Hnsw::Cand& c : kept) consider(c.second); });
+  }
+
+  // The nearest `k` of the documents that `each` passes on, by their full
+  // vectors, reading as few of those as will do. A code says between which two
+  // distances the true one lies. Whatever is further at best than k others are
+  // at worst is out, and the rest are read in order of how close they could be
+  // until the next could not be among the nearest. So the answer is that of a
+  // comparison with every full vector, the same to the last digit.
+  template <class Each>
+  std::vector<Hnsw::Cand> closest(const float* q, size_t k, Each each) const {
+    std::vector<Hnsw::Cand> open, best;   // `open` holds the least each could be at
+    std::vector<float> most;              // the k smallest upper bounds, the largest on top
+    if (k == 0) return best;
+    const float length = std::sqrt(dot(q, q, cfg_.dim));
+    each([&](uint32_t i) {
+      const Code c = codes_[i];
+      const Bounds b = boundsOf(cfg_.metric, distance(cfg_.metric, q, c, cfg_.dim), length, c, cfg_.dim);
+      if (most.size() == k) {
+        if (b.least > most.front()) return;
+        if (b.most < most.front()) { std::pop_heap(most.begin(), most.end()); most.back() = b.most; std::push_heap(most.begin(), most.end()); }
+      } else {
+        most.push_back(b.most);
+        std::push_heap(most.begin(), most.end());
+      }
+      open.push_back({b.least, i});
+    });
+    std::sort(open.begin(), open.end());
+    std::vector<float> scratch;
+    for (const auto& [least, i] : open) {
+      if (best.size() == k && least > best.front().first) break;
+      const Hnsw::Cand c{distance(cfg_.metric, q, full(i, scratch), cfg_.dim), i};
       if (best.size() < k) {
         best.push_back(c);
         std::push_heap(best.begin(), best.end());
@@ -1402,7 +1551,8 @@ class Collection {
     const size_t d = cfg_.dim;
     Basis b;
     b.mean.assign(d, 0.0f);
-    for (uint32_t i : s) { const float* v = vec(i); for (size_t j = 0; j < d; ++j) b.mean[j] += v[j]; }
+    std::vector<float> scratch;
+    for (uint32_t i : s) { const float* v = near(i, scratch); for (size_t j = 0; j < d; ++j) b.mean[j] += v[j]; }
     for (float& m : b.mean) m /= float(s.size());
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;
@@ -1413,7 +1563,7 @@ class Collection {
       for (int iter = 0; iter < 30; ++iter) {
         std::fill(next.begin(), next.end(), 0.0f);
         for (uint32_t i : s) {
-          const float* v = vec(i);
+          const float* v = near(i, scratch);
           for (size_t j = 0; j < d; ++j) centred[j] = v[j] - b.mean[j];
           float p = dot(centred.data(), c.data(), d);
           for (size_t j = 0; j < d; ++j) next[j] += p * centred[j];
@@ -1447,7 +1597,12 @@ class Collection {
   mutable std::mutex writeMu_;
   mutable std::shared_mutex mu_;
   mutable std::atomic<int> waiting_{0};   // searches waiting for mu_
-  std::vector<float> arena_;  // must be declared before hnsw_, which points at it
+  // The vectors: in full in `arena_`, or as codes in `codes_`, with where each
+  // is in the log in full. Declared before hnsw_, which points at them.
+  std::vector<float> arena_;
+  Codes codes_;
+  std::vector<uint64_t> where_;
+  FileReader onDisk_;
   Hnsw hnsw_;
   Bm25 bm25_;
   std::vector<Doc> docs_;

@@ -109,6 +109,11 @@ class Database {
         throw std::invalid_argument("'embedder' must be hash or none");
       c.embedder = j["embedder"].get<std::string>();
     }
+    if (j.contains("quantisation") && !j["quantisation"].is_null()) {
+      if (!j["quantisation"].is_string() || (j["quantisation"] != "none" && j["quantisation"] != "int8"))
+        throw std::invalid_argument("'quantisation' must be none or int8");
+      c.quantisation = j["quantisation"].get<std::string>();
+    }
     return c;
   }
 

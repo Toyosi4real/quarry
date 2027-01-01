@@ -1,7 +1,7 @@
 // Hierarchical navigable small world graph (Malkov & Yashunin, 2018).
 //
 // Nodes are numbered 0..n-1 in insertion order and their vectors live in an
-// arena owned by the caller. Deletion is by tombstone: the caller passes an
+// arena owned by the caller, in full or as 8-bit codes. Deletion is by tombstone: the caller passes an
 // "allow" bitmap at query time and dead nodes stay in the graph as bridges.
 //
 // Nodes with exactly the same vector are kept off the graph proper: the first
@@ -10,6 +10,7 @@
 // themselves, and whatever lay behind them, off from the rest.
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "quantise.hpp"
 #include "vecmath.hpp"
 
 namespace quarry {
@@ -30,6 +32,8 @@ namespace quarry {
 class Hnsw {
  public:
   using Cand = std::pair<float, uint32_t>;  // (distance, node)
+  // Fetches the full vector of a node. It need only last until the next call.
+  using FullVector = std::function<const float*(uint32_t)>;
 
   struct Stats {
     uint32_t nodes = 0;
@@ -46,6 +50,9 @@ class Hnsw {
       : dim_(dim), metric_(metric), M_(std::max(2, M)), M0_(std::max(2, M) * 2),
         efc_(std::max(efConstruction, M)), mult_(1.0 / std::log(double(std::max(2, M)))),
         arena_(arena), seed_(seed), rng_(seed) {}
+  // A graph over codes: built and walked by the distances between them.
+  Hnsw(size_t dim, Metric metric, int M, int efConstruction, const Codes* codes)
+      : Hnsw(dim, metric, M, efConstruction, static_cast<const std::vector<float>*>(nullptr)) { codes_ = codes; }
 
   uint32_t size() const { return uint32_t(levels_.size()); }
   int M() const { return M_; }
@@ -60,8 +67,10 @@ class Hnsw {
   // vectors are now in this one's.
   void take(Hnsw&& other) {
     const std::vector<float>* mine = arena_;
+    const Codes* myCodes = codes_;
     *this = std::move(other);
     arena_ = mine;
+    codes_ = myCodes;
   }
 
   // Adds node `id`, which must equal size() and already be in the arena.
@@ -77,7 +86,7 @@ class Hnsw {
 
     if (maxLevel_ < 0) { entry_ = id; maxLevel_ = level; return; }
 
-    const float* q = vec(id);
+    const Point q = point(id);
     Cand cur{dist(q, entry_), entry_};
     for (int l = maxLevel_; l > level; --l) cur = greedy(q, cur, l);
 
@@ -98,11 +107,15 @@ class Hnsw {
 
   // Nearest `k` allowed nodes, closest first. `ef` is the size of the search
   // frontier; larger is more accurate and slower. `maxVisits` (0 = no limit)
-  // bounds the work when a filter rejects most of the graph.
-  std::vector<Cand> search(const float* q, size_t k, size_t ef, const std::vector<uint8_t>* allow,
-                           size_t maxVisits = 0) const {
+  // bounds the work when a filter rejects most of the graph. Over codes the
+  // distances are approximate, unless `full` is given to walk by exact ones.
+  std::vector<Cand> search(const float* query, size_t k, size_t ef, const std::vector<uint8_t>* allow,
+                           size_t maxVisits = 0, const FullVector* full = nullptr) const {
     std::vector<Cand> out;
     if (maxLevel_ < 0 || k == 0) return out;
+    Point q{query, {}, full};
+    std::vector<int8_t> code;
+    if (codes_ && !full) { code.resize(dim_); q.code.scale = quantise(query, code.data(), dim_); q.code.v = code.data(); }
     Cand cur{dist(q, entry_), entry_};
     for (int l = maxLevel_; l > 0; --l) cur = greedy(q, cur, l);
     searchLayer(q, cur, std::max(ef, k), 0, allow, maxVisits, out);
@@ -158,7 +171,7 @@ class Hnsw {
       const std::string node = "node " + std::to_string(i);
       if (nextTwin_[i] != kNone) {
         if (nextTwin_[i] >= n || nextTwin_[i] <= i) { bad(node + " is chained to a node that does not exist or is older"); break; }
-        if (std::memcmp(vec(i), vec(nextTwin_[i]), dim_ * sizeof(float)) != 0) { bad(node + " is chained to a node with a different vector"); break; }
+        if (!sameVector(i, nextTwin_[i])) { bad(node + " is chained to a node with a different vector"); break; }
       }
       if (int(levels_[i]) > maxLevel_) { bad(node + " is above the top level"); break; }
       if (upper_[i].size() != size_t(levels_[i]) * (size_t(M_) + 1)) { bad(node + " has link lists for the wrong number of levels"); break; }
@@ -265,26 +278,48 @@ class Hnsw {
   }
   uint32_t rememberVector(uint32_t id) {
     const auto [at, isNew] = sameVector_.try_emplace(hashVector(id), Twins{id, id});
-    if (isNew || std::memcmp(vec(at->second.first), vec(id), dim_ * sizeof(float)) != 0) return kNone;
+    if (isNew || !sameVector(at->second.first, id)) return kNone;
     return std::exchange(at->second.last, id);
   }
   uint64_t hashVector(uint32_t id) const {
-    const float* v = vec(id);
     uint64_t h = 14695981039346656037ULL;
-    for (size_t j = 0; j < dim_; ++j) {
-      uint32_t bits;
-      std::memcpy(&bits, v + j, sizeof bits);
-      h = (h ^ bits) * 0x9e3779b97f4a7c15ULL;
-      h ^= h >> 32;
+    auto mix = [&h](uint32_t bits) { h = (h ^ bits) * 0x9e3779b97f4a7c15ULL; h ^= h >> 32; };
+    if (codes_) {
+      const Code c = (*codes_)[id];
+      mix(std::bit_cast<uint32_t>(c.scale));
+      for (size_t j = 0; j < dim_; ++j) mix(uint8_t(c.v[j]));
+      return h;
     }
+    const float* v = vec(id);
+    for (size_t j = 0; j < dim_; ++j) mix(std::bit_cast<uint32_t>(v[j]));
     return h;
+  }
+  // Whether two nodes have the same vector, as it is stored here.
+  bool sameVector(uint32_t a, uint32_t b) const {
+    if (!codes_) return std::memcmp(vec(a), vec(b), dim_ * sizeof(float)) == 0;
+    const Code x = (*codes_)[a], y = (*codes_)[b];
+    return x.scale == y.scale && std::memcmp(x.v, y.v, dim_) == 0;
   }
 
   template <class T> static void put(std::ostream& os, T v) { os.write(reinterpret_cast<const char*>(&v), sizeof v); }
   template <class T> static bool get(std::istream& is, T& v) { return bool(is.read(reinterpret_cast<char*>(&v), sizeof v)); }
 
   const float* vec(uint32_t id) const { return arena_->data() + size_t(id) * dim_; }
-  float dist(const float* a, uint32_t b) const { return distance(metric_, a, vec(b), dim_); }
+
+  // What distances are measured from: a node of this graph or a query.
+  struct Point { const float* v; Code code; const FullVector* full; };
+  Point point(uint32_t id) const {
+    return codes_ ? Point{nullptr, (*codes_)[id], nullptr} : Point{vec(id), {}, nullptr};
+  }
+  float dist(const Point& a, uint32_t b) const {
+    if (a.full) return distance(metric_, a.v, (*a.full)(b), dim_);
+    if (codes_) return distance(metric_, a.code, (*codes_)[b], dim_);
+    return distance(metric_, a.v, vec(b), dim_);
+  }
+  void fetchAhead(uint32_t id) const {
+    if (codes_) prefetch(reinterpret_cast<const float*>((*codes_)[id].v), dim_ / sizeof(float));
+    else prefetch(vec(id), dim_);
+  }
   size_t cap(int level) const { return size_t(level == 0 ? M0_ : M_); }
 
   uint32_t* links(uint32_t id, int level) {
@@ -315,7 +350,7 @@ class Hnsw {
   };
   static Visited& visited() { static thread_local Visited v; return v; }
 
-  Cand greedy(const float* q, Cand cur, int level) const {
+  Cand greedy(const Point& q, Cand cur, int level) const {
     for (bool moved = true; moved;) {
       moved = false;
       const uint32_t* l = links(cur.second, level);
@@ -352,7 +387,7 @@ class Hnsw {
     out = std::move(all);
   }
 
-  void searchLayer(const float* q, Cand ep, size_t ef, int level, const std::vector<uint8_t>* allow,
+  void searchLayer(const Point& q, Cand ep, size_t ef, int level, const std::vector<uint8_t>* allow,
                    size_t maxVisits, std::vector<Cand>& out) const {
     Visited& vis = visited();
     vis.begin(levels_.size());
@@ -376,7 +411,7 @@ class Hnsw {
       const uint32_t* l = links(c.second, level);
       fresh.clear();
       for (uint32_t i = 1; i <= l[0]; ++i)
-        if (vis.mark(l[i])) { fresh.push_back(l[i]); prefetch(vec(l[i]), dim_); }
+        if (vis.mark(l[i])) { fresh.push_back(l[i]); fetchAhead(l[i]); }
       visits += fresh.size();
       for (const uint32_t n : fresh) {
         const float d = dist(q, n);
@@ -404,8 +439,9 @@ class Hnsw {
     for (const Cand& c : sortedCands) {
       if (out.size() >= m) break;
       bool keep = true;
+      const Point p = point(c.second);
       for (uint32_t s : out) {
-        if (distance(metric_, vec(c.second), vec(s), dim_) < c.first) { keep = false; break; }
+        if (dist(p, s) < c.first) { keep = false; break; }
       }
       if (keep) out.push_back(c.second); else rejected.push_back(c.second);
     }
@@ -417,7 +453,7 @@ class Hnsw {
     uint32_t* l = links(n, level);
     size_t limit = cap(level);
     if (l[0] < limit) { l[++l[0]] = id; return; }
-    const float* nv = vec(n);
+    const Point nv = point(n);
     std::vector<Cand> cands;
     cands.reserve(size_t(l[0]) + 1);
     cands.push_back({dist(nv, id), id});
@@ -434,6 +470,7 @@ class Hnsw {
   int M_, M0_, efc_;
   double mult_;
   const std::vector<float>* arena_;
+  const Codes* codes_ = nullptr;                 // used instead of arena_ when set
   uint64_t seed_;
   std::mt19937_64 rng_;
 

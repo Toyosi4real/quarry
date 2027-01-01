@@ -17,6 +17,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Hybrid search**: both result lists merged by reciprocal rank fusion, with a weight you can slide between them.
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `exists`, combined with AND, or with OR as `"$or": [filter, filter]`). A field that holds a list, such as tags, matches a value the list contains. A document without the field passes `ne`, `nin` and `"exists": false` only. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
+- **8-bit vectors, if you choose**: a collection can keep its vectors in memory as one byte a number instead of four, and the full ones on disk. Searches find candidates by the small copies and rank them by the full vectors. See [8-bit vectors](#8-bit-vectors).
 - **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. Should a record in the middle of the log be damaged, the log ends there, and everything after it is copied to `docs.log.damaged` rather than lost. The graph is saved when the server stops, and as it runs whenever a tenth of the collection has changed, so a restart does not rebuild it, not even after a crash.
 - **Deletes and compaction**: deleted documents stop appearing immediately, in results and in keyword statistics; compaction reclaims the space and leaves keyword scores and exact scans unchanged to the last digit.
 - **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
@@ -129,7 +130,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `POST /api/collections/{name}/search` | `text` and/or `vector`, or `like` (the id of a stored document, to find others near it), `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages), `fields` (what each hit carries of its document: any of `text`, `meta` and `vector`, whose numbers come as `values`; text and metadata unless given) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
-| `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |
+| `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs`; for a quantised collection, `recall_unquantised` beside each `recall` |
 | `POST /api/collections/{name}/compact` | Reclaim space from deletes; reports documents, entries and sizes before and after |
 | `POST /api/collections/{name}/verify` | Check the collection against its files, changing nothing |
 | `POST /api/collections/{name}/snapshot` | Save the graph now |
@@ -155,8 +156,24 @@ Settings when creating a collection (only `name` is required; they cannot be cha
 | `embedder` | `hash` | `hash` (built in, from `text`) or `none` (you send `vector`) |
 | `m` | 16 | 4 to 64: links per document in the graph |
 | `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
+| `quantisation` | `none` | `none` or `int8` (see [8-bit vectors](#8-bit-vectors)) |
 
 Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` and `meta` up to 1 MB each per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used. `offset` pages through the first 1,000 results. Send it for every page, 0 for the first: each page is then cut from the same ranking, so none repeats or misses a hit. A field the call does not know, such as a misspelt `filters`, is an error rather than being passed over, and so is an unknown parameter in the address.
+
+### 8-bit vectors
+
+```bash
+curl localhost:7700/api/collections -d '{"name": "articles", "dim": 768, "embedder": "none", "quantisation": "int8"}'
+```
+
+Vectors are most of the memory a collection takes. With `"quantisation": "int8"` each is kept in memory as one signed byte a number with a scale of its own, plus 12 bytes for that scale and for the place of the full vector in the log: 780 bytes instead of 3,072 at 768 dimensions, 140 instead of 512 at 128. The full vectors stay in `docs.log`, where they were already, so the files on disk are no larger.
+
+- **Graph searches** walk by the 8-bit vectors, then put the candidates in order by their full ones, read from disk. Scores are those of the full vectors, to the last digit.
+- **Exact scans** stay exact. How far rounding can put a distance out is known, so a scan of the 8-bit vectors can rule out every document that could not be among the nearest and read only the others in full.
+- **What it costs**: some accuracy at low effort, where few candidates are kept, and a few reads per search. The system usually has those parts of the file in memory; when it does not, a search waits for the disk.
+- The benchmark of such a collection, in the API, gives the accuracy of the same graph walked by full vectors beside its own.
+
+It is set when the collection is created, like the other settings. The full vectors need a file to be in, so a server started with `--memory` refuses it.
 
 ## Administration
 
@@ -236,6 +253,7 @@ These are small collections that fit in memory on one machine; the numbers say n
 ```
 src/
   vecmath.hpp     distances
+  quantise.hpp    8-bit vectors, distances between them and how far those can be out
   hnsw.hpp        graph index: insert, search with a filter bitmap, save/load
   text.hpp        tokeniser, BM25 index and its per-word explanation, built-in embedder
   filter.hpp      metadata filter parsing and matching
@@ -267,7 +285,7 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=add
 cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
 
 ## Limits
 
@@ -275,7 +293,7 @@ They cover distance functions, graph accuracy against brute force, BM25 ranking,
 - One process, one machine, everything in memory. No replication or sharding.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
-- Vectors are stored as 32-bit floats with no quantisation.
+- 8-bit quantisation shrinks the vectors only. The graph, texts and metadata stay in memory as they are, and adding a document still writes its full vector to the log.
 
 ## Licence
 
