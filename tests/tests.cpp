@@ -1228,7 +1228,7 @@ void testAccess() {
   CHECK(forbidden(post(*reader, "/api/collections/shop/compact", json::object())));
   CHECK(forbidden(post(*reader, "/api/collections/shop/snapshot", json::object())));
   CHECK(forbidden(post(*reader, "/api/collections/shop/docs/x/search", json::object())));   // not the search route
-  CHECK(forbidden(post(*reader, "/api/collections/Shop/search", json::object())));
+  CHECK(post(*reader, "/api/collections/Shop/search", json::object())->status == 404);   // a search, of a collection there cannot be
   CHECK(forbidden(reader->Get("/api/admin/keys")));
   CHECK(forbidden(reader->Get("/api/admin/audit")));
   CHECK(forbidden(post(*reader, "/api/admin/keys", {{"name", "more"}, {"role", "write"}})));
@@ -2704,6 +2704,20 @@ void testUnknownParameters() {
   CHECK(r && json::parse(r->body)["error"] == "unknown parameter 'afer' in the address (it takes limit, after, vector)");
 }
 
+void testImpossibleNames() {
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  for (const std::string& path : {std::string("/api/collections/Articles"), std::string("/api/collections/my%20notes/docs/a"), std::string("/api/collections/" + std::string(60, 'a') + "/facets")}) {
+    auto r = cli.Get(path);
+    CHECK(r && r->status == 404 && json::parse(r->body)["error"].get<std::string>().find("no collection named '") == 0);
+  }
+  auto r = cli.Post("/api/collections/Articles/search", R"({"text": "x"})", "application/json");
+  CHECK(r && r->status == 404 && json::parse(r->body)["error"] == "no collection named 'Articles'");
+  CHECK(cli.Get("/api/nothing")->status == 404 && json::parse(cli.Get("/api/nothing")->body)["error"] == "no such endpoint");
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2769,6 +2783,7 @@ int main(int argc, char** argv) {
     {"read-write keys revoked at the same moment do not lock everyone out", testKeyRace},
     {"misspelt fields in admin calls are refused", testAdminUnknownFields},
     {"misspelt parameters in the address are refused", testUnknownParameters},
+    {"a name no collection can have is answered as a missing collection", testImpossibleNames},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

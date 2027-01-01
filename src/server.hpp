@@ -157,7 +157,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const std::string prefix = "/api/collections/";
     if (req.method == "POST" && req.path.rfind(prefix, 0) == 0) {
       const size_t slash = req.path.find('/', prefix.size());
-      if (slash != std::string::npos && validName(req.path.substr(prefix.size(), slash - prefix.size()))) {
+      if (slash != std::string::npos) {
         const std::string rest = req.path.substr(slash + 1);
         if (rest == "search" || rest == "bench") return false;
       }
@@ -300,7 +300,9 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
-  const std::string one = R"(/api/collections/([a-z0-9_-]{1,48}))";
+  // Any name, so one that no collection can have is answered with "no
+  // collection named" it rather than "no such endpoint".
+  const std::string one = "/api/collections/([^/]+)";
 
   svr.Get(one, api("GET /api/collections/{name}", [&db](const Request& req, Response&) { return db.get(req.matches[1])->stats(); }));
 
