@@ -38,7 +38,8 @@ const state = {
 
 async function api(path, opts = {}) {
   const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(state.key ? { Authorization: `Bearer ${state.key}` } : {}) };
-  const res = await fetch(path, { method: opts.method || (opts.body ? 'POST' : 'GET'), headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  let res;
+  try { res = await fetch(path, { method: opts.method || (opts.body ? 'POST' : 'GET'), headers, body: opts.body ? JSON.stringify(opts.body) : undefined }); } catch (e) { showOffline(); throw new Error('The server cannot be reached.'); }
   let data = null;
   try { data = await res.json(); } catch (e) { /* not JSON */ }
   if (res.status === 401) { showKeyPrompt(); throw new Error('This server needs a key.'); }
@@ -58,9 +59,21 @@ function showKeyPrompt() {
   b.replaceChildren(h('span', {}, state.key ? 'That key was not accepted. Enter an API key to continue.' : 'This server needs an API key. Enter one to continue.'), input, h('button', { class: 'primary', type: 'button', onclick: go }, 'Sign in'));
   input.focus();
 }
+// Looks for the server until it answers, then carries on where it was.
+function showOffline() {
+  const b = $('#banner');
+  if (b.dataset.kind === 'offline') return;
+  b.dataset.kind = 'offline'; b.className = 'banner bad'; b.hidden = false;
+  b.replaceChildren(h('span', { class: 'spin' }), h('span', { role: 'alert' }, 'The Quarry server cannot be reached. This page carries on as soon as it is back.'));
+  const look = async () => {
+    try { await fetch('/api/meta'); } catch (e) { setTimeout(look, 2000); return; }
+    b.hidden = true; b.dataset.kind = ''; boot();
+  };
+  setTimeout(look, 2000);
+}
 function showLoading(count, target) {
   const b = $('#banner');
-  if (b.dataset.kind === 'key') return;
+  if (b.dataset.kind === 'key' || b.dataset.kind === 'offline') return;
   // Once it has finished, a lower count means documents were deleted since.
   if (target && count >= target) state.demoDone = true;
   if (!target || count >= target || state.demoDone) { if (b.dataset.kind === 'load') { b.hidden = true; b.dataset.kind = ''; } return; }
@@ -916,7 +929,7 @@ function render() {
   document.title = `${title} · Quarry`;
   $('#nav').replaceChildren(...Object.entries(ROUTES).map(([key, [name, , paths]]) => h('a', { href: `#/${key}`, class: key === r ? 'on' : '', 'aria-current': key === r ? 'page' : null }, icon(paths), name)));
   const active = document.activeElement, keep = active && active.id === 'q' ? [active.selectionStart, active.selectionEnd] : null;
-  $('#view').replaceChildren(view());
+  $('#view').replaceChildren(state.meta || r === 'api' ? view() : state.refused ? h('div', { class: 'card empty' }, h('b', {}, 'The server did not let this page in'), state.refused) : waiting('Connecting'));
   if (keep) { const q = $('#q'); if (q) { q.focus(); q.setSelectionRange(keep[0], keep[1]); } }
   $('#theme').textContent = document.documentElement.dataset.theme === 'dark' ? 'Light mode' : 'Dark mode';
 }
@@ -937,7 +950,8 @@ async function boot() {
     $('#demo-pill').hidden = !state.meta.demo;
     await loadCollections();
     await loadFacetsAndMap(true);
-  } catch (e) { /* the key prompt is already showing, or the server is down */ }
+    state.refused = '';
+  } catch (e) { state.refused = $('#banner').hidden ? e.message : ''; }   // otherwise the banner says it: a key is needed, or the server is down
   recallSearch(params);
   render();
   if (state.q.text || state.q.like) scheduleSearch(0);
