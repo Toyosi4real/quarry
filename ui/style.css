@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b0c0f; --panel: #13151a; --panel-2: #181b22; --line: #232733; --line-2: #2e3442;
   --text: #eceef3; --muted: #8d94a6; --faint: #828a9c;
   --accent: #f2b541; --accent-text: #f2b541; --on-accent: #14161b; --accent-soft: rgba(242, 181, 65, .13);
@@ -10,6 +11,7 @@
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f5f4f0; --panel: #ffffff; --panel-2: #faf9f6; --line: #e6e3da; --line-2: #d6d2c6;
   --text: #17191e; --muted: #626978; --faint: #676e7d;
   --accent: #c98a0a; --accent-text: #825700; --on-accent: #17191e; --accent-soft: rgba(201, 138, 10, .12);
