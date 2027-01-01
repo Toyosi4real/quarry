@@ -116,8 +116,11 @@ class Collection {
       wal_.sync();
     }
     for (Prepared& p : batch) {
+      // Splitting a long text into words takes milliseconds; searches need not
+      // wait for that.
+      const Words words = tokenize(p.doc.text), old = wordsOf(p.doc.id);
       auto lk = changing();
-      addDoc(std::move(p.doc), p.vec.data(), true);
+      addDoc(std::move(p.doc), p.vec.data(), words, old, true);
       ++version_;
     }
     return sent;
@@ -128,8 +131,9 @@ class Collection {
     refuseIfClosed();
     if (!idmap_.count(id)) return false;
     if (logged()) { Writer w; w.u8(2); w.str(id); wal_.append(w.buf); wal_.sync(); }
+    const Words old = wordsOf(id);
     auto lk = changing();
-    removeDoc(id);
+    removeDoc(id, old);
     ++version_;
     return true;
   }
@@ -160,8 +164,9 @@ class Collection {
       wal_.sync();
     }
     for (const std::string& id : gone) {
+      const Words old = wordsOf(id);
       auto lk = changing();
-      removeDoc(id);
+      removeDoc(id, old);
       ++version_;
     }
     return gone.size();
@@ -1137,12 +1142,22 @@ class Collection {
     return d.text == p.doc.text && std::memcmp(vec(it->second), p.vec.data(), p.vec.size() * sizeof(float)) == 0 && d.meta.dump() == p.meta;
   }
 
-  uint32_t addDoc(Doc&& d, const float* v, bool indexNow) {
+  using Words = std::vector<std::string>;
+
+  // The words of the stored document with this id, which retire() needs. None
+  // if there is no such document.
+  Words wordsOf(const std::string& id) const {
+    const auto it = idmap_.find(id);
+    return it == idmap_.end() ? Words() : tokenize(docs_[it->second].text);
+  }
+
+  // `words` are those of the new text, `old` those of the document it replaces.
+  uint32_t addDoc(Doc&& d, const float* v, const Words& words, const Words& old, bool indexNow) {
     auto it = idmap_.find(d.id);
-    if (it != idmap_.end()) { retire(it->second); }
+    if (it != idmap_.end()) { retire(it->second, old); }
     uint32_t iid = uint32_t(docs_.size());
     arena_.insert(arena_.end(), v, v + cfg_.dim);
-    bm25_.add(iid, tokenize(d.text));
+    bm25_.add(iid, words);
     idmap_[d.id] = iid;
     docs_.push_back(std::move(d));
     live_.push_back(1);
@@ -1151,20 +1166,20 @@ class Collection {
     return iid;
   }
 
-  void removeDoc(const std::string& id) {
+  void removeDoc(const std::string& id, const Words& old) {
     auto it = idmap_.find(id);
     if (it == idmap_.end()) return;
-    retire(it->second);
+    retire(it->second, old);
     idmap_.erase(it);
   }
 
   // Marks a stored document as deleted. It stays in the graph as a bridge
   // until compaction, but stops counting towards keyword statistics at once.
-  void retire(uint32_t iid) {
+  void retire(uint32_t iid, const Words& words) {
     live_[iid] = 0;
     --liveCount_;
     ++dead_;
-    bm25_.remove(iid, tokenize(docs_[iid].text));
+    bm25_.remove(iid, words);
   }
 
   // Returns false for a record that does not describe a document of this collection.
@@ -1182,11 +1197,12 @@ class Collection {
       if (!d.meta.is_object()) d.meta = json::object();
       std::vector<float> v(cfg_.dim);
       std::memcpy(v.data(), raw, size_t(cfg_.dim) * sizeof(float));
-      addDoc(std::move(d), v.data(), indexNow);
+      const Words words = tokenize(d.text), old = wordsOf(d.id);
+      addDoc(std::move(d), v.data(), words, old, indexNow);
     } else if (op == 2) {
       std::string id(r.str());
       if (!r.ok) return false;
-      removeDoc(id);
+      removeDoc(id, wordsOf(id));
     } else {
       return false;
     }
