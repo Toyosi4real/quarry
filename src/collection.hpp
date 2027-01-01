@@ -1138,7 +1138,7 @@ class Collection {
     Prepared p;
     if (!d.contains("id")) throw std::invalid_argument(where + " has no 'id'");
     p.doc.id = idOf(d["id"], where + ".id");
-    if (p.doc.id.empty() || p.doc.id.size() > 256) throw std::invalid_argument(where + ".id must be 1 to 256 characters");
+    if (p.doc.id.empty() || characters(p.doc.id) > 256) throw std::invalid_argument(where + ".id must be 1 to 256 characters");
     if (d.contains("text") && !d["text"].is_null()) {
       if (!d["text"].is_string()) throw std::invalid_argument(where + ".text must be a string");
       p.doc.text = d["text"].get<std::string>();

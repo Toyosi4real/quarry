@@ -2996,6 +2996,19 @@ void testSearchFields() {
   CHECK_THROWS(hit({1}));
 }
 
+void testCharacterLimits() {
+  auto times = [](size_t n, const std::string& s) { std::string out; while (n--) out += s; return out; };
+  CHECK(characters("") == 0 && characters("abc") == 3 && characters("\xC3\xA9\xE6\xA1\x8C\xF0\x9F\x9A\x80") == 3);
+  Config cfg;
+  cfg.name = "c"; cfg.dim = 16;
+  Collection c(cfg, "");
+  const std::string desk = "\xE6\xA1\x8C";
+  c.upsert(json::array({{{"id", times(256, desk)}, {"text", "desk"}}}));
+  CHECK(c.get(times(256, desk)).has_value());
+  CHECK_THROWS(c.upsert(json::array({{{"id", times(257, desk)}, {"text", "desk"}}})));
+  CHECK_THROWS(c.upsert(json::array({{{"id", times(257, "a")}, {"text", "desk"}}})));
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3076,6 +3089,7 @@ int main(int argc, char** argv) {
     {"a new data directory is private and an existing one is left as it is", testPrivateDirectory},
     {"changing some of the metadata of a document", testPatchMeta},
     {"choosing what each hit carries", testSearchFields},
+    {"limits given in characters count characters, not bytes", testCharacterLimits},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

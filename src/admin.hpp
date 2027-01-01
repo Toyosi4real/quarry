@@ -183,7 +183,7 @@ class KeyStore {
   // list locked, so that two calls at once cannot each rely on the other's key.
   std::pair<ApiKey, std::string> create(const std::string& name, Role role, bool managed = true) {
     if (role != Role::Read && role != Role::Write) throw std::invalid_argument("'role' must be read or write");
-    if (name.empty() || name.size() > 64) throw std::invalid_argument("'name' must be 1 to 64 characters");
+    if (name.empty() || characters(name) > 64) throw std::invalid_argument("'name' must be 1 to 64 characters");
     for (unsigned char c : name) if (c < 32 || c == 127) throw std::invalid_argument("'name' must not contain control characters");
     const std::string secret = "qk_" + randomHex(24);
     ApiKey k;

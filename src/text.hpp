@@ -12,6 +12,11 @@
 
 namespace quarry {
 
+// How many characters a UTF-8 text holds, for limits stated in characters.
+inline size_t characters(const std::string& s) {
+  return size_t(std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+}
+
 // Reads one character of UTF-8 at `i` and moves past it. A byte that does not
 // belong to a valid sequence is returned as it is, with `raw` set.
 inline char32_t nextChar(std::string_view s, size_t& i, bool& raw) {
