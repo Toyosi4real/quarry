@@ -902,7 +902,7 @@ function adminSlow() {
       h('p', { class: 'muted small', style: 'margin-top:10px' }, 'The threshold is kept across restarts; the log itself is held in memory. Set it to 0 to note every search.')),
     sl.entries.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { class: 'num' }, 'Took'), h('th', {}, 'Query'), h('th', {}, 'Collection'), h('th', {}, 'Plan'), h('th', { class: 'num' }, 'Searched'), h('th', { class: 'num' }, 'In the engine'), h('th', {}, 'When'))),
       h('tbody', {}, sl.entries.map((e) => h('tr', {}, h('td', { class: 'num mono' }, h('b', {}, micros(e.total_us))),
-        h('td', { class: 'wrap' }, e.text ? e.text : h('span', { class: 'muted' }, e.has_vector ? '(vector only)' : '(no text)'), e.filter && h('div', { class: 'muted small mono' }, `filter ${e.filter}`)),
+        h('td', { class: 'wrap' }, e.text ? e.text : e.like != null ? [h('span', { class: 'muted' }, 'like '), h('span', { class: 'mono' }, String(e.like))] : h('span', { class: 'muted' }, e.has_vector ? '(vector only)' : '(no text)'), e.filter && h('div', { class: 'muted small mono' }, `filter ${e.filter}`)),
         h('td', {}, e.collection),
         h('td', { class: 'nowrap' }, h('span', { class: 'pill plain' }, e.exact && e.plan === 'exact' ? 'exact scan, as asked' : planName(e.plan)), h('div', { class: 'muted small', style: 'margin-top:3px' }, `${e.mode} · top ${e.k}${e.ef != null && e.plan === 'graph' ? ` · ef ${e.ef}` : ''}`)),
         h('td', { class: 'num mono' }, e.matched < e.total ? `${int(e.matched)} of ${int(e.total)}` : int(e.total)),
