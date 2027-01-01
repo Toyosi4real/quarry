@@ -594,22 +594,24 @@ function viewCollections() {
   const err = h('div', { class: 'error', style: 'margin-top:10px' });
   const f = { name: h('input', { type: 'text', id: 'c-name', placeholder: 'articles', autocomplete: 'off' }), dim: h('input', { type: 'number', id: 'c-dim', value: 384, min: 2, max: 4096 }),
     metric: h('select', { id: 'c-metric' }, ['cosine', 'dot', 'l2'].map((m) => h('option', { value: m }, m))),
-    embedder: h('select', { id: 'c-emb' }, h('option', { value: 'hash' }, 'Built-in (text in, no model)'), h('option', { value: 'none' }, 'None (I send vectors)')) };
+    embedder: h('select', { id: 'c-emb' }, h('option', { value: 'hash' }, 'Built-in (text in, no model)'), h('option', { value: 'none' }, 'None (I send vectors)')),
+    m: h('input', { type: 'number', id: 'c-m', value: 16, min: 4, max: 64 }), efc: h('input', { type: 'number', id: 'c-efc', value: 200, min: 8, max: 1000 }) };
   const create = async () => {
     err.textContent = '';
     try {
-      await api('/api/collections', { body: { name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value } });
+      await api('/api/collections', { body: { name: f.name.value.trim(), dim: Number(f.dim.value), metric: f.metric.value, embedder: f.embedder.value, m: Number(f.m.value), ef_construction: Number(f.efc.value) } });
       state.current = f.name.value.trim(); localStorage.setItem('quarry-collection', state.current);
       await refresh(true);
     } catch (e) { err.textContent = e.message; }
   };
+  for (const el of [f.name, f.dim, f.m, f.efc]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
   const field = (lab, el) => h('div', { class: 'f' }, h('label', { for: el.id }, lab), el);
   return h('div', { style: 'display:grid;gap:20px' },
     state.collections.length ? h('div', { class: 'grid-2' }, state.collections.map(collectionCard)) : h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one below, then add documents through the API.'),
     h('section', { class: 'card', style: 'max-width:900px' }, h('div', { class: 'card-head' }, h('h2', {}, 'New collection')),
-      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder),
+      h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Links (m)', f.m), field('Build effort', f.efc),
         h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', type: 'button', onclick: create }, 'Create'))), err,
-        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range.'))));
+        h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. None of these can be changed afterwards.'))));
 }
 
 // ---------- benchmark view ----------
