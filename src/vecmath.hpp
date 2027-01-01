@@ -47,6 +47,15 @@ inline float l2sq(const float* a, const float* b, size_t n) {
   return sumLanes(n, [a, b](size_t i) { const float d = a[i] - b[i]; return d * d; });
 }
 
+// Asks for a vector to be brought into the cache while others are worked on.
+inline void prefetch(const float* v, size_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+  for (size_t i = 0; i < n && i < 256; i += 16) __builtin_prefetch(v + i);
+#else
+  (void)v; (void)n;
+#endif
+}
+
 // Returns false for a zero vector, which has no direction to normalise.
 inline bool normalize(float* v, size_t n) {
   float s = std::sqrt(dot(v, v, n));

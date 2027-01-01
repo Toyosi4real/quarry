@@ -13,10 +13,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <istream>
 #include <limits>
 #include <ostream>
-#include <queue>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -301,9 +301,12 @@ class Hnsw {
     return std::min(int(-std::log(u) * mult_), 32);
   }
 
+  // What a walk needs to remember, kept by each thread from one to the next.
   struct Visited {
     std::vector<uint32_t> stamp;
     uint32_t epoch = 0;
+    std::vector<Cand> frontier, best;
+    std::vector<uint32_t> fresh;
     void begin(size_t n) {
       if (stamp.size() < n) stamp.resize(n + n / 2 + 64, 0);
       if (++epoch == 0) { std::fill(stamp.begin(), stamp.end(), 0); epoch = 1; }
@@ -353,34 +356,43 @@ class Hnsw {
                    size_t maxVisits, std::vector<Cand>& out) const {
     Visited& vis = visited();
     vis.begin(levels_.size());
-    std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> frontier;  // closest first
-    std::priority_queue<Cand> best;                                              // furthest first
+    std::vector<Cand>& frontier = vis.frontier;   // a heap with the closest on top
+    std::vector<Cand>& best = vis.best;           // a heap with the furthest on top
+    std::vector<uint32_t>& fresh = vis.fresh;
+    const std::greater<Cand> further;
+    frontier.assign(1, ep);
+    best.clear();
     vis.mark(ep.second);
-    frontier.push(ep);
-    if (allowed(allow, ep.second)) best.push(ep);
+    if (allowed(allow, ep.second)) best.push_back(ep);
     size_t visits = 1;
     while (!frontier.empty()) {
-      Cand c = frontier.top();
-      if (best.size() >= ef && c.first > best.top().first) break;
+      const Cand c = frontier.front();
+      if (best.size() >= ef && c.first > best.front().first) break;
       if (maxVisits && visits >= maxVisits) break;
-      frontier.pop();
+      std::pop_heap(frontier.begin(), frontier.end(), further);
+      frontier.pop_back();
+      // The neighbours lie all over memory, so all that are new are asked for
+      // before the first is compared.
       const uint32_t* l = links(c.second, level);
-      for (uint32_t i = 0; i < l[0]; ++i) {
-        uint32_t n = l[i + 1];
-        if (!vis.mark(n)) continue;
-        ++visits;
-        float d = dist(q, n);
-        if (best.size() < ef || d < best.top().first) {
-          frontier.push({d, n});
+      fresh.clear();
+      for (uint32_t i = 1; i <= l[0]; ++i)
+        if (vis.mark(l[i])) { fresh.push_back(l[i]); prefetch(vec(l[i]), dim_); }
+      visits += fresh.size();
+      for (const uint32_t n : fresh) {
+        const float d = dist(q, n);
+        if (best.size() < ef || d < best.front().first) {
+          frontier.push_back({d, n});
+          std::push_heap(frontier.begin(), frontier.end(), further);
           if (allowed(allow, n)) {
-            best.push({d, n});
-            if (best.size() > ef) best.pop();
+            best.push_back({d, n});
+            std::push_heap(best.begin(), best.end());
+            if (best.size() > ef) { std::pop_heap(best.begin(), best.end()); best.pop_back(); }
           }
         }
       }
     }
-    out.resize(best.size());
-    for (size_t i = best.size(); i-- > 0;) { out[i] = best.top(); best.pop(); }
+    std::sort_heap(best.begin(), best.end());
+    out.assign(best.begin(), best.end());
   }
 
   // Keeps a candidate only if it is closer to the new node than to every
