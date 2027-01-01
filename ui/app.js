@@ -499,7 +499,7 @@ function drawMap() {
   const r = state.result;
   const extra = [];
   if (r) { for (const hit of r.hits) if (hit.xy) extra.push(hit.xy); if (r.query_xy) extra.push(r.query_xy); }
-  if (!pts.length) { ctx.fillStyle = css('--muted'); ctx.font = `13px ${css('--sans')}`; ctx.textAlign = 'center'; ctx.fillText('No documents to draw yet', w / 2, hgt / 2); return; }
+  if (!pts.length) { ctx.fillStyle = css('--muted'); ctx.font = `13px ${css('--sans')}`; ctx.textAlign = 'center'; ctx.fillText((currentStats() || {}).count ? 'A map needs at least three documents' : 'No documents to draw yet', w / 2, hgt / 2); return; }
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const p of pts) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
   for (const [x, y] of extra) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
