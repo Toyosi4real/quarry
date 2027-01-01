@@ -2778,6 +2778,27 @@ void testClip() {
   CHECK(clip("\xf0\x9f\x94\x8d", 3) == "..." && clip("\xbf\xbf\xbf", 2) == "...");
 }
 
+void testSnapshotDeletion() {
+  const std::string dir = tempDir("snapdel"), snaps = dir + "/.quarry/snapshots";
+  {
+    Database db(dir);
+    Admin admin(dir);
+    auto c = db.create(Database::parseConfig({{"name", "shop"}, {"dim", 16}}));
+    c->upsert(sampleDocs());
+    admin.snapshots.create(*c, "one");
+    admin.snapshots.create(*c, "two");
+    CHECK(admin.snapshots.remove("one") && !admin.snapshots.remove("one"));
+    CHECK(!fs::exists(snaps + "/one") && !fs::exists(snaps + "/.partial-deleted-one"));
+    CHECK(admin.snapshots.list().size() == 1 && admin.snapshots.create(*c, "one")["name"] == "one");
+  }
+  // As a crash in the middle would leave it.
+  fs::rename(snaps + "/two", snaps + "/.partial-deleted-two");
+  fs::remove(snaps + "/.partial-deleted-two/docs.log");
+  Admin admin(dir);
+  CHECK(admin.snapshots.list().size() == 1 && !fs::exists(snaps + "/.partial-deleted-two"));
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2848,6 +2869,7 @@ int main(int argc, char** argv) {
     {"the console is not sent again to a browser that has it", testConsoleCaching},
     {"a sample catalogue stopped part-way is finished at the next start", testDemoResumes},
     {"long texts are cut between characters", testClip},
+    {"a snapshot is deleted in one step", testSnapshotDeletion},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

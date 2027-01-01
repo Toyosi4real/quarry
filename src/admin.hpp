@@ -471,8 +471,15 @@ class Snapshots {
     if (!fs::is_directory(path, ec)) return std::nullopt;
     const json m = manifest(name);
     json was = m.is_object() ? summary(name, m) : json{{"name", name}};
-    fs::remove_all(path, ec);
-    if (ec) throw std::runtime_error("cannot remove " + path);
+    // Renamed in one step first: a crash half-way must not leave a snapshot
+    // that is listed but has lost some of its files. What is left under this
+    // name is cleared away at the next start.
+    const std::string doomed = dir_ + "/.partial-deleted-" + name;
+    fs::remove_all(doomed, ec);
+    fs::rename(path, doomed, ec);
+    if (ec) throw std::runtime_error("cannot remove " + path + ": " + ec.message());
+    syncDirectory(dir_);
+    fs::remove_all(doomed, ec);
     return was;
   }
 
