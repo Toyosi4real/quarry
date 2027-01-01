@@ -157,7 +157,7 @@ class Hnsw {
     for (uint32_t i = 0; i < n && h.ok; ++i) {
       const std::string node = "node " + std::to_string(i);
       if (nextTwin_[i] != kNone) {
-        if (nextTwin_[i] >= n || nextTwin_[i] == i) { bad(node + " is chained to a node that does not exist"); break; }
+        if (nextTwin_[i] >= n || nextTwin_[i] <= i) { bad(node + " is chained to a node that does not exist or is older"); break; }
         if (std::memcmp(vec(i), vec(nextTwin_[i]), dim_ * sizeof(float)) != 0) { bad(node + " is chained to a node with a different vector"); break; }
       }
       if (int(levels_[i]) > maxLevel_) { bad(node + " is above the top level"); break; }
@@ -229,7 +229,9 @@ class Hnsw {
     std::vector<uint32_t> nextTwin(n, kNone);
     if (n > 0 && is.peek() != std::istream::traits_type::eof()) {
       if (!is.read(reinterpret_cast<char*>(nextTwin.data()), std::streamsize(size_t(n) * sizeof(uint32_t)))) return false;
-      for (uint32_t t : nextTwin) if (t != kNone && t >= n) return false;
+      // Each copy is newer than the one before it. Were one older, the chain
+      // could run in a ring, and a search would follow it for ever.
+      for (uint32_t i = 0; i < n; ++i) if (nextTwin[i] != kNone && (nextTwin[i] >= n || nextTwin[i] <= i)) return false;
     }
     // Reject any link that points outside the graph: a corrupt file must not crash a search.
     for (uint32_t i = 0; i < n; ++i) {

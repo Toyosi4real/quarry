@@ -2872,6 +2872,22 @@ void testVerifyContents() {
   fs::remove_all(dir);
 }
 
+void testTwinRing() {
+  const std::vector<float> arena = {1, 0, 1, 0, 0, 1};   // the second is a copy of the first
+  Hnsw g(2, Metric::Cosine, 4, 20, &arena);
+  for (uint32_t i = 0; i < 3; ++i) g.insert(i);
+  std::ostringstream os;
+  g.save(os);
+  const std::string good = os.str();
+  { std::istringstream is(good); Hnsw h(2, Metric::Cosine, 4, 20, &arena); CHECK(h.load(is) && h.check().ok && h.stats().copies == 1); }
+  std::string ring = good;
+  const uint32_t first = 0;   // the chain table comes last, one entry a node
+  std::memcpy(ring.data() + ring.size() - 2 * sizeof(uint32_t), &first, sizeof first);
+  std::istringstream is(ring);
+  Hnsw h(2, Metric::Cosine, 4, 20, &arena);
+  CHECK(!h.load(is) && h.size() == 0);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -2946,6 +2962,7 @@ int main(int argc, char** argv) {
     {"an open local server does not answer to public names", testRebinding},
     {"what a benchmark request may hold", testBenchRequest},
     {"verification compares the contents of documents, not only their ids", testVerifyContents},
+    {"a saved graph whose copies run in a ring is refused", testTwinRing},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
