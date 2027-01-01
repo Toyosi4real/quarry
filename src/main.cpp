@@ -39,6 +39,10 @@ const char* kHelp =
     "  --audit-size <n> most megabytes the audit log may take on disk (default 20)\n"
     "  --audit-files <n> files it is split into; the oldest is deleted to make\n"
     "                   room for new entries (default 5)\n"
+    "  --embed-host <host:port>\n"
+    "                   let collections call an embedding model there (http); may be\n"
+    "                   repeated. Without it only this machine may be called. The key\n"
+    "                   in QUARRY_EMBED_KEY is sent to the hosts named here only\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -82,6 +86,7 @@ int serve(Args& a) {
   bool demoMode = false, memory = false;
   size_t demoSize = 12000;
   AuditLimits audit;
+  EmbedPolicy embeds;
   while (a.more()) {
     std::string f = a.next();
     if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
@@ -99,6 +104,12 @@ int serve(Args& a) {
     else if (f == "--memory") memory = true;
     else if (f == "--audit-size") audit.bytes = uint64_t(a.number(f, 1, 100000)) << 20;
     else if (f == "--audit-files") audit.files = size_t(a.number(f, 2, 100));
+    else if (f == "--embed-host") {
+      const std::string place = a.filled(f);
+      Endpoint e;
+      if (!Endpoint::parsePlace(place, e)) { std::fprintf(stderr, "quarry: --embed-host must be a host and port such as 10.0.0.5:8080, got '%s'\n", place.c_str()); return 2; }
+      embeds.places.push_back(e.place());
+    }
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
@@ -110,9 +121,15 @@ int serve(Args& a) {
     if (key.empty()) { std::fprintf(stderr, "quarry: QUARRY_KEY is set but empty (unset it to run without a key)\n"); return 2; }
   }
 
+  if (const char* embedKey = std::getenv("QUARRY_EMBED_KEY"); embedKey && *embedKey) {
+    embeds.key = embedKey;
+    if (embeds.key.find_first_of("\r\n") != std::string::npos) { std::fprintf(stderr, "quarry: QUARRY_EMBED_KEY must be a single line\n"); return 2; }
+    if (embeds.places.empty()) std::fprintf(stderr, "quarry: QUARRY_EMBED_KEY is set but not used: name the endpoint it is for with --embed-host\n");
+  }
+
   std::unique_ptr<Database> db;
   try {
-    db = std::make_unique<Database>(memory ? std::string() : data);
+    db = std::make_unique<Database>(memory ? std::string() : data, embeds);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "quarry: cannot open %s: %s\n", data.c_str(), e.what());
     return 1;

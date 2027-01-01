@@ -158,6 +158,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
       } catch (const NotFound& e) { fail(res, 404, e.what());
       } catch (const Conflict& e) { fail(res, 409, e.what());
       } catch (const TooBusy& e) { fail(res, 429, e.what());
+      } catch (const EmbedFailed& e) { fail(res, 502, e.what());
       } catch (const std::invalid_argument& e) { fail(res, 400, e.what());
       } catch (const json::parse_error& e) { fail(res, 400, "the request body is not valid JSON: " + whereJsonBroke(e.what()));
       } catch (const json::exception& e) { fail(res, 400, std::string("unexpected value in request: ") + e.what());
@@ -348,10 +349,11 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   svr.Post("/api/collections", api("POST /api/collections", [&db, body, audited](const Request& req, Response& res) {
     const json settings = body(req);
     const Config cfg = Database::parseConfig(settings);
-    refuseUnknown(settings, "the collection settings", {"name", "dim", "metric", "embedder", "m", "ef_construction", "quantisation"});
+    refuseUnknown(settings, "the collection settings", {"name", "dim", "metric", "embedder", "m", "ef_construction", "quantisation", "endpoint", "model", "embed_batch"});
     return audited(req, "collection.create", cfg.name, [&](json& detail) {
       auto c = db.create(cfg);
       detail = {{"dim", cfg.dim}, {"metric", metricName(cfg.metric)}, {"embedder", cfg.embedder}, {"quantisation", cfg.quantisation}};
+      if (cfg.embedder == "http") { detail["endpoint"] = cfg.endpoint; detail["model"] = cfg.model; }
       res.status = 201;
       return c->stats();
     });
@@ -429,7 +431,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     if (admin->slow.isSlow(us)) {
       // What was asked and how it was answered; never the hits themselves.
-      json e = {{"at", nowMs()}, {"collection", c->config().name}, {"total_us", us}, {"engine_us", out["took_us"]},
+      json e = {{"at", nowMs()}, {"collection", c->config().name}, {"total_us", us}, {"engine_us", out["took_us"]}, {"embed_us", out.contains("embed_us") ? out["embed_us"] : json()},
                 {"mode", out["mode"]}, {"plan", out["plan"]}, {"k", out["k"]}, {"hits", out["hits"].size()},
                 {"matched", out["matched"]}, {"total", out["total"]}, {"ef", out.contains("ef") ? out["ef"] : json()},
                 {"text", b.contains("text") && b["text"].is_string() ? json(clip(b["text"].get<std::string>(), 200)) : json()},

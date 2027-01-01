@@ -15,6 +15,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Approximate nearest-neighbour search** with an HNSW graph index (cosine, dot product or Euclidean distance).
 - **Keyword search** with BM25. Words are matched whatever their case in Latin, Greek and Cyrillic, typographic quotes and dashes separate them as plain ones do, and Chinese and Japanese text is indexed as pairs of characters.
 - **Hybrid search**: both result lists merged by reciprocal rank fusion, with a weight you can slide between them.
+- **Semantic search with a model you choose**: a collection can have an embedding model turn its texts and queries into vectors, by calling an HTTP endpoint in the OpenAI embeddings format, in batches and with a cache. Clients go on sending only text. See [Calling an embedding model](#calling-an-embedding-model).
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `exists`, combined with AND, or with OR as `"$or": [filter, filter]`). A field that holds a list, such as tags, matches a value the list contains. A document without the field passes `ne`, `nin` and `"exists": false` only. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
 - **8-bit vectors, if you choose**: a collection can keep its vectors in memory as one byte a number instead of four, and the full ones on disk. Searches find candidates by the small copies and rank them by the full vectors. See [8-bit vectors](#8-bit-vectors).
@@ -46,6 +47,7 @@ Open http://127.0.0.1:7700. `--demo` loads a generated catalogue of 12,000 produ
 quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
              [--memory] [--key <secret>] [--demo] [--demo-size <n>]
              [--audit-size <megabytes>] [--audit-files <n>]
+             [--embed-host <host:port>]
 quarry bench [--n 50000] [--dim 128] [--k 10] [--quantisation int8]
 ```
 
@@ -54,8 +56,8 @@ quarry bench [--n 50000] [--dim 128] [--k 10] [--quantisation int8]
 ## API
 
 ```bash
-# Create a collection. With the built-in embedder you send text;
-# with "embedder": "none" you send your own vectors.
+# Create a collection. With the built-in embedder you send text, as you do
+# with a model ("http"); with "embedder": "none" you send your own vectors.
 curl localhost:7700/api/collections -d '{"name": "articles", "dim": 256, "metric": "cosine"}'
 
 # Add or replace documents (up to 64 MB a request).
@@ -144,7 +146,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET` `POST /api/admin/settings` | Read or set `slow_query_ms` |
 | `GET /api/admin/audit?limit=100` | Admin actions, newest first, and the period and disk space the kept ones cover (`retained`) |
 
-Errors are `{"error": "..."}` with status 400, 401, 403, 404, 405, 409, 413, 429 or 500.
+Errors are `{"error": "..."}` with status 400, 401, 403, 404, 405, 409, 413, 429, 500 or 502 (the embedding model could not be reached or gave no usable answer).
 
 Settings when creating a collection (only `name` is required; they cannot be changed afterwards):
 
@@ -153,12 +155,39 @@ Settings when creating a collection (only `name` is required; they cannot be cha
 | `name` | | 1 to 48 characters from `a-z`, `0-9`, `-` and `_` |
 | `dim` | 384 | 2 to 4096 |
 | `metric` | `cosine` | `cosine`, `dot`, `l2` |
-| `embedder` | `hash` | `hash` (built in, from `text`) or `none` (you send `vector`) |
+| `embedder` | `hash` | `hash` (built in, from `text`), `http` (a model turns `text` into vectors) or `none` (you send `vector`) |
+| `endpoint`, `model` | | For `http`, where both are required: the address of the embedding endpoint and the name of the model there |
+| `embed_batch` | 64 | For `http`, 1 to 2048: the most texts sent in one call |
 | `m` | 16 | 4 to 64: links per document in the graph |
 | `ef_construction` | 200 | 8 to 1000: effort spent placing each document |
 | `quantisation` | `none` | `none` or `int8` (see [8-bit vectors](#8-bit-vectors)) |
 
 Request limits: 10,000 documents and 64 MB per request; an `id` is a string of 1 to 256 characters or a whole number (stored as its text, so `7` and `"7"` are the same document); `text` and `meta` up to 1 MB each per document. A vector must not be all zeros under `cosine`, and under `dot` and `l2` its length must stay below about 9e18 so that scores fit in a 32-bit float. In a search, `k` is held between 1 and 200 and `ef` between 1 and 4000; the response reports the values used. `offset` pages through the first 1,000 results. Send it for every page, 0 for the first: each page is then cut from the same ranking, so none repeats or misses a hit. A field the call does not know, such as a misspelt `filters`, is an error rather than being passed over, and so is an unknown parameter in the address.
+
+### Calling an embedding model
+
+The built-in embedder compares wording. For search by meaning, name a model that is served over HTTP in the OpenAI embeddings format, and the length of its vectors as `dim`:
+
+```bash
+curl localhost:7700/api/collections -d '{"name": "articles", "dim": 768, "embedder": "http",
+  "endpoint": "http://127.0.0.1:11434/v1/embeddings", "model": "nomic-embed-text"}'
+
+# From here on it is text in, text out.
+curl localhost:7700/api/collections/articles/docs -d '{"docs": [{"id": "a1", "text": "Slim laptop with a bright screen"}]}'
+curl localhost:7700/api/collections/articles/search -d '{"text": "notebook"}'
+```
+
+**This has been tested against a stand-in server that the tests start, and not yet against any real model or provider.** The address and model above show the form; they are not a tested combination.
+
+- **What is sent**: `{"model": "...", "input": ["...", "..."]}`, with up to `embed_batch` texts a call, one call after another. What is expected back is `{"data": [{"index": 0, "embedding": [...]}, ...]}`. Texts go as they are: a model that wants a prefix on queries or documents has to get it from the client.
+- **When**: for each document without a `vector` of its own, and for each `text` query except in keyword mode. Changing metadata, compaction, restarts and restoring a snapshot call nothing, as the vectors are in the log.
+- **Cache**: the latest texts and their vectors are kept in memory, up to 32 MB a collection, and not sent again. It starts empty with the server, so an import repeated after a restart is sent again in full.
+- **Failures**: a busy endpoint (429, 502, 503 or 504) is asked up to three times. Otherwise the call fails with `502` and the reason. A batch of documents is stored whole or not at all; the vectors that did arrive are in the cache, so sending it again carries on where it stopped. A call is given a minute to answer. Keyword search needs no model and goes on working.
+- **Time**: a search waits for the model. `embed_us` in the response says how much of `took_us` that was.
+
+**Which addresses may be called.** Anyone who may create a collection chooses its endpoint, so by default only this machine can be named. To allow others, start the server with `--embed-host <host:port>`, once for each. If the endpoint wants a key, put it in `QUARRY_EMBED_KEY`: it is sent as `Authorization: Bearer` to the hosts named with `--embed-host` and to no other, and is never stored or shown. Name `127.0.0.1:<port>` too if a server on this machine needs it.
+
+Only `http://` addresses can be called, so texts and the key travel unencrypted. For an endpoint beyond a private network, run a proxy that adds TLS on this machine and name that.
 
 ### 8-bit vectors
 
@@ -268,6 +297,7 @@ src/
   quantise.hpp    8-bit vectors, distances between them and how far those can be out
   hnsw.hpp        graph index: insert, search with a filter bitmap, save/load
   text.hpp        tokeniser, BM25 index and its per-word explanation, built-in embedder
+  embed.hpp       calls to an embedding model: which are allowed, batches, cache
   filter.hpp      metadata filter parsing and matching
   wal.hpp         checksummed write-ahead log
   collection.hpp  ties the above together: query planning, fusion, explanations, compaction, integrity checks
@@ -297,11 +327,12 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=add
 cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, a stand-in embedding model that finds documents sharing no word with the query and fails in every way the client handles, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
 
 ## Limits
 
-- **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, compute embeddings with a model and send them as `vector`.
+- **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, [have a model called](#calling-an-embedding-model), or compute embeddings yourself and send them as `vector`.
+- **Calling a model has not been tried with a real provider**, only with a stand-in, and works over plain `http://` only.
 - One process, one machine, everything in memory. No replication or sharding.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.

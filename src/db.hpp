@@ -41,8 +41,9 @@ class DirectoryLock {
 
 class Database {
  public:
-  // An empty `dir` keeps everything in memory.
-  explicit Database(std::string dir) : dir_(std::move(dir)) {
+  // An empty `dir` keeps everything in memory. `embeds` says which embedding
+  // endpoints collections may call.
+  explicit Database(std::string dir, EmbedPolicy embeds = {}) : dir_(std::move(dir)), embeds_(std::move(embeds)) {
     if (dir_.empty()) return;
     // Made private to its owner, as the documents in it may be. One that is
     // already there keeps the permissions it was given.
@@ -76,7 +77,7 @@ class Database {
         continue;
       }
       // One collection that cannot be opened must not keep the others offline.
-      try { collections_[cfg.name] = std::make_shared<Collection>(cfg, entry.path().string()); }
+      try { collections_[cfg.name] = std::make_shared<Collection>(cfg, entry.path().string(), embeds_); }
       catch (const std::exception& e) { skipped_.push_back({folder, e.what()}); }
     }
   }
@@ -105,10 +106,22 @@ class Database {
         throw std::invalid_argument("'metric' must be cosine, dot or l2");
     }
     if (j.contains("embedder") && !j["embedder"].is_null()) {
-      if (!j["embedder"].is_string() || (j["embedder"] != "hash" && j["embedder"] != "none"))
-        throw std::invalid_argument("'embedder' must be hash or none");
+      if (!j["embedder"].is_string() || (j["embedder"] != "hash" && j["embedder"] != "http" && j["embedder"] != "none"))
+        throw std::invalid_argument("'embedder' must be hash, http or none");
       c.embedder = j["embedder"].get<std::string>();
     }
+    const bool remote = c.embedder == "http";
+    for (const auto& [key, to] : {std::pair<const char*, std::string*>{"endpoint", &c.endpoint}, {"model", &c.model}}) {
+      const bool given = j.contains(key) && !j[key].is_null();
+      if (given && !remote) throw std::invalid_argument(std::string("'") + key + "' goes with \"embedder\": \"http\"");
+      if (!remote) continue;
+      if (!given || !j[key].is_string() || j[key].get_ref<const std::string&>().empty()) throw std::invalid_argument(std::string("the http embedder needs '") + key + "'");
+      *to = j[key].get<std::string>();
+    }
+    if (c.model.size() > 200) throw std::invalid_argument("'model' is longer than 200 bytes");
+    if (remote) Endpoint::parse(c.endpoint);
+    else if (j.contains("embed_batch") && !j["embed_batch"].is_null()) throw std::invalid_argument("'embed_batch' goes with \"embedder\": \"http\"");
+    c.embedBatch = int(whole("embed_batch", 1, 2048, 64));
     if (j.contains("quantisation") && !j["quantisation"].is_null()) {
       if (!j["quantisation"].is_string() || (j["quantisation"] != "none" && j["quantisation"] != "int8"))
         throw std::invalid_argument("'quantisation' must be none or int8");
@@ -118,6 +131,9 @@ class Database {
   }
 
   std::shared_ptr<Collection> create(const Config& cfg) {
+    if (cfg.embedder == "http")
+      if (const Endpoint e = Endpoint::parse(cfg.endpoint); !embeds_.allows(e))
+        throw std::invalid_argument("this server may only call embedding endpoints on its own machine; start it with --embed-host " + e.place() + " to allow this one");
     std::lock_guard lk(mu_);
     if (collections_.count(cfg.name) || held_.count(cfg.name)) throw Conflict("a collection named '" + cfg.name + "' already exists");
     std::string path;
@@ -131,7 +147,7 @@ class Database {
       writeFileAtomically(path + "/config.json", cfg.toJson().dump(2) + "\n");
       syncDirectory(dir_);
     }
-    auto c = std::make_shared<Collection>(cfg, path);
+    auto c = std::make_shared<Collection>(cfg, path, embeds_);
     collections_[cfg.name] = c;
     return c;
   }
@@ -157,7 +173,7 @@ class Database {
       syncFile(staged + "/docs.log");
       fs::rename(staged, path);
       syncDirectory(dir_);
-      c = std::make_shared<Collection>(cfg, path);
+      c = std::make_shared<Collection>(cfg, path, embeds_);
     } catch (...) {
       std::error_code ec;
       fs::remove_all(path, ec);
@@ -229,6 +245,7 @@ class Database {
 
  private:
   std::string dir_;
+  EmbedPolicy embeds_;
   std::unique_ptr<DirectoryLock> lock_;   // none when everything is in memory
   mutable std::mutex mu_;
   std::map<std::string, std::shared_ptr<Collection>> collections_;

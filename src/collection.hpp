@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "embed.hpp"
 #include "filter.hpp"
 #include "hnsw.hpp"
 #include "text.hpp"
@@ -43,7 +44,9 @@ struct Config {
   std::string name;
   uint32_t dim = 384;
   Metric metric = Metric::Cosine;
-  std::string embedder = "hash";  // "hash" or "none"
+  std::string embedder = "hash";  // "hash", "http" or "none"
+  std::string endpoint, model;    // for "http": where the model is and its name
+  int embedBatch = 64;            // for "http": the most texts sent in one call
   int M = 16;
   int efConstruction = 200;
   std::string quantisation = "none";  // "none" or "int8"
@@ -55,6 +58,7 @@ struct Config {
     json out = {{"name", name}, {"dim", dim}, {"metric", metricName(metric)}, {"embedder", embedder},
                 {"m", M}, {"ef_construction", efConstruction}};
     if (quantised()) out["quantisation"] = quantisation;
+    if (embedder == "http") { out["endpoint"] = endpoint; out["model"] = model; out["embed_batch"] = embedBatch; }
     return out;
   }
 };
@@ -63,10 +67,14 @@ class Collection {
  public:
   // An empty `dir` keeps everything in memory, which a quantised collection
   // cannot do: its full vectors are on disk.
-  Collection(Config cfg, std::string dir)
+  // `embeds` says which embedding endpoints may be called.
+  Collection(Config cfg, std::string dir, const EmbedPolicy& embeds = {})
       : cfg_(std::move(cfg)), dir_(std::move(dir)), codes_(cfg_.dim), hnsw_(newGraph(arena_, codes_)) {
     if (cfg_.quantised() && dir_.empty())
       throw std::invalid_argument("a quantised collection keeps its full vectors on disk, so it needs a server with a data directory");
+    if (cfg_.embedder == "http")
+      remote_ = std::make_unique<RemoteEmbedder>(cfg_.endpoint, cfg_.model, size_t(cfg_.embedBatch), embeds,
+                                                 [this](const json& v) { return readVector(v, "the vector"); });
     if (!dir_.empty()) load();
   }
   Collection(const Collection&) = delete;
@@ -92,13 +100,15 @@ class Collection {
   // is applied, and it is on disk when this returns. Searches go on meanwhile
   // and see the documents applied so far. A document sent again exactly as it
   // is stored is left alone, so repeating an import costs neither log nor
-  // graph; `unchanged` receives how many there were.
+  // graph; `unchanged` receives how many there were. Texts that a model has to
+  // turn into vectors are sent to it before the collection is locked.
   size_t upsert(const json& docs, size_t* unchanged = nullptr) {
     if (!docs.is_array()) throw std::invalid_argument("'docs' must be a list");
     if (docs.size() > 10000) throw std::invalid_argument("at most 10000 documents per request");
     std::vector<Prepared> batch;
     batch.reserve(docs.size());
     for (size_t i = 0; i < docs.size(); ++i) batch.push_back(prepare(docs[i], i));
+    if (remote_) embedMissing(batch);
     std::lock_guard writer(writeMu_);
     refuseIfClosed();
     const size_t sent = batch.size();
@@ -283,7 +293,7 @@ class Collection {
       if (!req["mode"].is_string()) throw std::invalid_argument("'mode' must be a string");
       mode = req["mode"].get<std::string>();
     }
-    bool canVector = hasVec || (!text.empty() && cfg_.embedder == "hash");
+    bool canVector = hasVec || (!text.empty() && cfg_.embedder != "none");
     bool canKeyword = !text.empty();
     if (mode == "auto") {
       if (canVector && canKeyword) mode = "hybrid";
@@ -303,10 +313,16 @@ class Collection {
     bool useVector = mode != "keyword", useKeyword = mode != "vector";
 
     std::vector<float> q;
+    std::optional<long long> embedUs;
     if (useVector) {
       if (byLike) {}   // copied below, with the collection locked
       else if (hasVec) q = readVector(req["vector"], "vector");
-      else {
+      else if (remote_) {
+        if (blank(text)) throw std::invalid_argument("'text' is blank");
+        const auto asked = std::chrono::steady_clock::now();
+        q = std::move(remote_->embed({text}).front());
+        embedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - asked).count();
+      } else {
         q.resize(cfg_.dim);
         if (!hashEmbed(text, q.data(), cfg_.dim)) throw std::invalid_argument("'text' has no searchable words");
       }
@@ -465,6 +481,7 @@ class Collection {
     json out = {{"hits", std::move(hits)}, {"mode", mode}, {"plan", plan}, {"k", k},
                 {"matched", matched}, {"total", liveCount_}};
     if (useVector) out["ef"] = ef;
+    if (embedUs) out["embed_us"] = *embedUs;   // the part of took_us spent on turning the text into a vector
     if (paged) out["offset"] = offset;
     if (explain) {
       const std::string keeps = "the filter keeps " + std::to_string(matched) + " of " + std::to_string(liveCount_) + " documents";
@@ -513,6 +530,7 @@ class Collection {
     const uint64_t graphFile = dir_.empty() ? 0 : fileSize(snapshotPath());
     out["graph_file_bytes"] = graphFile;
     out["disk_bytes"] = dir_.empty() ? 0 : wal_.size() + graphFile + fileSize(dir_ + "/config.json");
+    if (remote_) out["embedding"] = remote_->stats();
     out["persistent"] = !dir_.empty();
     out["recovered_from_snapshot"] = loadedSnapshot_;
     out["torn_bytes_dropped"] = tornBytes_;
@@ -1244,10 +1262,24 @@ class Collection {
       p.vec.resize(cfg_.dim);
       if (!hashEmbed(p.doc.text, p.vec.data(), cfg_.dim))
         throw std::invalid_argument(where + " needs 'vector' or 'text' with at least one word");
+    } else if (remote_) {
+      if (blank(p.doc.text)) throw std::invalid_argument(where + " needs 'vector' or a 'text' that is not blank");   // embedMissing() fills in the vector
     } else {
       throw std::invalid_argument(where + " has no 'vector' and this collection has no embedder");
     }
     return p;
+  }
+
+  static bool blank(const std::string& text) { return text.find_first_not_of(" \t\r\n\f\v") == std::string::npos; }
+
+  // Asks the model for the vectors of the documents that came without one.
+  void embedMissing(std::vector<Prepared>& batch) const {
+    std::vector<std::string_view> texts;
+    std::vector<size_t> at;
+    for (size_t i = 0; i < batch.size(); ++i)
+      if (batch[i].vec.empty()) { texts.push_back(batch[i].doc.text); at.push_back(i); }
+    std::vector<std::vector<float>> vectors = remote_->embed(texts);
+    for (size_t i = 0; i < at.size(); ++i) batch[at[i]].vec = std::move(vectors[i]);
   }
 
   json document(uint32_t iid, bool withVector) const {
@@ -1589,6 +1621,7 @@ class Collection {
 
   Config cfg_;
   std::string dir_;
+  std::unique_ptr<RemoteEmbedder> remote_;   // only with the "http" embedder
   // Two locks, always taken in this order. writeMu_ is held by whoever changes
   // the collection or its files, from start to finish, so holding it is enough
   // to read everything. mu_ is held exclusively only while the tables are

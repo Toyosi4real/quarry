@@ -3479,6 +3479,263 @@ void testQuantisedDuringCompaction() {
   fs::remove_all(dir);
 }
 
+// A stand-in for an embedding model, on this machine. It knows which words
+// mean the same thing, and can be told to misbehave.
+struct StandInModel {
+  static constexpr size_t kDim = 8;
+  httplib::Server svr;
+  std::thread thread;
+  int port = 0;
+  std::mutex mu;
+  std::vector<size_t> batches;       // texts in each call that was answered
+  std::vector<std::string> keys;     // the Authorization header of every call
+  std::string model;                 // the name asked for last
+  std::function<bool(size_t call, httplib::Response&)> misbehave;   // true when it has answered itself
+  size_t calls = 0;
+
+  static std::vector<float> meaning(const std::string& text) {
+    static const std::unordered_map<std::string, size_t> topics = {
+      {"laptop", 0}, {"notebook", 0}, {"sofa", 1}, {"couch", 1}, {"espresso", 2}, {"coffee", 2}, {"automobile", 3}, {"car", 3}};
+    std::vector<float> v(kDim, 0.0f);
+    v[kDim - 1] = 0.2f;
+    for (const std::string& w : tokenize(text)) {
+      const auto at = topics.find(w);
+      if (at != topics.end()) v[at->second] += 1.0f;
+      else v[4 + w.size() % 3] += 0.1f;
+    }
+    return v;
+  }
+
+  StandInModel() {
+    svr.Post("/v1/embeddings", [this](const httplib::Request& req, httplib::Response& res) {
+      std::lock_guard lk(mu);
+      keys.push_back(req.get_header_value("Authorization"));
+      if (misbehave && misbehave(calls++, res)) return;
+      const json b = json::parse(req.body);
+      model = b["model"];
+      batches.push_back(b["input"].size());
+      // Last text first, as "index" allows.
+      json data = json::array();
+      for (size_t i = b["input"].size(); i-- > 0;) data.push_back({{"index", i}, {"embedding", meaning(b["input"][i])}});
+      res.set_content(json{{"data", data}}.dump(), "application/json");
+    });
+    port = svr.bind_to_any_port("127.0.0.1");
+    thread = std::thread([this] { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+  }
+  ~StandInModel() { svr.stop(); thread.join(); }
+
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/v1/embeddings"; }
+  json settings(const std::string& name) const {
+    return {{"name", name}, {"dim", kDim}, {"embedder", "http"}, {"endpoint", url()}, {"model", "stand-in"}};
+  }
+  std::vector<size_t> takeBatches() { std::lock_guard lk(mu); return std::exchange(batches, {}); }
+  std::vector<std::string> takeKeys() { std::lock_guard lk(mu); return std::exchange(keys, {}); }
+  std::string lastModel() { std::lock_guard lk(mu); return model; }
+  size_t called() { std::lock_guard lk(mu); return calls; }
+  void act(std::function<bool(size_t, httplib::Response&)> how) { std::lock_guard lk(mu); calls = 0; misbehave = std::move(how); }
+};
+
+// A client that sends nothing but text finds documents by what they mean.
+void testSemanticSearch() {
+  StandInModel model;
+  const std::string dir = tempDir("semantic");
+  const json docs = json::array({{{"id", "laptop"}, {"text", "Slim laptop with a bright screen"}}, {{"id", "couch"}, {"text", "Velvet couch for small rooms"}},
+                                 {{"id", "espresso"}, {"text", "Espresso machine in steel"}}, {{"id", "automobile"}, {"text", "Used automobile, low mileage"}}});
+  const std::vector<std::pair<std::string, std::string>> asked = {{"notebook", "laptop"}, {"comfortable sofa", "couch"}, {"coffee", "espresso"}, {"second-hand car", "automobile"}};
+  for (const char* quantisation : {"none", "int8"}) {
+    Database db(dir);
+    ServerOptions opt;
+    Running server(db, opt);
+    httplib::Client cli("127.0.0.1", server.port);
+    auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+    json settings = model.settings(std::string("s-") + quantisation);
+    settings["quantisation"] = quantisation;
+    const std::string at = "/api/collections/" + settings["name"].get<std::string>();
+    auto r = post("/api/collections", settings);
+    CHECK(r && r->status == 201 && json::parse(r->body)["model"] == "stand-in" && json::parse(r->body)["endpoint"] == model.url());
+    r = post(at + "/docs", {{"docs", docs}});
+    CHECK(r && r->status == 200 && model.lastModel() == "stand-in");
+    for (const auto& [query, want] : asked) {
+      // No document holds a word of the query, so keywords find nothing.
+      CHECK(json::parse(post(at + "/search", {{"text", query}, {"mode", "keyword"}})->body)["hits"].empty());
+      for (const char* mode : {"vector", "hybrid", "auto"}) {
+        r = post(at + "/search", {{"text", query}, {"mode", mode}});
+        const json got = json::parse(r->body);
+        CHECK(r->status == 200 && got["hits"].size() == 4 && got["hits"][0]["id"] == want && got["embed_us"].is_number());
+      }
+    }
+  }
+  // After a restart the vectors come from the log and only the query is sent.
+  model.takeBatches();
+  Database db(dir);
+  CHECK(db.skipped().empty() && db.get("s-none")->search({{"text", "notebook"}})["hits"][0]["id"] == "laptop");
+  CHECK((model.takeBatches() == std::vector<size_t>{1}) && db.get("s-none")->verify()["status"] == "ok");
+  fs::remove_all(dir);
+}
+
+void testEmbeddingBatches() {
+  StandInModel model;
+  json settings = model.settings("b");
+  settings["embed_batch"] = 32;
+  Database db("");
+  auto c = db.create(Database::parseConfig(settings));
+  json docs = json::array();
+  for (int i = 0; i < 150; ++i) docs.push_back({{"id", i}, {"text", "coffee number " + std::to_string(i % 100)}});   // the last 50 repeat the first
+  size_t unchanged = 0;
+  c->upsert(docs);
+  CHECK((model.takeBatches() == std::vector<size_t>{32, 32, 32, 4}) && c->count() == 150);
+  // Every document got the vector of its own text.
+  bool right = true;
+  for (int i = 0; i < 150; ++i) {
+    std::vector<float> want = StandInModel::meaning(docs[size_t(i)]["text"]);
+    normalize(want.data(), want.size());
+    right = right && (*c->get(std::to_string(i), true))["vector"].get<std::vector<float>>() == want;
+  }
+  CHECK(right);
+  // Sent again, or asked as a query, a text the model has seen is not sent to it.
+  c->upsert(docs, &unchanged);
+  CHECK(unchanged == 150);
+  for (int i = 0; i < 3; ++i) c->search({{"text", "coffee number 7"}});
+  CHECK(model.takeBatches().empty());
+  for (int i = 0; i < 3; ++i) c->search({{"text", "strong coffee"}});
+  CHECK((model.takeBatches() == std::vector<size_t>{1}));
+  const json s = c->stats()["embedding"];
+  CHECK(s["calls"] == 5 && s["texts_sent"] == 101 && s["from_cache"] == 155 && s["cache_entries"] == 101 && s["cache_bytes"].get<size_t>() > 0);
+  // Nothing is sent for a document that brings its vector, a search that does,
+  // one by keyword, a change of metadata, or a batch that is refused.
+  c->upsert(json::array({{{"id", "own"}, {"text", "brings its own"}, {"vector", {1, 0, 0, 0, 0, 0, 0, 0}}}}));
+  c->search({{"vector", {1, 0, 0, 0, 0, 0, 0, 0}}});
+  c->search({{"text", "unseen words"}, {"mode", "keyword"}});
+  c->patchMeta("1", {{"seen", true}});
+  CHECK_THROWS(c->upsert(json::array({{{"id", "new"}, {"text", "something new"}}, {{"id", "blank"}, {"text", " \n"}}})));
+  CHECK_THROWS(c->upsert(json::array({{{"id", "new"}, {"text", "something new"}}, {{"id", "none"}}})));
+  CHECK_THROWS(c->search({{"text", "  "}, {"mode", "vector"}}));
+  CHECK(model.takeBatches().empty() && !c->get("new"));
+
+  // The cache has a limit, and lets go of what was used longest ago.
+  RemoteEmbedder small(model.url(), "m", 1, {}, [](const json& v) { return v.get<std::vector<float>>(); });
+  const std::string first(1000, 'a');
+  small.embed({first});
+  for (int i = 0; i < 40; ++i) { small.embed({std::string(1u << 20, char('b' + i % 20)) + std::to_string(i)}); small.embed({first}); }
+  CHECK(small.stats()["cache_bytes"].get<size_t>() <= RemoteEmbedder::kCacheBytes && small.stats()["cache_entries"].get<size_t>() < 35);
+  CHECK(small.stats()["texts_sent"] == 41 && small.stats()["from_cache"] == 40);
+
+  // Searches and writes that need the model at the same time.
+  std::vector<std::thread> threads;
+  std::atomic<int> wrong{0};
+  for (int t = 0; t < 4; ++t) threads.emplace_back([&, t] {
+    for (int i = 0; i < 20; ++i) {
+      c->upsert(json::array({{{"id", "t" + std::to_string(t) + "-" + std::to_string(i)}, {"text", "sofa " + std::to_string(i)}}}));
+      if (c->search({{"text", "couch " + std::to_string(i)}, {"k", 1}, {"mode", "vector"}})["hits"][0]["text"].get<std::string>().rfind("sofa", 0) != 0) ++wrong;
+    }
+  });
+  for (auto& t : threads) t.join();
+  CHECK(wrong == 0 && c->count() == 231);
+}
+
+void testEmbeddingFailures() {
+  StandInModel model;
+  Database db("");
+  ServerOptions opt;
+  Running server(db, opt);
+  httplib::Client cli("127.0.0.1", server.port);
+  auto post = [&](const std::string& path, const json& b) { return cli.Post(path, b.dump(), "application/json"); };
+  json settings = model.settings("f");
+  settings["embed_batch"] = 2;
+  CHECK(post("/api/collections", settings)->status == 201);
+  auto c = db.get("f");
+  int n = 0;
+  auto says = [&](const std::string& what) {   // the status is 502 and the message names the endpoint and the fault
+    const auto r = post("/api/collections/f/search", {{"text", "query " + std::to_string(n++)}});
+    const bool ok = r && r->status == 502 && r->body.find(model.url()) != std::string::npos && r->body.find(what) != std::string::npos;
+    if (!ok) std::printf("    wanted \"%s\", got %d %s\n", what.c_str(), r ? r->status : 0, r ? r->body.c_str() : "");
+    return ok;
+  };
+  auto answers = [&](int status, const std::string& body) { model.act([=](size_t, httplib::Response& res) { res.status = status; res.set_content(body, "application/json"); return true; }); };
+  answers(401, R"({"error": {"message": "wrong key"}})");
+  CHECK(says("answered 401: wrong key"));
+  answers(404, R"({"error": "no such model"})");
+  CHECK(says("answered 404: no such model"));
+  answers(500, "<html>");
+  CHECK(says("answered 500"));
+  answers(302, "");
+  CHECK(says("answered 302"));
+  answers(200, "hello");
+  CHECK(says("did not answer in the OpenAI embeddings format"));
+  answers(200, R"({"data": []})");
+  CHECK(says("0 vectors for 1 texts"));
+  answers(200, R"({"data": [{"index": 1, "embedding": [1]}]})");
+  CHECK(says("numbered its vectors wrongly"));
+  answers(200, R"({"data": [{"index": 0}]})");
+  CHECK(says("left out an 'embedding'"));
+  answers(200, R"({"data": [{"embedding": [1, 2, 3]}]})");
+  CHECK(says("must be a list of 8 numbers"));
+  answers(200, R"({"data": [{"embedding": [0, 0, 0, 0, 0, 0, 0, 0]}]})");
+  CHECK(says("all zeros"));
+  answers(200, R"({"data": [{"embedding": [1, 0, 0, null, 0, 0, 0, 0]}]})");
+  CHECK(says("only numbers"));
+  answers(503, "");
+  CHECK(says("answered 503") && model.called() == 3);   // asked three times in all
+  model.act([](size_t call, httplib::Response& res) { if (call) return false; res.status = 429; res.set_header("Retry-After", "0"); return true; });
+  CHECK(post("/api/collections/f/search", {{"text", "once more"}})->status == 200);
+
+  // An import that fails part-way stores nothing, and carries on where it was
+  // when it is sent again.
+  json docs = json::array();
+  for (int i = 0; i < 6; ++i) docs.push_back({{"id", i}, {"text", "car " + std::to_string(i)}});
+  model.takeBatches();
+  model.act([](size_t call, httplib::Response& res) { if (call < 2) return false; res.status = 500; return true; });
+  CHECK(post("/api/collections/f/docs", {{"docs", docs}})->status == 502 && c->count() == 0);
+  CHECK((model.takeBatches() == std::vector<size_t>{2, 2}));
+  model.act(nullptr);
+  CHECK(post("/api/collections/f/docs", {{"docs", docs}})->status == 200 && c->count() == 6 && (model.takeBatches() == std::vector<size_t>{2}));
+
+  // With nobody at the address, keyword search still works.
+  json gone = model.settings("gone");
+  { StandInModel other; gone["endpoint"] = other.url(); }
+  auto g = db.create(Database::parseConfig(gone));
+  g->upsert(json::array({{{"id", "a"}, {"text", "oak desk"}, {"vector", {1, 0, 0, 0, 0, 0, 0, 0}}}}));
+  const auto r = post("/api/collections/gone/search", {{"text", "oak"}});
+  CHECK(r && r->status == 502 && r->body.find("cannot be reached") != std::string::npos);
+  CHECK(post("/api/collections/gone/search", {{"text", "oak"}, {"mode", "keyword"}})->status == 200);
+}
+
+// Who may be called, and who is given the key.
+void testEmbeddingPolicy() {
+  const Endpoint e = Endpoint::parse("http://GPU-box.local:8080/v1/embeddings");
+  CHECK(e.host == "gpu-box.local" && e.port == 8080 && e.path == "/v1/embeddings" && e.place() == "gpu-box.local:8080");
+  CHECK(Endpoint::parse("http://localhost").path == "/" && Endpoint::parse("http://localhost").port == 80);
+  CHECK(Endpoint::parse("http://[::1]:99/x").host == "::1" && Endpoint::parse("http://[::1]:99/x").place() == "[::1]:99");
+  for (const char* bad : {"", "localhost:80", "ftp://x/", "https://api.example.com/v1/embeddings", "http://", "http:///x", "http://h:0/", "http://h:99999/", "http://h:/", "http://h:8x/",
+                          "http://user:secret@h/", "http://h/?key=1", "http://h/#a", "http://h/a b", "http://h/a\r\nX: y", "http://[::1/", "http://[h]/", "http://h\\x/", "http://127.0.0.1@h/"})
+    CHECK_THROWS(Endpoint::parse(bad));
+  auto with = [](json more) { json j = {{"name", "p"}, {"dim", 8}, {"embedder", "http"}, {"endpoint", "http://10.0.0.5:8080/v1"}, {"model", "m"}}; j.update(more); return Database::parseConfig(j); };
+  CHECK(with(json::object()).embedBatch == 64 && with({{"embed_batch", 10}}).toJson()["embed_batch"] == 10);
+  for (const json& bad : {json{{"model", nullptr}}, json{{"model", ""}}, json{{"endpoint", nullptr}}, json{{"endpoint", 5}}, json{{"embed_batch", 0}}, json{{"embedder", "hash"}}, json{{"model", std::string(201, 'm')}}})
+    CHECK_THROWS(with(bad));
+  CHECK_THROWS(Database::parseConfig({{"name", "p"}, {"embed_batch", 5}}));
+  CHECK(!Database::parseConfig({{"name", "p"}}).toJson().contains("embed_batch"));
+
+  Database closed(""), open("", EmbedPolicy{{"10.0.0.5:8080"}, ""});
+  CHECK_THROWS(closed.create(with(json::object())));
+  CHECK_THROWS(open.create(with({{"endpoint", "http://10.0.0.5:8081/v1"}})));
+  CHECK(closed.list().empty() && open.create(with(json::object())));
+  // One that was allowed when it was made is not called once it no longer is.
+  Collection later(with(json::object()), "");
+  bool refused = false;
+  try { later.search({{"text", "x"}}); } catch (const EmbedFailed& err) { refused = std::string(err.what()).find("--embed-host 10.0.0.5:8080") != std::string::npos; }
+  CHECK(refused);
+
+  // The key goes to an endpoint that was named, and to no other.
+  StandInModel model;
+  const std::string place = "127.0.0.1:" + std::to_string(model.port);
+  Database named("", EmbedPolicy{{place}, "secret"}), unnamed("", EmbedPolicy{{"10.0.0.5:8080"}, "secret"});
+  for (Database* db : {&named, &unnamed}) db->create(Database::parseConfig(model.settings("k")))->search({{"text", "coffee"}});
+  CHECK((model.takeKeys() == std::vector<std::string>{"Bearer secret", ""}));
+  CHECK(named.get("k")->stats().dump().find("secret") == std::string::npos);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3566,6 +3823,10 @@ int main(int argc, char** argv) {
     {"a quantised collection answers as one that is not", testQuantisedSearch},
     {"quantised collections: API, benchmark, snapshots and damaged files", testQuantisedFiles},
     {"quantised searches go on while the log is replaced", testQuantisedDuringCompaction},
+    {"embedding model: text finds documents by meaning", testSemanticSearch},
+    {"embedding model: batches, cache and what is never sent", testEmbeddingBatches},
+    {"embedding model: every way the endpoint can fail", testEmbeddingFailures},
+    {"embedding model: who may be called and who gets the key", testEmbeddingPolicy},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {
