@@ -173,7 +173,9 @@ int serve(Args& a) {
     svr.stop();
   });
 
-  std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, host.c_str(), bound,
+  // An IPv6 address goes in brackets in a link.
+  const std::string linked = host.find(':') != std::string::npos ? "[" + host + "]" : host;
+  std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, linked.c_str(), bound,
               memory ? "in memory" : ("data in " + data).c_str());
   if (!key.empty()) std::printf("the API requires the key given %s\n", keyFromFlag ? "with --key" : "in QUARRY_KEY");
   if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");
