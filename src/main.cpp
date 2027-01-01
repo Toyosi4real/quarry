@@ -53,6 +53,11 @@ struct Args {
     if (!more()) { std::fprintf(stderr, "quarry: %s needs a value\n", flag.c_str()); std::exit(2); }
     return next();
   }
+  std::string filled(const std::string& flag) {
+    std::string s = value(flag);
+    if (s.empty()) { std::fprintf(stderr, "quarry: %s must not be empty\n", flag.c_str()); std::exit(2); }
+    return s;
+  }
   long number(const std::string& flag, long lo, long hi) {
     std::string s = value(flag);
     char* end = nullptr;
@@ -74,8 +79,10 @@ int serve(Args& a) {
     std::string f = a.next();
     if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
     else if (f == "--port") port = int(a.number(f, 0, 65535));
-    else if (f == "--host") host = a.value(f);
-    else if (f == "--data") data = a.value(f);
+    // Empty, usually from a variable that is not set, these would mean every
+    // network address and nowhere at all: refused rather than taken.
+    else if (f == "--host") host = a.filled(f);
+    else if (f == "--data") data = a.filled(f);
     else if (f == "--key") {
       // An empty key (an unset variable in a start script, say) must not
       // quietly start a server that anyone can write to.
