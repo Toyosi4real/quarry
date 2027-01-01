@@ -125,7 +125,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET` `DELETE /api/collections/{name}/docs/{id}` | Fetch (with `?vector=true`, its vector too), delete one |
 | `PATCH /api/collections/{name}/docs/{id}` | Change some of a document's metadata: in `{"meta": {"price": 99, "sale": null}}` a value replaces the field and `null` removes it. Text, vector and other fields stay, so nothing has to be embedded or sent again |
 | `POST /api/collections/{name}/docs/delete` | Delete many at once: `{"ids": [...]}`, or `{"filter": {...}}` for every document that passes. Answers how many were `deleted` |
-| `POST /api/collections/{name}/search` | `text` and/or `vector`, or `like` (the id of a stored document, to find others near it), `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages) |
+| `POST /api/collections/{name}/search` | `text` and/or `vector`, or `like` (the id of a stored document, to find others near it), `k`, `mode`, `alpha`, `ef`, `filter`, `exact` (skip the graph and scan), `explain` (say how each hit was ranked), `offset` (skip this many hits, for pages), `fields` (what each hit carries of its document: any of `text`, `meta` and `vector`, whose numbers come as `values`; text and metadata unless given) |
 | `GET /api/collections/{name}/facets` | Values and ranges of metadata fields |
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs` |

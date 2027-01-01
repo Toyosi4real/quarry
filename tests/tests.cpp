@@ -2980,6 +2980,22 @@ void testPatchMeta() {
   fs::remove_all(dir);
 }
 
+void testSearchFields() {
+  Config cfg;
+  cfg.name = "f"; cfg.dim = 16;
+  Collection c(cfg, "");
+  c.upsert(sampleDocs());
+  auto hit = [&](const json& fields) { return c.search({{"text", "bamboo desk"}, {"k", 1}, {"fields", fields}})["hits"][0]; };
+  for (const json& usual : {json(nullptr), json::array({"text", "meta"})}) CHECK(hit(usual).contains("text") && hit(usual).contains("meta") && !hit(usual).contains("values"));
+  const json bare = hit(json::array());
+  CHECK(bare["id"] == "d" && !bare.contains("text") && !bare.contains("meta") && bare["vector"]["rank"] == 1 && bare["keyword"]["rank"] == 1);
+  CHECK(!hit({"meta"}).contains("text") && hit({"meta"})["meta"]["price"] == 450);
+  CHECK(hit({"vector"})["values"] == (*c.get("d", true))["vector"]);
+  CHECK_THROWS(hit("text"));
+  CHECK_THROWS(hit({"texts"}));
+  CHECK_THROWS(hit({1}));
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3059,6 +3075,7 @@ int main(int argc, char** argv) {
     {"a graph that cannot be saved at the end is reported", testUnsavedGraph},
     {"a new data directory is private and an existing one is left as it is", testPrivateDirectory},
     {"changing some of the metadata of a document", testPatchMeta},
+    {"choosing what each hit carries", testSearchFields},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

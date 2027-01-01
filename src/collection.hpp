@@ -220,7 +220,7 @@ class Collection {
   json search(const json& req) const {
     auto t0 = std::chrono::steady_clock::now();
     if (!req.is_object()) throw std::invalid_argument("search request must be an object");
-    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain", "offset", "like"});
+    refuseUnknown(req, "a search", {"text", "vector", "k", "mode", "alpha", "ef", "filter", "exact", "explain", "offset", "like", "fields"});
     std::string text;
     if (req.contains("text") && !req["text"].is_null()) {
       if (!req["text"].is_string()) throw std::invalid_argument("'text' must be a string");
@@ -256,6 +256,19 @@ class Collection {
     if (req.contains("explain") && !req["explain"].is_null()) {
       if (!req["explain"].is_boolean()) throw std::invalid_argument("'explain' must be true or false");
       explain = req["explain"].get<bool>();
+    }
+    // What each hit carries of its document. Long texts make up most of an
+    // answer, and a caller that keeps its own copy has no use for them.
+    bool withText = true, withMeta = true, withVector = false;
+    if (req.contains("fields") && !req["fields"].is_null()) {
+      withText = withMeta = false;
+      if (!req["fields"].is_array()) throw std::invalid_argument("'fields' must be a list");
+      for (const json& f : req["fields"]) {
+        if (f == "text") withText = true;
+        else if (f == "meta") withMeta = true;
+        else if (f == "vector") withVector = true;
+        else throw std::invalid_argument("'fields' may hold text, meta and vector");
+      }
     }
     std::string mode = "auto";
     if (req.contains("mode") && !req["mode"].is_null()) {
@@ -386,7 +399,10 @@ class Collection {
     json hits = json::array();
     for (const Row& r : ranked) {
       const Doc& d = docs_[r.iid];
-      json h = {{"id", d.id}, {"text", d.text}, {"meta", d.meta}, {"score", r.score}};
+      json h = {{"id", d.id}, {"score", r.score}};
+      if (withText) h["text"] = d.text;
+      if (withMeta) h["meta"] = d.meta;
+      if (withVector) h["values"] = std::vector<float>(vec(r.iid), vec(r.iid) + cfg_.dim);
       h["vector"] = r.vrank ? json{{"rank", r.vrank}, {"similarity", r.vsim}} : json();
       h["keyword"] = r.krank ? json{{"rank", r.krank}, {"score", r.kscore}} : json();
       if (basis) { auto xy = project(*basis, vec(r.iid)); h["xy"] = {xy.first, xy.second}; }
