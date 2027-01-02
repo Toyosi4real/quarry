@@ -520,7 +520,8 @@ void testHybridAfterGraphMiss() {
       const auto mine = fused.find(id);
       CHECK(mine->second["vector"].is_object());
       if (!mine->second["vector"].is_object()) continue;
-      CHECK(mine->second["vector"]["similarity"] == truly->second["vector"]["similarity"]);
+      // The same distance, to within what an optimiser may do to the order of a sum.
+      CHECK(std::fabs(mine->second["vector"]["similarity"].get<double>() - truly->second["vector"]["similarity"].get<double>()) <= 1e-5);
       // Its rank is among the candidates there are, so never worse than among all documents.
       CHECK(mine->second["vector"]["rank"].get<int>() <= truly->second["vector"]["rank"].get<int>());
       missed += walked.count(id) == 0;
