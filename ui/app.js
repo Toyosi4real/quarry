@@ -101,6 +101,8 @@ function codeBlock(code) {
 
 // ---------- collections ----------
 const forgetResults = () => { state.q.filters = {}; state.q.like = null; state.result = null; state.group = -1; state.lastError = ''; };
+// Whether this server follows another, which is then where changes are made.
+const isReplica = () => !!(state.meta && state.meta.replica);
 const currentStats = () => state.collections.find((c) => c.name === state.current) || null;
 async function loadCollections() {
   const data = await api('/api/collections');
@@ -602,8 +604,8 @@ function collectionCard(c) {
         c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
           : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
     h('div', { class: 'actions' },
-      act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted ${r.dropped === 1 ? 'entry' : 'entries'}.` : 'Nothing to compact.'; }),
-      c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, del, note));
+      isReplica() ? null : act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted ${r.dropped === 1 ? 'entry' : 'entries'}.` : 'Nothing to compact.'; }),
+      c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, isReplica() ? null : del, note));
 }
 
 function viewCollections() {
@@ -630,8 +632,8 @@ function viewCollections() {
   const showRemote = () => { remote.style.display = f.embedder.value === 'http' ? '' : 'none'; };
   f.embedder.addEventListener('change', showRemote); showRemote();
   return h('div', { style: 'display:grid;gap:20px' },
-    state.collections.length ? h('div', { class: 'grid-2' }, state.collections.map(collectionCard)) : h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one below, then add documents through the API.'),
-    h('section', { class: 'card', style: 'max-width:900px' }, h('div', { class: 'card-head' }, h('h2', {}, 'New collection')),
+    state.collections.length ? h('div', { class: 'grid-2' }, state.collections.map(collectionCard)) : h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), isReplica() ? 'They appear here once they have been copied from the primary.' : 'Create one below, then add documents through the API.'),
+    isReplica() ? h('p', { class: 'muted small' }, 'This server is a read replica. Collections are created, changed and deleted on its primary, and follow here.') : h('section', { class: 'card', style: 'max-width:900px' }, h('div', { class: 'card-head' }, h('h2', {}, 'New collection')),
       h('div', { class: 'card-body' }, h('div', { class: 'form' }, field('Name', f.name), field('Dimensions', f.dim), field('Distance', f.metric), field('Embedder', f.embedder), field('Vectors in memory', f.quantisation), field('Links (m)', f.m), field('Build effort', f.efc), remote,
         h('div', { class: 'f' }, h('label', {}, '\u00a0'), h('button', { class: 'primary', type: 'button', onclick: create }, 'Create'))), err,
         h('p', { class: 'muted small', style: 'margin-top:12px' }, 'Dimensions must match the vectors you will send. With the built-in embedder any size works; 256 to 512 is a good range. With a model, they are the length of the vectors it gives. More links and more build effort make searches more accurate and indexing slower; the values shown suit most collections. With 8-bit vectors the full ones stay on disk and decide the final order, so results are almost the same. None of these can be changed afterwards.'))));
@@ -718,6 +720,7 @@ function viewApi() {
     block('POST', '/api/collections/{name}/verify', 'Check a collection against its files without changing it: tables, vectors, every link in the graph, every checksum in the log, and the saved graph.', null),
     block('POST', '/api/admin/keys', 'Create an API key. "role" is read (search and fetch) or write (everything). The key is in the response once and never again. Once a key exists, every call needs one: 401 without, 403 when a read-only key tries to change something. DELETE /api/admin/keys/{id} revokes one.', `curl -s ${o}/api/admin/keys${auth} \\\n  -H 'Content-Type: application/json' -d '{"name":"website search","role":"read"}'`),
     block('POST', '/api/admin/snapshots', 'Copy a collection as it stands into a snapshot. GET lists them, POST /api/admin/snapshots/{name}/restore with {"as": "new-name"} loads one as a new collection, DELETE removes one.', `curl -s ${o}/api/admin/snapshots${auth} \\\n  -H 'Content-Type: application/json' -d '{"collection":"${name}"}'`),
+    block('GET', '/api/replication', 'Whether this server is a primary or a read replica. A replica says which server it follows and, as "behind_ms", how long ago it last had everything that server had.', `curl -s ${o}/api/replication${auth}`),
     block('GET', '/api/admin/status', 'Version, uptime, memory, data directory size, and request counts with timings for every route. Also: GET /api/admin/slow (slowest recent searches), /api/admin/audit (admin actions), and POST /api/admin/settings {"slow_query_ms": 20}.', null));
 }
 
@@ -793,6 +796,18 @@ function adminLocked() {
         h('button', { type: 'button', onclick: () => signIn('') }, 'Sign out'))));
 }
 
+function replicationCard(r) {
+  const upToDate = r.connected && !r.error;
+  const word = (c) => c.error ? ['bad', 'stopped'] : c.copying ? ['', 'copying'] : c.log_bytes < c.primary_log_bytes ? ['', 'catching up'] : ['ok', 'up to date'];
+  return h('section', { class: 'card' },
+    h('div', { class: 'card-head' }, h('h2', {}, 'Replication'), h('span', { class: `pill ${upToDate ? 'ok' : 'bad'}` }, upToDate ? 'following' : r.connected ? 'in trouble' : 'not connected')),
+    h('div', { class: 'card-body' }, h('p', { class: 'muted' }, 'This server copies ', h('span', { class: 'mono' }, r.primary), ' and takes no writes. ',
+      r.behind_ms == null ? 'It has not caught up with it since it started.' : `It has every write made there up to ${millis(r.behind_ms)} ago.`),
+      r.error && h('p', { class: 'error', style: 'margin-top:8px' }, sentence(r.error))),
+    r.collections.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Collection'), h('th', { class: 'num' }, 'Log here'), h('th', { class: 'num' }, 'Log at the primary'), h('th', {}, 'State'))),
+      h('tbody', {}, r.collections.map((c) => h('tr', {}, h('td', { class: 'mono' }, c.name), h('td', { class: 'num mono' }, bytes(c.log_bytes)), h('td', { class: 'num mono' }, bytes(c.primary_log_bytes)), h('td', {}, h('span', { class: `pill ${word(c)[0]}` }, word(c)[1]))))))) : null);
+}
+
 function adminStatus() {
   const st = adm.data.status;
   if (!st) return waiting('Reading server status');
@@ -817,6 +832,7 @@ function adminStatus() {
           fact('Turned away', `${int(rq.unauthorised)} without a key (401), ${int(rq.forbidden)} read-only (403)`),
           fact('Slow query threshold', `${st.slow_queries.threshold_ms} ms`),
           fact('Audit entries', int(st.audit_entries)), fact('Process id', String(st.pid)))))),
+    st.replication.role === 'replica' && replicationCard(st.replication),
     h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Requests by route'), h('span', { class: 'muted small' }, 'refreshes every 5 seconds')),
       rq.routes.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Route'), h('th', { class: 'num' }, 'Requests'), h('th', { class: 'num' }, 'Errors'), h('th', { class: 'num' }, 'Median'), h('th', { class: 'num' }, '95th'), h('th', { class: 'num' }, '99th'), h('th', { class: 'num' }, 'Slowest'))),
         h('tbody', {}, rq.routes.map((r) => { const [verb, path] = r.route.split(' '); return h('tr', {}, h('td', { class: 'nowrap' }, h('span', { class: `verb ${verb === 'POST' || verb === 'PATCH' ? 'post' : verb === 'DELETE' ? 'del' : ''}` }, verb), h('span', { class: 'mono' }, path)),
@@ -889,13 +905,13 @@ function maintenanceCard(c) {
     kpiRow([[int(c.count), 'documents'], [int(c.deleted), c.deleted ? `deleted entries, ${share}% of the graph` : 'deleted entries'], [c.persistent ? bytes(c.log_bytes) : 'none', 'log on disk'], [c.persistent ? (c.graph_file_bytes ? bytes(c.graph_file_bytes) : 'not saved') : 'none', 'graph file on disk'], [bytes(total), 'index in memory'], [bytes(c.graph_bytes), 'of which graph']]),
     h('p', { class: 'muted small caption', style: 'padding-top:12px' }, `Graph: ${int(c.graph_nodes)} entries in ${c.max_level + 1} layer${c.max_level === 0 ? '' : 's'}, ${c.avg_degree.toFixed(1)} links each on average, up to ${c.m * 2} in the base layer and ${c.m} above. A deleted document stays in the graph as a stepping stone until compaction rebuilds the index without it.`),
     h('div', { class: 'actions' },
-      act('compact', 'Compact and rebuild index', () => api(`/api/collections/${c.name}/compact`, { body: {} })),
+      isReplica() ? null : act('compact', 'Compact and rebuild index', () => api(`/api/collections/${c.name}/compact`, { body: {} })),
       act('verify', 'Verify integrity', () => api(`/api/collections/${c.name}/verify`, { body: {} }))),
     result);
 }
 function adminMaintenance() {
-  if (!state.collections.length) return h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), 'Create one on the Collections page.');
-  return [h('p', { class: 'lead', style: 'margin:0' }, 'Compaction rewrites the log and rebuilds the graph and keyword index without deleted entries. Keyword scores and exact scans come out identical afterwards; graph search runs on the rebuilt graph. Verification reads everything back (the tables in memory, every link in the graph, every checksum in the log and the saved graph) and changes nothing.'),
+  if (!state.collections.length) return h('div', { class: 'card empty' }, h('b', {}, 'No collections yet'), isReplica() ? 'They appear here once they have been copied from the primary.' : 'Create one on the Collections page.');
+  return [h('p', { class: 'lead', style: 'margin:0' }, isReplica() ? 'This server is a read replica, so compaction is done on its primary and follows here. Verification reads everything back (the tables in memory, every link in the graph, every checksum in the log and the saved graph) and changes nothing.' : 'Compaction rewrites the log and rebuilds the graph and keyword index without deleted entries. Keyword scores and exact scans come out identical afterwards; graph search runs on the rebuilt graph. Verification reads everything back (the tables in memory, every link in the graph, every checksum in the log and the saved graph) and changes nothing.'),
     h('div', { class: 'grid-2' }, state.collections.map(maintenanceCard))];
 }
 
@@ -912,12 +928,12 @@ function adminSnapshots() {
     const go = () => adminDo('snap', async () => { const r = await api(`/api/admin/snapshots/${x.name}/restore`, { body: { as: as.value.trim() } }); adm.restore = ''; return `Restored “${x.name}” as collection “${r.name}” in ${millis(r.took_ms)}: ${int(r.count)} documents.`; });
     if (as) as.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     return [h('tr', {}, h('td', { class: 'mono' }, x.name), h('td', {}, x.collection), h('td', { class: 'num mono' }, int(x.documents)), h('td', { class: 'num mono' }, bytes(x.bytes)), h('td', { class: 'nowrap', title: ago(x.created) }, stamp(x.created)),
-      h('td', { class: 'num nowrap' }, h('button', { type: 'button', onclick: () => { adm.restore = open ? '' : x.name; render(); const el = $('#r-as'); if (el) el.select(); } }, open ? 'Cancel' : 'Restore…'), ' ',
+      h('td', { class: 'num nowrap' }, isReplica() ? null : h('button', { type: 'button', onclick: () => { adm.restore = open ? '' : x.name; render(); const el = $('#r-as'); if (el) el.select(); } }, open ? 'Cancel' : 'Restore…'), ' ',
         confirmButton('Delete', 'Click again to delete', () => adminDo('snap', async () => { await api(`/api/admin/snapshots/${x.name}`, { method: 'DELETE' }); return `Snapshot “${x.name}” deleted.`; })))),
       open && h('tr', { class: 'sub' }, h('td', { colspan: 6 }, h('div', { class: 'inline-form' }, h('div', { class: 'f grow' }, h('label', { for: 'r-as' }, 'Restore into a new collection named'), as), h('button', { class: 'primary', type: 'button', disabled: adm.busy === 'snap', onclick: go }, 'Restore'),
         h('span', { class: 'muted small' }, 'Nothing existing is overwritten.'))))];
   };
-  return [h('p', { class: 'lead', style: 'margin:0' }, 'A snapshot is a full copy of one collection at one moment: its settings, its log and its graph. Searches keep being answered while it is taken. Restoring checks every file against the snapshot’s checksums and always makes a new collection.'),
+  return [h('p', { class: 'lead', style: 'margin:0' }, 'A snapshot is a full copy of one collection at one moment: its settings, its log and its graph. Searches keep being answered while it is taken. Restoring checks every file against the snapshot’s checksums and always makes a new collection.', isReplica() && ' This server is a read replica, so a snapshot taken here cannot be restored here.'),
     h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Take a snapshot')),
       h('div', { class: 'card-body' }, state.collections.length ? h('div', { class: 'inline-form' }, h('div', { class: 'f' }, h('label', { for: 's-col' }, 'Collection'), col), h('div', { class: 'f grow' }, h('label', { for: 's-name' }, 'Snapshot name'), name),
         h('button', { class: 'primary', type: 'button', disabled: adm.busy === 'snap', onclick: take }, adm.busy === 'snap' ? [h('span', { class: 'spin' }), ' Working…'] : 'Take snapshot')) : h('p', { class: 'muted' }, 'There are no collections to copy yet.'),
@@ -1042,6 +1058,7 @@ async function boot() {
     state.meta = await api('/api/meta');
     $('#version').textContent = `v${state.meta.version}`;
     $('#demo-pill').hidden = !state.meta.demo;
+    $('#replica-pill').hidden = !isReplica();
     await loadCollections();
     await loadFacetsAndMap(true);
     state.refused = '';
