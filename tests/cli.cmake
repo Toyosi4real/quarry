@@ -28,6 +28,14 @@ expect(2 "--replica-of cannot be used with --memory" serve --replica-of 127.0.0.
 expect(2 "--replica-of cannot be used with --demo" serve --replica-of 127.0.0.1:1 --demo)
 unset(ENV{QUARRY_PRIMARY_KEY})
 expect(2 "needs a read-write key of the primary, on a single line, in QUARRY_PRIMARY_KEY" serve --replica-of 127.0.0.1:1)
+expect(2 "--tls-cert and --tls-key go together: --tls-key is missing" serve --tls-cert a.crt)
+expect(2 "--tls-cert and --tls-key go together: --tls-cert is missing" serve --tls-key a.key)
+expect(2 "--primary-ca goes with --replica-of https://" serve --replica-of 127.0.0.1:1 --primary-ca a.crt)
+if(TLS)
+  expect(1 "cannot read the certificate no-such.crt: No such file" serve --port 0 --memory --tls-cert no-such.crt --tls-key no-such.key)
+else()
+  expect(1 "--tls-cert needs a quarry built with TLS" serve --port 0 --memory --tls-cert no-such.crt --tls-key no-such.key)
+endif()
 # Following would replace what is in the folder.
 file(MAKE_DIRECTORY "${DIR}/cli-own-data/mine")
 file(WRITE "${DIR}/cli-own-data/mine/docs.log" "")
@@ -39,7 +47,7 @@ file(REMOVE_RECURSE "${DIR}/cli-own-data")
 expect(2 "--k must be a whole number from 1 to 100" bench --k 0)
 # An argument that is empty, as from a variable that is not set. A list would
 # drop it, so these are spelt out.
-foreach(flag --key --data --host --embed-host --replica-of)
+foreach(flag --key --data --host --embed-host --replica-of --primary-ca --tls-cert --tls-key)
   execute_process(COMMAND "${QUARRY}" serve ${flag} "" RESULT_VARIABLE got ERROR_VARIABLE err OUTPUT_QUIET TIMEOUT 20)
   if(NOT "${got}" STREQUAL "2" OR NOT "${err}" MATCHES "${flag} must not be empty")
     message("FAILED quarry serve ${flag} \"\": status ${got}\n${err}")

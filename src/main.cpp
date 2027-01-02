@@ -7,6 +7,7 @@
 
 #include "demo.hpp"
 #include "server.hpp"
+#include "tls.hpp"
 
 #ifndef QUARRY_VERSION
 #define QUARRY_VERSION "0.0.0"
@@ -36,6 +37,10 @@ const char* kHelp =
     "                   on the API (more keys can be made on the Admin page).\n"
     "                   QUARRY_KEY in the environment does the same without\n"
     "                   showing the key in the list of running programs\n"
+    "  --tls-cert <file>, --tls-key <file>\n"
+    "                   serve HTTPS, and only that, with this certificate and private\n"
+    "                   key (PEM files; any intermediate certificates follow the\n"
+    "                   server's own in the first)\n"
     "  --audit-size <n> most megabytes the audit log may take on disk (default 20)\n"
     "  --audit-files <n> files it is split into; the oldest is deleted to make\n"
     "                   room for new entries (default 5)\n"
@@ -43,11 +48,16 @@ const char* kHelp =
     "                   let collections call an embedding model there (http); may be\n"
     "                   repeated. Without it only this machine may be called. The key\n"
     "                   in QUARRY_EMBED_KEY is sent to the hosts named here only\n"
-    "  --replica-of <host:port>\n"
+    "  --replica-of <address>\n"
     "                   follow the server there (its primary): hold a copy of all its\n"
     "                   collections, keep up with it, answer searches and take no\n"
     "                   writes. Needs a read-write key of the primary in\n"
-    "                   QUARRY_PRIMARY_KEY and a data directory of its own\n"
+    "                   QUARRY_PRIMARY_KEY and a data directory of its own. The\n"
+    "                   address is host:port, or https://host:port for a primary\n"
+    "                   with --tls-cert\n"
+    "  --primary-ca <file>\n"
+    "                   trust this certificate (PEM) for the primary, in place of\n"
+    "                   the authorities this machine trusts\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -93,6 +103,7 @@ int serve(Args& a) {
   AuditLimits audit;
   EmbedPolicy embeds;
   std::optional<PrimaryAddress> primary;
+  std::string primaryAuthority, certificate, certificateKey;
   while (a.more()) {
     std::string f = a.next();
     if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
@@ -121,6 +132,9 @@ int serve(Args& a) {
       try { primary = PrimaryAddress::parse(where); }
       catch (const std::invalid_argument& e) { std::fprintf(stderr, "quarry: --replica-of %s\n", e.what()); return 2; }
     }
+    else if (f == "--primary-ca") primaryAuthority = a.filled(f);
+    else if (f == "--tls-cert") certificate = a.filled(f);
+    else if (f == "--tls-key") certificateKey = a.filled(f);
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
@@ -138,7 +152,29 @@ int serve(Args& a) {
     if (embeds.places.empty()) std::fprintf(stderr, "quarry: QUARRY_EMBED_KEY is set but not used: name the endpoint it is for with --embed-host\n");
   }
 
+  if (certificate.empty() != certificateKey.empty()) {
+    std::fprintf(stderr, "quarry: --tls-cert and --tls-key go together: %s is missing\n", certificate.empty() ? "--tls-cert" : "--tls-key");
+    return 2;
+  }
+  if (!primaryAuthority.empty() && !(primary && primary->encrypted)) {
+    std::fprintf(stderr, "quarry: --primary-ca goes with --replica-of https://<host:port>\n");
+    return 2;
+  }
+  // Before anything is opened, so that a wrong path is not found out after
+  // minutes of loading, and never means a server without encryption.
+  std::unique_ptr<httplib::Server> server;
+  try {
+    server = certificate.empty() ? std::make_unique<httplib::Server>() : tlsServer(certificate, certificateKey);
+    if (primary && primary->encrypted) requireTls("--replica-of https://");
+    if (!primaryAuthority.empty()) checkAuthorities("--primary-ca", primaryAuthority);
+  } catch (const TlsError& e) {
+    std::fprintf(stderr, "quarry: %s\n", e.what());
+    return 1;
+  }
+  httplib::Server& svr = *server;
+
   if (primary) {
+    primary->authority = primaryAuthority;
     if (memory) { std::fprintf(stderr, "quarry: a replica keeps its copy on disk, so --replica-of cannot be used with --memory\n"); return 2; }
     if (demoMode) { std::fprintf(stderr, "quarry: a replica holds only what its primary holds, so --replica-of cannot be used with --demo\n"); return 2; }
     const char* theirs = std::getenv("QUARRY_PRIMARY_KEY");
@@ -194,7 +230,6 @@ int serve(Args& a) {
   std::unique_ptr<Replica> replica;
   if (primary) replica = std::make_unique<Replica>(*db, *primary);
   opt.replica = replica.get();
-  httplib::Server svr;
   buildServer(svr, *db, opt);
 
   int bound = port == 0 ? svr.bind_to_any_port(host) : (svr.bind_to_port(host, port) ? port : -1);
@@ -253,7 +288,7 @@ int serve(Args& a) {
 
   // An IPv6 address goes in brackets in a link.
   const std::string linked = host.find(':') != std::string::npos ? "[" + host + "]" : host;
-  std::printf("quarry %s listening on http://%s:%d  (%s)\n", QUARRY_VERSION, linked.c_str(), bound,
+  std::printf("quarry %s listening on %s://%s:%d  (%s)\n", QUARRY_VERSION, certificate.empty() ? "http" : "https", linked.c_str(), bound,
               memory ? "in memory" : ("data in " + data).c_str());
   if (!key.empty()) std::printf("the API requires the key given %s\n", keyFromFlag ? "with --key" : "in QUARRY_KEY");
   if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");

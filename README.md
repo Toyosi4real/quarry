@@ -22,6 +22,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. Should a record in the middle of the log be damaged, the log ends there, and everything after it is copied to `docs.log.damaged` rather than lost. The graph is saved when the server stops, and as it runs whenever a tenth of the collection has changed, so a restart does not rebuild it, not even after a crash.
 - **Deletes and compaction**: deleted documents stop appearing immediately, in results and in keyword statistics; compaction reclaims the space and leaves keyword scores and exact scans unchanged to the last digit.
 - **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
+- **HTTPS**: give the server a certificate and its key and it speaks HTTPS and nothing else, with no proxy in front. See [HTTPS](#https).
 - **Integrity checks**: one call reads a collection back (every link in the graph, every checksum in the log, the saved graph) and says what, if anything, is wrong.
 - **Snapshots**: a full copy of a collection taken while it keeps answering searches, restored later under a new name.
 - **Read replicas**: a second server can follow the first, keep a copy of all its collections and answer searches from it, a fraction of a second behind. See [Read replicas](#read-replicas).
@@ -34,7 +35,7 @@ Every product that puts a language model on top of private data needs retrieval:
 
 ## Quick start
 
-Needs CMake 3.16+ and a C++20 compiler (tested with Apple clang 21). No other dependencies to install.
+Needs CMake 3.16+ and a C++20 compiler (tested with Apple clang 21). No other dependencies to install, except for [HTTPS](#https), which needs OpenSSL 3 when building.
 
 ```bash
 cmake -S . -B build
@@ -48,7 +49,9 @@ Open http://127.0.0.1:7700. `--demo` loads a generated catalogue of 12,000 produ
 quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
              [--memory] [--key <secret>] [--demo] [--demo-size <n>]
              [--audit-size <megabytes>] [--audit-files <n>]
-             [--embed-host <host:port>] [--replica-of <host:port>]
+             [--embed-host <host:port>]
+             [--tls-cert <file> --tls-key <file>]
+             [--replica-of <address> [--primary-ca <file>]]
 quarry bench [--n 50000] [--dim 128] [--k 10] [--quantisation int8]
 ```
 
@@ -207,6 +210,21 @@ Vectors are most of the memory a collection takes. With `"quantisation": "int8"`
 
 It is set when the collection is created, like the other settings. The full vectors need a file to be in, so a server started with `--memory` refuses it.
 
+## HTTPS
+
+```bash
+quarry serve --host 0.0.0.0 --tls-cert fullchain.pem --tls-key privkey.pem --key <secret>
+```
+
+The console and the API are then at `https://`, and keys and documents travel encrypted. Both files are PEM. Intermediate certificates go in the first one after the server's own, as certificate authorities deliver it.
+
+- **Plain HTTP is refused**: a client that speaks it has its connection closed without an answer, and nothing it asked for is done. But what it sent, its key included, has crossed the network unencrypted by then, so give clients `https://` addresses.
+- **Files that cannot be used stop the start**, with a message that names the file: one that is missing or is not PEM, a key that belongs to another certificate, a key with a passphrase. The server never falls back to plain HTTP.
+- The files are read once, at the start. After renewing a certificate, restart the server.
+- TLS 1.2 and 1.3 are spoken. Client certificates are not asked for; who may do what is decided by [keys](#keys-and-roles).
+
+The cryptography is all [OpenSSL](https://www.openssl.org)'s, which is not part of this repository. CMake uses version 3 if it finds it (`apt-get install libssl-dev`, or `brew install openssl@3`) and says `HTTPS: ON` or `OFF`. `-DQUARRY_TLS=ON` stops when it is missing and `-DQUARRY_TLS=OFF` builds without it. A binary built with it needs the OpenSSL libraries where it runs; one built without refuses `--tls-cert`.
+
 ## Read replicas
 
 A replica is a second Quarry server that holds a copy of every collection of a first one, its primary, and keeps up with it. It answers searches and takes no writes, so reads can be spread over machines, and there is a copy when the primary is down.
@@ -226,7 +244,7 @@ QUARRY_PRIMARY_KEY=<key> quarry serve --replica-of 10.0.0.5:7700 --data ./replic
 - **After a stop** the replica carries on from the end of its own log. With each request it says how long that is and gives a CRC-32 checksum of all of it, and the primary answers only if its own log begins the same way. If it does not, the replica copies that collection from the start. That happens when the primary has compacted it, or has come back from a crash without the end of its log. Until the copy is complete the old one goes on answering, which for that time takes memory and disk for both.
 - **Same results**: keyword searches, exact scans and filters give what the primary gives. The graph is built here from the same documents in the same order. One that the primary loaded from a saved file and then added to may have other links, so an approximate search may now and then differ in a hit, as it may after a restart.
 
-**Keys.** The replica sends the key in `QUARRY_PRIMARY_KEY` with every request, as `Authorization: Bearer`, and the primary checks it as it does any other. It must be a read-write key, as a log holds deleted documents until it is compacted, and a read-only key may not see those. A primary without any key gives its logs to nobody. The key and the documents travel unencrypted, and nothing proves to the replica that it is talking to the right server, so keep the two on a private network or put a tunnel between them. Keys are not copied: the replica has its own, and is open until it is given one.
+**Keys.** The replica sends the key in `QUARRY_PRIMARY_KEY` with every request, as `Authorization: Bearer`, and the primary checks it as it does any other. It must be a read-write key, as a log holds deleted documents until it is compacted, and a read-only key may not see those. A primary without any key gives its logs to nobody. Give the primary a certificate (see [HTTPS](#https)) and follow it as `--replica-of https://10.0.0.5:7700`: everything is then encrypted, and the replica checks that the certificate is for that address and from an authority this machine trusts before it sends its key. For a certificate you signed yourself, name it with `--primary-ca <file>`. Over plain HTTP the key and the documents can be read on the way, and nothing proves to the replica that it is talking to the right server, so use that on a private network only. Keys are not copied: the replica has its own, and is open until it is given one.
 
 **Data directory.** A replica deletes and replaces collections to match its primary, so it refuses to start on a directory that holds collections of its own. To turn a replica into an ordinary server, for example because the primary is lost, stop it and start it on the same directory without `--replica-of`. It then has every write it had copied, takes new ones, and cannot be made to follow again with that directory. Nothing does this by itself: there is no automatic failover.
 
@@ -333,6 +351,7 @@ src/
   collection.hpp  ties the above together: query planning, fusion, explanations, compaction, integrity checks
   db.hpp          collections on disk
   admin.hpp       API keys, audit trail, snapshots, request timings, slow query log
+  tls.hpp         certificates and keys, handed to OpenSSL
   replica.hpp     following another server and copying its logs
   server.hpp      HTTP API, access control and the embedded console
   main.cpp        command line
@@ -358,7 +377,7 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=add
 cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, a stand-in embedding model that finds documents sharing no word with the query and fails in every way the client handles, facets, the collection map, and the HTTP API's status codes. For replicas: separate servers on ports and data directories of their own, where every kind of write arrives and is refused when sent to the replica, searches give the same scores, a replica that was killed catches up, one left behind by a compaction copies everything while it goes on answering, and a primary killed while writing, or back without the end of its log, ends up with a replica that agrees with it. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, a stand-in embedding model that finds documents sharing no word with the query and fails in every way the client handles, facets, the collection map, and the HTTP API's status codes. For replicas: separate servers on ports and data directories of their own, where every kind of write arrives and is refused when sent to the replica, searches give the same scores, a replica that was killed catches up, one left behind by a compaction copies everything while it goes on answering, and a primary killed while writing, or back without the end of its log, ends up with a replica that agrees with it. For HTTPS, with certificates made during the run: the console and the API answer, plain HTTP gets nothing and changes nothing, every kind of unusable file stops the start, and a replica sends nothing to a primary whose certificate it cannot check. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
 
 ## Limits
 
@@ -366,7 +385,7 @@ They cover distance functions, graph accuracy against brute force, BM25 ranking,
 - **Calling a model has not been tried with a real provider**, only with a stand-in, and works over plain `http://` only.
 - Each server holds everything in memory. No sharding. [Replicas](#read-replicas) spread reads, not writes, run a little behind, and do not take over by themselves when the primary fails.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
-- Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
+- Without `--tls-cert` keys are sent in clear text; use [HTTPS](#https) for anything beyond a private network. Calls to an embedding model are plain HTTP either way. Until the first key is made, anyone who can reach the server can make it.
 - 8-bit quantisation shrinks the vectors only. The graph, texts and metadata stay in memory as they are, and adding a document still writes its full vector to the log.
 
 ## Licence

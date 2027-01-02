@@ -12,7 +12,9 @@
 #include <vector>
 
 #include <csignal>
+#include <netinet/in.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 
 #include "demo.hpp"
@@ -1423,7 +1425,7 @@ struct Program {
     }
     ::close(out[1]);
     std::string said;
-    const std::string before = "listening on http://127.0.0.1:";
+    const std::string before = "://127.0.0.1:";
     char buf[512];
     while (said.find("(data in") == std::string::npos) {
       const ssize_t n = ::read(out[0], buf, sizeof buf);
@@ -4075,8 +4077,9 @@ void testReplicaAccess() {
     }
   }
 
-  CHECK(PrimaryAddress::parse("http://Example.com:80/").url() == "http://example.com:80" && PrimaryAddress::parse("[::1]:7700").url() == "http://[::1]:7700");
-  for (const char* bad : {"", "host", "https://host:1", "host:0", "host:port", "[::1]", "::1", "host:1/path", "user@host:1"}) CHECK_THROWS(PrimaryAddress::parse(bad));
+  CHECK(PrimaryAddress::parse("http://Example.com:80/").url() == "http://example.com:80" && PrimaryAddress::parse("[::1]:7700").url() == "http://[::1]:7700" &&
+        PrimaryAddress::parse("https://example.com:443").url() == "https://example.com:443");
+  for (const char* bad : {"", "host", "ftp://host:1", "https://host", "host:0", "host:port", "[::1]", "::1", "host:1/path", "user@host:1"}) CHECK_THROWS(PrimaryAddress::parse(bad));
 
   // A directory with collections of its own is never taken over.
   const PrimaryAddress at = PrimaryAddress::parse("127.0.0.1:1");
@@ -4151,6 +4154,212 @@ void testLogParts() {
   }
   fs::remove_all(dir);
 }
+
+// Runs the server with these arguments until it ends, which it must do by
+// itself, and returns its exit status and everything it said.
+std::pair<int, std::string> refusedStart(const std::vector<std::string>& args) {
+  std::string command = "'" QUARRY_BINARY "' serve --port 0 --memory";
+  for (const std::string& a : args) command += " '" + a + "'";
+  FILE* out = ::popen((command + " 2>&1 < /dev/null").c_str(), "r");
+  if (!out) return {-1, ""};
+  std::string said;
+  char buf[512];
+  while (const size_t n = std::fread(buf, 1, sizeof buf, out)) said.append(buf, n);
+  const int status = ::pclose(out);
+  return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, said};
+}
+
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+// A certificate for this machine and its private key, made afresh for each run
+// of the tests and deleted with the folder they are in.
+struct Certificate {
+  std::string file, key, lockedKey;
+  Certificate(const std::string& dir, const std::string& name) : file(dir + "/" + name + ".crt"), key(dir + "/" + name + ".key"), lockedKey(dir + "/" + name + "-locked.key") {
+    fs::create_directories(dir);
+    const std::unique_ptr<EVP_PKEY, void (*)(EVP_PKEY*)> pair(EVP_EC_gen("P-256"), EVP_PKEY_free);
+    const std::unique_ptr<X509, void (*)(X509*)> cert(X509_new(), X509_free);
+    const std::unique_ptr<X509_NAME, void (*)(X509_NAME*)> who(X509_NAME_new(), X509_NAME_free);
+    X509_NAME_add_entry_by_txt(who.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(name.c_str()), -1, -1, 0);
+    X509_set_version(cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+    X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(cert.get()), 86400);
+    X509_set_subject_name(cert.get(), who.get());
+    X509_set_issuer_name(cert.get(), who.get());
+    X509_set_pubkey(cert.get(), pair.get());
+    for (const auto& [kind, value] : {std::pair<int, const char*>{NID_subject_alt_name, "IP:127.0.0.1"}, {NID_basic_constraints, "critical,CA:TRUE"}}) {
+      const std::unique_ptr<X509_EXTENSION, void (*)(X509_EXTENSION*)> ext(X509V3_EXT_conf_nid(nullptr, nullptr, kind, value), X509_EXTENSION_free);
+      X509_add_ext(cert.get(), ext.get(), -1);
+    }
+    bool ok = X509_sign(cert.get(), pair.get(), EVP_sha256()) > 0;
+    auto write = [&ok](const std::string& path, const std::function<int(BIO*)>& put) {
+      const std::unique_ptr<BIO, int (*)(BIO*)> out(BIO_new_file(path.c_str(), "w"), BIO_free);
+      ok = ok && out && put(out.get()) == 1;
+    };
+    write(file, [&](BIO* b) { return PEM_write_bio_X509(b, cert.get()); });
+    write(key, [&](BIO* b) { return PEM_write_bio_PrivateKey(b, pair.get(), nullptr, nullptr, 0, nullptr, nullptr); });
+    write(lockedKey, [&](BIO* b) { return PEM_write_bio_PrivateKey(b, pair.get(), EVP_aes_256_cbc(), reinterpret_cast<const unsigned char*>("pass"), 4, nullptr, nullptr); });
+    if (!ok) throw std::runtime_error("cannot make a certificate for the tests");
+  }
+};
+
+// Sends bytes as they are to a local port, and returns what comes back until
+// the other side closes the connection, or nothing if it does not within ten seconds.
+std::optional<std::string> sendPlain(int port, const std::string& bytes) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in at{};
+  at.sin_family = AF_INET;
+  at.sin_port = htons(uint16_t(port));
+  at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  const timeval limit{10, 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+  std::optional<std::string> got;
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&at), sizeof at) == 0 && ::send(fd, bytes.data(), bytes.size(), 0) == ssize_t(bytes.size())) {
+    std::string said;
+    char buf[512];
+    ssize_t n;
+    while ((n = ::recv(fd, buf, sizeof buf, 0)) > 0) said.append(buf, size_t(n));
+    if (n == 0 || errno == ECONNRESET) got = said;
+  }
+  ::close(fd);
+  return got;
+}
+
+void testHttps() {
+  const std::string dir = tempDir("https"), files = tempDir("certificates");
+  const Certificate mine(files, "mine"), other(files, "other");
+  Program server(dir, {"--tls-cert", mine.file, "--tls-key", mine.key, "--key", "k"});
+  CHECK(server.port > 0);
+  const std::string url = "https://127.0.0.1:" + std::to_string(server.port);
+  httplib::Client cli(url);
+  cli.set_ca_cert_path(mine.file);
+  cli.set_bearer_token_auth("k");
+
+  // The console and the API, with the certificate checked as a browser does.
+  for (const auto& [path, holds] : {std::pair<std::string, std::string>{"/", "<title>Quarry</title>"}, {"/app.js", "use strict"}, {"/style.css", ".pill"}}) {
+    const auto r = cli.Get(path);
+    CHECK(r && r->status == 200 && r->body.find(holds) != std::string::npos);
+  }
+  auto post = [&](const std::string& path, const json& b) { const auto r = cli.Post(path, b.dump(), "application/json"); return r ? r->status : 0; };
+  CHECK(post("/api/collections", {{"name", "c"}, {"dim", 64}}) == 201 && post("/api/collections/c/docs", {{"docs", products(0, 1000)}}) == 200);
+  const auto found = cli.Post("/api/collections/c/search", json{{"text", "keyboard"}}.dump(), "application/json");
+  CHECK(found && found->status == 200 && json::parse(found->body)["hits"].size() == 10);
+  const auto all = cli.Get("/api/collections/c/docs?limit=1000&vector=true");   // more than fits in one record
+  CHECK(all && json::parse(all->body)["docs"].size() == 1000);
+  {
+    httplib::Client keyless(url);
+    keyless.set_ca_cert_path(mine.file);
+    const auto r = keyless.Get("/api/collections");
+    CHECK(r && r->status == 401);
+  }
+
+  // A client that trusts another certificate turns back.
+  httplib::Client wary(url);
+  wary.set_ca_cert_path(other.file);
+  const auto turned = wary.Get("/api/meta");
+  CHECK(!turned && turned.error() == httplib::Error::SSLServerVerification);
+
+  // Plain HTTP gets no answer: the connection is closed at once, nothing that
+  // was asked for is done, and everyone else is served as before.
+  auto requests = [&] { const auto r = cli.Get("/api/admin/status"); return r ? json::parse(r->body)["requests"]["total"].get<int>() : -1; };
+  const int before = requests();
+  for (int i = 0; i < 20; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto said = sendPlain(server.port, "DELETE /api/collections/c HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer k\r\n\r\n");
+    CHECK(said && said->find("HTTP/") == std::string::npos && said->find("quarry") == std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4));
+  }
+  httplib::Client plain("127.0.0.1", server.port);
+  CHECK(!plain.Get("/api/meta"));
+  CHECK(requests() == before + 1 && cli.Get("/api/collections/c")->status == 200);
+  // Nor does an old version of the protocol.
+  {
+    httplib::Client old(url);
+    old.set_ca_cert_path(mine.file);
+    SSL_CTX* ctx = static_cast<SSL_CTX*>(old.tls_context());
+    SSL_CTX_set_cipher_list(ctx, "DEFAULT:@SECLEVEL=0");   // or OpenSSL would not even let the client ask
+    SSL_CTX_set_min_proto_version(ctx, TLS1_1_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_1_VERSION);
+    CHECK(!old.Get("/api/meta"));
+  }
+  const int ended = server.stop(SIGTERM);
+  CHECK(WIFEXITED(ended) && WEXITSTATUS(ended) == 0);
+  fs::remove_all(dir);
+  fs::remove_all(files);
+}
+
+// Whatever is wrong with the files, the server does not start, least of all
+// without encryption, and says which one it is.
+void testBadCertificates() {
+  const std::string files = tempDir("certificates");
+  const Certificate mine(files, "mine"), other(files, "other");
+  const std::string junk = files + "/junk.pem";
+  { std::ofstream f(junk); f << "not a certificate\n"; }
+  auto says = [](const std::string& certificate, const std::string& key, const std::string& reason) {
+    const auto [status, said] = refusedStart({"--tls-cert", certificate, "--tls-key", key});
+    const bool right = status == 1 && said.find(reason) != std::string::npos && said.find("listening") == std::string::npos;
+    if (!right) std::printf("    status %d: %s\n", status, said.c_str());
+    return right;
+  };
+  CHECK(says(files + "/none.crt", mine.key, "cannot read the certificate " + files + "/none.crt: No such file"));
+  CHECK(says(mine.file, files + "/none.key", "cannot read the private key " + files + "/none.key: No such file"));
+  CHECK(says(files, mine.key, "cannot read the certificate " + files));
+  CHECK(says(junk, mine.key, "the certificate " + junk + " cannot be used"));
+  CHECK(says(mine.file, junk, "the private key " + junk + " cannot be used"));
+  CHECK(says(mine.key, mine.file, "the certificate " + mine.key + " cannot be used"));
+  CHECK(says(mine.file, other.key, "the private key " + other.key + " does not belong to the certificate"));
+  CHECK(says(mine.file, mine.lockedKey, "is protected by a passphrase"));
+  const auto [status, said] = refusedStart({"--replica-of", "https://127.0.0.1:1", "--primary-ca", junk});
+  CHECK(status == 1 && said.find("the certificate " + junk + " cannot be used") != std::string::npos);
+  fs::remove_all(files);
+}
+
+// A replica follows over HTTPS, and sends its key to nobody it cannot identify.
+void testReplicaOverTls() {
+  const std::string dir = tempDir("primary"), copy = tempDir("replica"), files = tempDir("certificates");
+  const Certificate mine(files, "mine"), other(files, "other");
+  Program primary(dir, {"--tls-cert", mine.file, "--tls-key", mine.key, "--key", "primary-key"});
+  const std::string url = "https://127.0.0.1:" + std::to_string(primary.port);
+  httplib::Client cli(url);
+  cli.set_ca_cert_path(mine.file);
+  cli.set_bearer_token_auth("primary-key");
+  CHECK(cli.Post("/api/collections", json{{"name", "c"}, {"dim", 16}}.dump(), "application/json")->status == 201);
+  CHECK(cli.Post("/api/collections/c/docs", json{{"docs", sampleDocs()}}.dump(), "application/json")->status == 200);
+  {
+    Program replica(copy, {"--replica-of", url, "--primary-ca", mine.file}, 0, kReplicaEnv);
+    Api r(replica.port, "");
+    CHECK(eventually([&] { return r.get("/api/collections/c")["count"] == 5; }));
+    CHECK(r.get("/api/replication")["primary"] == url);
+  }
+  auto refusal = [&](const std::string& address, const std::string& authority) {
+    Database db(tempDir("wary"));
+    PrimaryAddress at = PrimaryAddress::parse(address);
+    at.key = "primary-key";
+    at.authority = authority;
+    Replica replica(db, at);
+    replica.start();
+    std::string error;
+    eventually([&] { const json s = replica.status(); if (s["error"].is_string()) error = s["error"]; return !error.empty(); });
+    replica.stop();
+    CHECK(db.list().empty());
+    fs::remove_all(db.dir());
+    return error;
+  };
+  CHECK(refusal(url, other.file).find("not one this machine trusts") != std::string::npos);
+  CHECK(refusal(url, "").find("not one this machine trusts") != std::string::npos);
+  CHECK(refusal("https://localhost:" + std::to_string(primary.port), mine.file).find("not for localhost") != std::string::npos);
+  CHECK(refusal("http://127.0.0.1:" + std::to_string(primary.port), "").find("did not answer") != std::string::npos);
+  primary.stop(SIGTERM);
+  for (const std::string& d : {dir, copy, files}) fs::remove_all(d);
+}
+#else
+void testWithoutTls() {
+  for (const std::vector<std::string>& args : {std::vector<std::string>{"--tls-cert", "a", "--tls-key", "b"}, {"--replica-of", "https://127.0.0.1:1"}}) {
+    const auto [status, said] = refusedStart(args);
+    CHECK(status == 1 && said.find(args[0]) != std::string::npos && said.find("needs a quarry built with TLS") != std::string::npos && said.find("listening") == std::string::npos);
+  }
+}
+#endif
 
 int main(int argc, char** argv) {
   // Some tests kill a server that a client here is talking to, whose next write
@@ -4251,6 +4460,13 @@ int main(int argc, char** argv) {
     {"replica: agrees with a primary that was killed or lost data", testReplicaAfterPrimaryCrash},
     {"replica: who may follow, and into which directory", testReplicaAccess},
     {"replica: a log read in parts is the same log", testLogParts},
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    {"HTTPS: the console and the API, and nothing for plain HTTP", testHttps},
+    {"HTTPS: files that cannot be used stop the start", testBadCertificates},
+    {"HTTPS: a replica follows only a primary it can identify", testReplicaOverTls},
+#else
+    {"HTTPS: a build without TLS says so instead of starting without encryption", testWithoutTls},
+#endif
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

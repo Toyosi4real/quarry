@@ -18,6 +18,28 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# HTTPS needs OpenSSL 3, the one thing that is not in this folder. AUTO uses it
+# where it is installed, ON stops when it is not, OFF builds without.
+set(QUARRY_TLS AUTO CACHE STRING "Serve HTTPS, by OpenSSL 3: AUTO, ON or OFF")
+set_property(CACHE QUARRY_TLS PROPERTY STRINGS AUTO ON OFF)
+set(QUARRY_HAS_TLS OFF)
+if(QUARRY_TLS)
+  if(APPLE AND NOT OPENSSL_ROOT_DIR AND NOT DEFINED ENV{OPENSSL_ROOT_DIR})
+    # Homebrew keeps it out of the folders that are searched.
+    find_program(QUARRY_BREW brew)
+    if(QUARRY_BREW)
+      execute_process(COMMAND ${QUARRY_BREW} --prefix openssl@3 OUTPUT_VARIABLE OPENSSL_ROOT_DIR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+  endif()
+  find_package(OpenSSL 3.0)
+  if(OPENSSL_FOUND)
+    set(QUARRY_HAS_TLS ON)
+  elseif(NOT QUARRY_TLS STREQUAL "AUTO")
+    message(FATAL_ERROR "QUARRY_TLS is ${QUARRY_TLS}, but OpenSSL 3 was not found. Install it (libssl-dev, or brew install openssl@3), say where it is with -DOPENSSL_ROOT_DIR=<folder>, or build without it with -DQUARRY_TLS=OFF.")
+  endif()
+endif()
+message(STATUS "HTTPS: ${QUARRY_HAS_TLS}")
+
 # The console (ui/) is compiled into the binary so there is one file to ship.
 set(UI_FILES ${CMAKE_SOURCE_DIR}/ui/index.html ${CMAKE_SOURCE_DIR}/ui/app.js ${CMAKE_SOURCE_DIR}/ui/style.css)
 set(UI_CPP ${CMAKE_BINARY_DIR}/ui_assets.cpp)
@@ -35,6 +57,13 @@ target_compile_definitions(quarry_core PUBLIC QUARRY_VERSION="${PROJECT_VERSION}
 # form bodies at 8 KB by default, which would reject any real batch.
 target_compile_definitions(quarry_core PUBLIC CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=67108864)
 target_link_libraries(quarry_core PUBLIC Threads::Threads)
+if(QUARRY_HAS_TLS)
+  target_compile_definitions(quarry_core PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
+  target_link_libraries(quarry_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+  if(APPLE)   # the authorities a client trusts are in the keychain
+    target_link_libraries(quarry_core PUBLIC "-framework CoreFoundation" "-framework Security")
+  endif()
+endif()
 if(NOT MSVC)
   target_compile_options(quarry_core PUBLIC -Wall -Wextra)
 endif()
@@ -49,4 +78,4 @@ target_link_libraries(quarry_tests PRIVATE quarry_core)
 add_dependencies(quarry_tests quarry)
 target_compile_definitions(quarry_tests PRIVATE QUARRY_BINARY="$<TARGET_FILE:quarry>")
 add_test(NAME quarry_tests COMMAND quarry_tests)
-add_test(NAME command_line COMMAND ${CMAKE_COMMAND} -DQUARRY=$<TARGET_FILE:quarry> -DDIR=${CMAKE_BINARY_DIR} -P ${CMAKE_SOURCE_DIR}/tests/cli.cmake)
+add_test(NAME command_line COMMAND ${CMAKE_COMMAND} -DQUARRY=$<TARGET_FILE:quarry> -DDIR=${CMAKE_BINARY_DIR} -DTLS=${QUARRY_HAS_TLS} -P ${CMAKE_SOURCE_DIR}/tests/cli.cmake)

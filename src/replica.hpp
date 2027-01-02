@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "db.hpp"
+#include "tls.hpp"
 
 namespace quarry {
 
@@ -33,16 +34,19 @@ inline uint32_t settingsChecksum(const Config& cfg) {
 struct PrimaryAddress {
   Endpoint at;
   std::string key;
+  bool encrypted = false;
+  std::string authority;   // a file with the certificate to trust, or empty for those the system trusts
 
-  std::string url() const { return "http://" + at.place(); }
+  std::string url() const { return (encrypted ? "https://" : "http://") + at.place(); }
 
-  // Reads "host:port", with or without "http://" before it.
+  // Reads "host:port", or that with "http://" or "https://" before it.
   static PrimaryAddress parse(std::string s) {
     const std::string asked = s;
-    if (s.rfind("https://", 0) == 0) throw std::invalid_argument("must start with http://: this server cannot make encrypted calls");
-    if (s.rfind("http://", 0) == 0) s = s.substr(7);
-    if (!s.empty() && s.back() == '/') s.pop_back();
     PrimaryAddress p;
+    p.encrypted = s.rfind("https://", 0) == 0;
+    if (p.encrypted) s = s.substr(8);
+    else if (s.rfind("http://", 0) == 0) s = s.substr(7);
+    if (!s.empty() && s.back() == '/') s.pop_back();
     const size_t colon = s.rfind(':');
     if (colon == std::string::npos || s.find(']', colon) != std::string::npos || !Endpoint::parsePlace(s, p.at))
       throw std::invalid_argument("must be the address of the primary, such as 10.0.0.5:7700, got '" + asked + "'");
@@ -58,12 +62,17 @@ class Replica {
   // The database must be one that holds nothing but copies of the primary's
   // collections, which claim() sees to.
   Replica(Database& db, PrimaryAddress primary)
-      : db_(db), primary_(std::move(primary)), client_(primary_.at.host, primary_.at.port) {
+      : db_(db), primary_(std::move(primary)), client_(primary_.url()) {
     client_.set_keep_alive(true);
     client_.set_connection_timeout(3);
     client_.set_read_timeout(30);
     client_.set_write_timeout(10);
     client_.set_bearer_token_auth(primary_.key);
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    // The library checks the certificate, and that it is for this address,
+    // before anything is sent.
+    if (!primary_.authority.empty()) client_.set_ca_cert_path(primary_.authority);
+#endif
   }
   ~Replica() { stop(); }
   Replica(const Replica&) = delete;
@@ -255,6 +264,11 @@ class Replica {
 
   httplib::Response get(const std::string& path) {
     auto res = client_.Get(path);
+    if (!res && primary_.encrypted) {
+      if (res.error() == httplib::Error::SSLServerVerification) throw Away("the primary's certificate is not one this machine trusts, so nothing was sent to it; give the certificate to trust with --primary-ca");
+      if (res.error() == httplib::Error::SSLServerHostnameVerification) throw Away("the primary's certificate is not for " + primary_.at.host + ", so nothing was sent to it");
+      if (res.error() == httplib::Error::SSLConnection) throw Away("no encrypted connection could be made; does the primary have --tls-cert?");
+    }
     if (!res) throw Away(res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout
                            ? "the primary cannot be reached" : "the primary did not answer (" + httplib::to_string(res.error()) + ")");
     if (res->status == 200 || ((res->status == 404 || res->status == 409) && path.find("/log?") != std::string::npos)) return *res;

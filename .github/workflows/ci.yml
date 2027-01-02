@@ -11,24 +11,42 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install OpenSSL (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Install OpenSSL (macOS)
+        if: runner.os == 'macOS'
+        run: brew list openssl@3 || brew install openssl@3
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQUARRY_TLS=ON
       - name: Build
         run: cmake --build build -j 4
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Benchmark
         run: ./build/quarry bench --n 10000 --dim 64
+      # OpenSSL is optional, so the project must build and pass without it too.
+      - name: Build and test without TLS
+        run: |
+          cmake -S . -B build-plain -DCMAKE_BUILD_TYPE=Release -DQUARRY_TLS=OFF
+          cmake --build build-plain -j 4
+          ctest --test-dir build-plain --output-on-failure
   sanitize:
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: ["address,undefined", "thread"]
+        # The thread sanitizer does not see how OpenSSL, which is not built with
+        # it, guards its own data, and could report races that are not there.
+        include:
+          - { sanitizer: "address,undefined", tls: "ON" }
+          - { sanitizer: "thread", tls: "OFF" }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install OpenSSL
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=${{ matrix.sanitizer }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=${{ matrix.sanitizer }} -DQUARRY_TLS=${{ matrix.tls }}
       # The thread sanitizer cannot place its tables when addresses are more random than this.
       - name: Limit address randomisation
         run: sudo sysctl vm.mmap_rnd_bits=28
