@@ -131,11 +131,11 @@ class FileReader {
   }
   void swap(FileReader& other) { std::swap(fd_, other.fd_); }
 
-  void read(uint64_t offset, void* to, size_t n) const {
+  void read(uint64_t offset, void* to, size_t n, const char* what = "a vector back") const {
     for (size_t done = 0; done < n;) {
       const ssize_t got = ::pread(fd_, static_cast<char*>(to) + done, n - done, off_t(offset + done));
       if (got < 0 && errno == EINTR) continue;
-      if (got <= 0) throw std::runtime_error(std::string("cannot read a vector back from docs.log: ") + (got < 0 ? std::strerror(errno) : "the file is shorter than it was"));
+      if (got <= 0) throw std::runtime_error(std::string("cannot read ") + what + " from docs.log: " + (got < 0 ? std::strerror(errno) : "the file is shorter than it was"));
       done += size_t(got);
     }
   }
@@ -276,6 +276,8 @@ class Wal {
   }
 
   const std::string& path() const { return path_; }
+  // The file was moved along with its folder; the one that is open is still it.
+  void moved(const std::string& path) { path_ = path; }
   // Where open() copied the end of a damaged log, or empty.
   const std::string& setAside() const { return setAside_; }
 

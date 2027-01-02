@@ -3736,6 +3736,65 @@ void testEmbeddingPolicy() {
   CHECK(named.get("k")->stats().dump().find("secret") == std::string::npos);
 }
 
+json products(size_t from, size_t to) {
+  json docs = json::array();
+  for (size_t i = from; i < to; ++i) docs.push_back(demo::product(i));
+  return docs;
+}
+
+// Reading a log in parts, and what a follower does not accept.
+void testLogParts() {
+  const std::string dir = tempDir("parts");
+  {
+    Database db(dir);
+    auto a = db.create(Database::parseConfig({{"name", "a"}, {"dim", 16}}));
+    a->upsert(products(0, 200));
+    a->upsert(json::array({{{"id", "long"}, {"text", std::string(50000, 'x') + " end"}}}));
+    a->upsert(products(200, 300));
+    a->remove("sku-000003");
+    auto follow = [&](const char* name, size_t part) {
+      auto b = db.create(Database::parseConfig({{"name", name}, {"dim", 16}}));
+      Collection::Place at;
+      for (int parts = 0; parts < 10000; ++parts) {
+        const Collection::LogPart p = a->logAfter(at, part);
+        CHECK(p.follows);
+        if (p.records.empty()) break;
+        b->follow(p.records);
+        at = {at.bytes + p.records.size(), crc32(p.records.data(), p.records.size(), at.crc)};
+      }
+      CHECK(b->logEnd().bytes == at.bytes && b->logEnd().crc == at.crc && a->logEnd().crc == at.crc);
+      return b;
+    };
+    // However it is cut up, it is the same log, also where one record is
+    // longer than a part, and after more places than are remembered.
+    for (const auto& [name, part] : {std::pair<const char*, size_t>{"b", 1}, {"c", 4096}, {"d", 1u << 20}}) {
+      auto b = follow(name, part);
+      CHECK(slurp(dir + "/a/docs.log") == slurp(dir + "/" + name + "/docs.log") && b->list("", 1000, true) == a->list("", 1000, true));
+      CHECK(b->verify()["status"] == "ok" && !b->get("sku-000003"));
+    }
+    const Collection::Place end = a->logEnd();
+    a->compact();
+    CHECK(!a->logAfter(end, 4096).follows && a->logAfter({}, 4096).follows);
+
+    auto b = db.get("b");
+    const uint64_t had = b->logBytes();
+    const std::string records = a->logAfter({}, 4096).records;
+    std::string flipped = records;
+    flipped[100] = char(flipped[100] ^ 1);
+    Writer other;   // a whole record of a collection with other settings
+    other.u8(1); other.str("x"); other.str(""); other.str("{}"); other.u32(0);
+    Writer framed;
+    framed.u32(uint32_t(other.buf.size())); framed.u32(crc32(other.buf.data(), other.buf.size())); framed.buf += other.buf;
+    for (const std::string& bad : {flipped, records.substr(0, records.size() - 1), records + "1234", std::string(16, '\0'), framed.buf}) CHECK_THROWS(b->follow(bad));
+    CHECK(b->logBytes() == had && b->verify()["status"] == "ok");
+    Collection mem(Database::parseConfig({{"name", "m"}, {"dim", 16}}), "");
+    CHECK_THROWS(mem.logAfter({}, 100));
+    CHECK_THROWS(mem.follow(records));
+    CHECK(mem.count() == 0);
+  }
+  fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
@@ -3827,6 +3886,7 @@ int main(int argc, char** argv) {
     {"embedding model: batches, cache and what is never sent", testEmbeddingBatches},
     {"embedding model: every way the endpoint can fail", testEmbeddingFailures},
     {"embedding model: who may be called and who gets the key", testEmbeddingPolicy},
+    {"replica: a log read in parts is the same log", testLogParts},
   };
   size_t ran = 0;
   for (auto& [name, fn] : tests) {

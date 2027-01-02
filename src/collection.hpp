@@ -85,7 +85,122 @@ class Collection {
   void close() {
     std::lock_guard writer(writeMu_);
     closed_ = true;
+    std::lock_guard file(fileMu_);
     wal_.close();
+  }
+
+  // ---- replication: the log of one server is copied byte for byte by another ----
+
+  // A place in the log, and the checksum of everything before it. Two logs that
+  // agree on both are the same up to there. This needs no numbering of logs,
+  // and it notices every way in which one can change behind a reader's back: a
+  // compaction, an end that was lost, an older copy put back.
+  struct Place { uint64_t bytes = 0; uint32_t crc = 0; };
+
+  struct LogPart {
+    bool follows = false;   // whether the log held what the reader said it had
+    std::string records;    // the whole records that come next, or nothing at the end
+    uint64_t logBytes = 0;  // how long the log was when they were read
+  };
+
+  // The records after `from`, about `limit` bytes of them, and at least one if
+  // there is one. Only what has reached the disk is given out, so no reader has
+  // a write that this server could lose by being killed. Neither searches nor
+  // writes wait for it.
+  LogPart logAfter(Place from, size_t limit) const {
+    LogPart out;
+    FileReader file;
+    uint64_t fileId = 0;
+    std::optional<uint32_t> known;
+    {
+      std::lock_guard lk(fileMu_);
+      if (dir_.empty()) throw std::invalid_argument("'" + cfg_.name + "' is kept in memory and has no log to follow");
+      if (!wal_.isOpen()) throw std::runtime_error("the log of '" + cfg_.name + "' is not open");
+      file.open(walPath());
+      out.logBytes = wal_.size();
+      fileId = fileId_;
+      if (const auto it = places_.find(from.bytes); it != places_.end()) known = it->second;
+    }
+    // From here on a compaction may replace the file; this goes on reading the
+    // one it opened, whose first `logBytes` bytes never change.
+    if (from.bytes > out.logBytes) return out;
+    std::string buf;
+    if (!known) {
+      uint32_t crc = 0;
+      for (uint64_t at = 0; at < from.bytes; at += buf.size()) {
+        buf.resize(size_t(std::min<uint64_t>(1u << 20, from.bytes - at)));
+        file.read(at, buf.data(), buf.size(), "records");
+        crc = crc32(buf.data(), buf.size(), crc);
+      }
+      known = crc;
+      remember({from.bytes, crc}, fileId);
+    }
+    if (*known != from.crc) return out;
+    out.follows = true;
+    const uint64_t left = out.logBytes - from.bytes;
+    out.records.resize(size_t(std::min<uint64_t>(std::max<uint64_t>(limit, Wal::kHead), left)));
+    file.read(from.bytes, out.records.data(), out.records.size(), "records");
+    size_t whole = 0;
+    while (out.records.size() - whole >= Wal::kHead) {
+      uint32_t length = 0;
+      std::memcpy(&length, out.records.data() + whole, 4);
+      const uint64_t end = whole + Wal::kHead + uint64_t(length);
+      if (length == 0 || length > Wal::kMaxRecord || end > left) throw std::runtime_error("the log of '" + cfg_.name + "' is damaged at byte " + std::to_string(from.bytes + whole));
+      if (end > out.records.size()) {
+        if (whole > 0) break;
+        const size_t had = out.records.size();   // one record longer than the limit
+        out.records.resize(size_t(end));
+        file.read(from.bytes + had, out.records.data() + had, size_t(end) - had, "records");
+      }
+      whole = size_t(end);
+    }
+    out.records.resize(whole);
+    if (whole > 0) remember({from.bytes + whole, crc32(out.records.data(), whole, from.crc)}, fileId);
+    return out;
+  }
+
+  // Where this collection's own log ends.
+  Place logEnd() const {
+    std::lock_guard writer(writeMu_);
+    refuseIfClosed();
+    Place p;
+    if (!fileChecksum(walPath(), p.bytes, p.crc, wal_.size())) throw std::runtime_error("cannot read " + walPath());
+    return p;
+  }
+  uint64_t logBytes() const { return wal_.size(); }
+
+  // Adds records read from another server's log to this one and applies them.
+  // All of them are checked first and on disk before any of them shows.
+  void follow(std::string_view records) {
+    std::vector<std::string_view> payloads;
+    for (size_t at = 0; at < records.size();) {
+      uint32_t head[2] = {0, 0};
+      if (records.size() - at >= Wal::kHead) std::memcpy(head, records.data() + at, Wal::kHead);
+      if (head[0] == 0 || head[0] > Wal::kMaxRecord || head[0] > records.size() - at - Wal::kHead) throw std::runtime_error("a record of the primary's log arrived cut short");
+      const std::string_view payload = records.substr(at + Wal::kHead, head[0]);
+      if (crc32(payload.data(), payload.size()) != head[1]) throw std::runtime_error("a record of the primary's log fails its checksum");
+      if (!fits(payload)) throw std::runtime_error("a record of the primary's log does not fit the settings of this collection");
+      payloads.push_back(payload);
+      at += Wal::kHead + head[0];
+    }
+    std::lock_guard writer(writeMu_);
+    refuseIfClosed();
+    if (!logged()) throw std::logic_error("a collection kept in memory cannot follow a log");
+    uint64_t end = wal_.size();
+    for (const std::string_view payload : payloads) wal_.append(payload);
+    wal_.sync();
+    for (const std::string_view payload : payloads) applyRecord(payload, end += Wal::kHead + payload.size(), true);
+  }
+
+  // Moves the collection's folder, on the same disk, while it is in use.
+  void moveTo(const std::string& dir) {
+    std::lock_guard writer(writeMu_);
+    refuseIfClosed();
+    auto lk = changing();
+    std::lock_guard file(fileMu_);
+    fs::rename(dir_, dir);
+    dir_ = dir;
+    wal_.moved(walPath());
   }
 
   const Config& config() const { return cfg_; }
@@ -1024,13 +1139,19 @@ class Collection {
         fs::remove(tmp, ec);
         throw;
       }
-      wal_.close();
       fs::remove(snapshotPath(), ec);
       { auto lk = changing(); ++version_; }  // the snapshot is gone either way, so the next flush writes one
-      fs::rename(tmp, walPath(), ec);
-      const bool replaced = !ec;
-      syncDirectory(dir_);
-      wal_.open(walPath(), [](std::string_view, uint64_t) {});
+      bool replaced = false;
+      {
+        std::lock_guard file(fileMu_);
+        wal_.close();
+        fs::rename(tmp, walPath(), ec);
+        replaced = !ec;
+        syncDirectory(dir_);
+        ++fileId_;
+        places_.clear();
+        wal_.open(walPath(), [](std::string_view, uint64_t) {});
+      }
       if (!replaced) {
         fs::remove(tmp, ec);
         throw std::runtime_error("cannot replace " + walPath() + " with its compacted copy");
@@ -1106,6 +1227,17 @@ class Collection {
     for (int i = 0; i < 1000 && waiting_.load() > 0; ++i) std::this_thread::yield();
     return std::unique_lock(mu_);
   }
+
+  // Notes the checksum up to a place that a reader has reached, so that it need
+  // not be worked out again when the reader comes back for more. The furthest
+  // are kept: readers that have caught up are all at the end.
+  void remember(Place p, uint64_t fileId) const {
+    std::lock_guard lk(fileMu_);
+    if (fileId != fileId_) return;
+    places_[p.bytes] = p.crc;
+    if (places_.size() > kKeptPlaces) places_.erase(places_.begin());
+  }
+  static constexpr size_t kKeptPlaces = 64;
 
   // Whether writes go to a log. One that should but cannot, because the log
   // could not be opened again after a compaction, is refused: answering as if
@@ -1372,6 +1504,15 @@ class Collection {
     return std::move(w.buf);
   }
 
+  // Whether a log record describes a change to this collection.
+  bool fits(std::string_view payload) const {
+    Reader r{payload};
+    const uint8_t op = r.u8();
+    r.str();
+    if (op == 1) { r.str(); r.str(); r.raw(vectorSize()); }
+    return r.ok && r.pos == payload.size() && (op == 1 || op == 2);
+  }
+
   // `end` is where the record ends in the log. Returns false for one that does
   // not describe a document of this collection.
   bool applyRecord(std::string_view payload, uint64_t end, bool indexNow) {
@@ -1389,11 +1530,16 @@ class Collection {
       std::vector<float> v(cfg_.dim);
       std::memcpy(v.data(), raw, size_t(cfg_.dim) * sizeof(float));
       const Words words = tokenize(d.text), old = wordsOf(d.id);
+      auto lk = changing();
       addDoc(std::move(d), v.data(), end - vectorSize(), words, old, indexNow);
+      ++version_;
     } else if (op == 2) {
       std::string id(r.str());
       if (!r.ok) return false;
-      removeDoc(id, wordsOf(id));
+      const Words old = wordsOf(id);
+      auto lk = changing();
+      removeDoc(id, old);
+      ++version_;
     } else {
       return false;
     }
@@ -1448,6 +1594,7 @@ class Collection {
     // after it was saved, is worth saving at the next flush: otherwise every
     // start would do the same work again until something was written.
     // Counted as that many changes, so a checkpoint does not wait for the end.
+    version_ = 0;
     if (!docs_.empty() && (!loadedSnapshot_ || snapOffset < wal_.size()))
       version_ += std::max<size_t>(1, loadedSnapshot_ ? docs_.size() - snapCount : docs_.size());
   }
@@ -1643,6 +1790,11 @@ class Collection {
   std::unordered_map<std::string, uint32_t> idmap_;
   size_t liveCount_ = 0, dead_ = 0;
   Wal wal_;
+  // Held while the log file is replaced, closed or moved, and by a reader of
+  // the log while it opens the file. Taken after the two above.
+  mutable std::mutex fileMu_;
+  uint64_t fileId_ = 0;   // changes when the file is replaced
+  mutable std::map<uint64_t, uint32_t> places_;   // checksums up to places that readers have reached
   uint64_t tornBytes_ = 0;
   std::string setAside_;
   bool loadedSnapshot_ = false;
