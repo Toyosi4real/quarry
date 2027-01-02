@@ -19,8 +19,8 @@ Every product that puts a language model on top of private data needs retrieval:
 - **Metadata filters** (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `exists`, combined with AND, or with OR as `"$or": [filter, filter]`). A field that holds a list, such as tags, matches a value the list contains. A document without the field passes `ne`, `nin` and `"exists": false` only. A filter that keeps few documents is answered by an exact scan of just those; a broad one is applied inside the graph search. The response says which plan ran.
 - **Why this result?** Ask for an explanation and every hit says how it was ranked: its place and similarity in the vector list, what each query word added to its keyword score, the two parts that add up to its final score, and which plan answered the query. The numbers are the ones the ranker used, so the parts sum to the score.
 - **8-bit vectors, if you choose**: a collection can keep its vectors in memory as one byte a number instead of four, and the full ones on disk. Searches find candidates by the small copies and rank them by the full vectors. See [8-bit vectors](#8-bit-vectors).
-- **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. Should a record in the middle of the log be damaged, the log ends there, and everything after it is copied to `docs.log.damaged` rather than lost. The graph is saved when the server stops, and as it runs whenever a tenth of the collection has changed, so a restart does not rebuild it, not even after a crash.
-- **Deletes and compaction**: deleted documents stop appearing immediately, in results and in keyword statistics; compaction reclaims the space and leaves keyword scores and exact scans unchanged to the last digit.
+- **Durable storage**: every write goes to a checksummed write-ahead log before it is acknowledged. A half-written record left by a crash is detected and dropped on the next start. Should a record in the middle of the log be damaged, the log ends there, and everything after it is copied to `docs.log.damaged` rather than lost. What can still be read of that copy can be loaded as a collection of its own. The graph is saved when the server stops, and as it runs whenever a tenth of the collection has changed, so a restart does not rebuild it, not even after a crash.
+- **Deletes and compaction**: deleted documents stop appearing immediately, in results and in keyword statistics; compaction reclaims the space and leaves keyword scores and exact scans unchanged to the last digit. It starts by itself once at least half of a collection's entries, and a thousand of them, are deleted.
 - **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
 - **HTTPS**: give the server a certificate and its key and it speaks HTTPS and nothing else, with no proxy in front. See [HTTPS](#https).
 - **Integrity checks**: one call reads a collection back (every link in the graph, every checksum in the log, the saved graph) and says what, if anything, is wrong.
@@ -48,7 +48,7 @@ Open http://127.0.0.1:7700. `--demo` loads a generated catalogue of 12,000 produ
 ```
 quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
              [--memory] [--key <secret>] [--demo] [--demo-size <n>]
-             [--audit-size <megabytes>] [--audit-files <n>]
+             [--audit-size <megabytes>] [--audit-files <n>] [--no-auto-compact]
              [--embed-host <host:port>]
              [--tls-cert <file> --tls-key <file>]
              [--replica-of <address> [--primary-ca <file>]]
@@ -138,6 +138,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET /api/collections/{name}/map?n=1500` | 2D projection of a sample |
 | `POST /api/collections/{name}/bench` | Accuracy and speed at several `efs`; for a quantised collection, `recall_unquantised` beside each `recall` |
 | `POST /api/collections/{name}/compact` | Reclaim space from deletes; reports documents, entries and sizes before and after |
+| `POST /api/collections/{name}/recover` | With `{"as": "new-name"}`: load what can be read of a damaged log's copy as a new collection, and report the records read, the bytes passed over and the deletions of documents the copy does not hold |
 | `POST /api/collections/{name}/verify` | Check the collection against its files, changing nothing |
 | `POST /api/collections/{name}/snapshot` | Save the graph now |
 | `GET /api/replication` | Whether this server is a primary or a replica; for a replica, what it follows and how far behind it is |
@@ -283,7 +284,8 @@ The console asks for a key when the server needs one and keeps it for the browse
 
 For each collection the page shows documents, deleted entries still in the graph, the size of the log and the graph file, memory in use and the graph settings.
 
-- **Compact** rewrites the log and rebuilds the graph and keyword index without deleted entries, then reports the figures before and after. Keyword scores and exact scans are identical afterwards; graph search runs on the rebuilt graph. Searches go on while it works and writes wait; for that time it needs memory for a second copy of the vectors, graph and word index.
+- **Compact** rewrites the log and rebuilds the graph and keyword index without deleted entries, then reports the figures before and after. Keyword scores and exact scans are identical afterwards; graph search runs on the rebuilt graph. Searches go on while it works and writes wait; for that time it needs memory for a second copy of the vectors, graph and word index. The server checks every half a minute and compacts a collection by itself when at least half of its entries, and at least a thousand, are deleted; the audit trail records it as automatic. `--no-auto-compact` leaves it to you. A replica never starts one: it gets the primary's.
+- **Recover** is offered on the Collections page when a start found the log damaged part-way. It reads the kept copy past the damage, a byte at a time until a whole record with a good checksum begins, and loads what it finds as a new collection. The collection it came from is not changed: the kept records are older than anything written since, and part of their history is missing, so replaying them over it could undo a later change or bring back a deleted document. The report names up to 100 documents that the copy deletes without holding.
 - **Verify** checks, without changing anything: that the tables in memory agree; that every vector is finite (and of length one for cosine); that every link in the graph points at a node on that level, with no node linked to itself or twice to a neighbour, and how many nodes the entry point can reach; that the keyword statistics match the live documents; that every record in the log passes its checksum and replaying them gives the documents in memory; and that the saved graph and the settings file are intact. Each check comes back as passed or failed with the reason.
 
 ### Snapshots

@@ -223,6 +223,44 @@ class Wal {
     return s;
   }
 
+  // What salvage() read: the whole records it found and the bytes between
+  // them that belong to none.
+  struct Salvage { uint64_t records = 0, skipped = 0, bytes = 0; };
+
+  // Reads what can be read of a file that a damaged log's end was copied to.
+  // Unlike scan() it does not stop at the first record that fails: it moves on
+  // a byte at a time until a whole record with a matching checksum begins.
+  // The order of the records is kept, but what was lost between them is not
+  // known, so this is for looking at, and never replayed onto a live log.
+  static Salvage salvage(const std::string& path, const std::function<void(std::string_view)>& onRecord) {
+    Salvage s;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path + ": " + std::strerror(errno));
+    std::string all;
+    std::vector<char> buf(1u << 20);
+    while (const size_t got = std::fread(buf.data(), 1, buf.size(), f)) all.append(buf.data(), got);
+    const bool failed = std::ferror(f);
+    std::fclose(f);
+    if (failed) throw std::runtime_error("cannot read " + path);
+    s.bytes = all.size();
+    size_t at = 0;
+    while (at + kHead <= all.size()) {
+      uint32_t head[2];
+      std::memcpy(head, all.data() + at, 8);
+      if (head[0] != 0 && head[0] <= kMaxRecord && head[0] <= all.size() - at - kHead &&
+          crc32(all.data() + at + kHead, head[0]) == head[1]) {
+        onRecord(std::string_view(all.data() + at + kHead, head[0]));
+        ++s.records;
+        at += kHead + head[0];
+      } else {
+        ++at;
+        ++s.skipped;
+      }
+    }
+    s.skipped += all.size() - at;
+    return s;
+  }
+
   // Replays every whole record through `onRecord(payload, offsetAfterRecord)`,
   // drops a torn tail, then leaves the log open for appending. Returns the
   // number of bytes dropped. When whole records follow the one that cannot be

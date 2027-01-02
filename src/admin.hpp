@@ -645,6 +645,66 @@ class Snapshots {
     }
   }
 
+  // Loads what can be read of a collection's damaged-log copies into a new
+  // collection called `as`, and fills `report` with what was found. The live
+  // collection is not touched: the records in a copy are older than anything
+  // written since the damage was found, and something is missing from the
+  // middle of them, so replaying them over it could undo a later change or
+  // bring back a document whose deletion was the part that was lost.
+  std::shared_ptr<Collection> recover(Database& db, const std::string& name, const std::string& as, json& report) {
+    if (dir_.empty()) throw std::invalid_argument("this server keeps everything in memory, so there is no damaged log to recover from");
+    if (!validName(as)) throw std::invalid_argument("'as' must be 1 to 48 characters from a-z, 0-9, '-' and '_'");
+    const auto source = db.get(name);
+    std::lock_guard lk(mu_);
+    const std::vector<std::string> copies = source->damagedCopies();
+    if (copies.empty()) throw Conflict("'" + name + "' has no copy of a damaged log to recover from");
+    if (db.find(as)) throw Conflict("a collection named '" + as + "' already exists");
+    Config cfg = source->config();
+    cfg.name = as;
+
+    std::error_code ec;
+    fs::create_directories(staging());
+    const std::string staged = staging() + "/" + as;
+    fs::remove_all(staged, ec);
+    fs::create_directories(staged);
+    try {
+      uint64_t records = 0, skipped = 0, bytes = 0, unreadable = 0;
+      std::set<std::string> written;
+      std::vector<std::string> deletedElsewhere;
+      json files = json::array();
+      {
+        Wal log;
+        log.open(staged + "/docs.log", [](std::string_view, uint64_t) {});
+        for (const std::string& copy : copies) {
+          const Wal::Salvage found = Wal::salvage(copy, [&](std::string_view payload) {
+            std::string id;
+            const int op = Collection::describe(payload, id);
+            if (op == 0) { ++unreadable; return; }
+            if (op == 1) written.insert(id);
+            else if (!written.erase(id)) deletedElsewhere.push_back(id);
+            log.append(payload);
+          });
+          files.push_back({{"name", fs::path(copy).filename().string()}, {"bytes", found.bytes}, {"records", found.records}, {"skipped_bytes", found.skipped}});
+          records += found.records; skipped += found.skipped; bytes += found.bytes;
+        }
+        log.sync();
+      }
+      auto c = db.adopt(cfg, staged);
+      fs::remove_all(staged, ec);
+      std::sort(deletedElsewhere.begin(), deletedElsewhere.end());
+      deletedElsewhere.erase(std::unique(deletedElsewhere.begin(), deletedElsewhere.end()), deletedElsewhere.end());
+      json ids = json::array();
+      for (size_t i = 0; i < deletedElsewhere.size() && i < 100; ++i) ids.push_back(deletedElsewhere[i]);
+      report = {{"recovered_from", name}, {"files", std::move(files)}, {"bytes", bytes}, {"records", records - unreadable},
+                {"skipped_bytes", skipped}, {"records_not_understood", unreadable}, {"documents", c->count()},
+                {"deletions_of_other_documents", {{"count", deletedElsewhere.size()}, {"ids", std::move(ids)}}}};
+      return c;
+    } catch (...) {
+      fs::remove_all(staged, ec);
+      throw;
+    }
+  }
+
   // Deletes a snapshot. Returns what it was, or nothing if there is none.
   std::optional<json> remove(const std::string& name) {
     require();

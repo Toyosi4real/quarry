@@ -602,9 +602,20 @@ function collectionCard(c) {
         c.repeated_vectors ? h('p', { class: 'muted small' }, `${int(c.repeated_vectors)} ${c.repeated_vectors === 1 ? 'entry has' : 'entries have'} exactly the same vector as an earlier one. They are kept beside it rather than linked, and are not counted above.`) : null,
         c.recovered_from_snapshot ? h('p', { class: 'muted small' }, 'On the last start the graph was restored from its snapshot instead of being rebuilt.') : null,
         c.damaged_log_copy ? h('p', { class: 'error' }, `On the last start the log turned out to be damaged part-way. The documents written after that point are missing; the ${bytes(c.torn_bytes_dropped)} that could not be read in order were kept as ${c.damaged_log_copy} in the collection's folder.`)
-          : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null)),
+          : c.torn_bytes_dropped ? h('p', { class: 'muted small' }, `On the last start ${int(c.torn_bytes_dropped)} bytes of an unfinished write were dropped from the log.`) : null,
+        !c.damaged_log_copy && (c.damaged_log_copies || []).length ? h('p', { class: 'muted small' }, `An earlier start found this collection’s log damaged part-way. What followed the damage is still kept in its folder as ${c.damaged_log_copies.join(', ')}.`) : null,
+        (c.damaged_log_copies || []).length ? h('p', { class: 'muted small' }, 'What can still be read of it can be loaded as a collection of its own. Nothing is added to this one: the kept records are older than anything written since, and part of their history is missing.') : null)),
     h('div', { class: 'actions' },
       isReplica() ? null : act('Compact', async () => { const r = await api(`/api/collections/${c.name}/compact`, { body: {} }); return r.dropped ? `Dropped ${int(r.dropped)} deleted ${r.dropped === 1 ? 'entry' : 'entries'}.` : 'Nothing to compact.'; }),
+      !isReplica() && (c.damaged_log_copies || []).length ? act('Recover what was cut off', async () => {
+        // A name nobody has yet: the first recovery may still be there to compare with.
+        const base = `${c.name.slice(0, 35)}-recovered`;
+        let as = base;
+        for (let n = 2; state.collections.some((x) => x.name === as); n++) as = `${base}-${n}`;
+        const r = await api(`/api/collections/${c.name}/recover`, { body: { as } });
+        const gone = r.recovery.deletions_of_other_documents.count;
+        return `Loaded ${int(r.count)} ${r.count === 1 ? 'document' : 'documents'} as collection “${r.name}”. ${bytes(r.recovery.skipped_bytes)} could not be read.` + (gone ? ` The kept records also delete ${int(gone)} ${gone === 1 ? 'document' : 'documents'} they do not hold.` : '');
+      }) : null,
       c.persistent ? act('Save graph', async () => { await api(`/api/collections/${c.name}/snapshot`, { body: {} }); return 'Graph saved.'; }) : null, isReplica() ? null : del, note));
 }
 
@@ -714,7 +725,8 @@ function viewApi() {
     block('PATCH', '/api/collections/{name}/docs/{id}', 'Change some of a document\'s metadata. A value replaces the field, null removes it, and everything else stays as it is, the vector included.', `curl -s -X PATCH ${o}/api/collections/${name}/docs/a1${auth} \\\n  -H 'Content-Type: application/json' -d '{"meta":{"year":2027,"team":null}}'`),
     block('DELETE', '/api/collections/{name}/docs/{id}', 'Delete one document. Space is reclaimed by the next compaction.', `curl -s -X DELETE ${o}/api/collections/${name}/docs/a1${auth}`),
     block('POST', '/api/collections/{name}/bench', 'Measure accuracy and speed of the graph against an exact scan on this collection.', `curl -s ${o}/api/collections/${name}/bench${auth} \\\n  -H 'Content-Type: application/json' -d '{"queries":200,"k":10,"efs":[16,64,256]}'`),
-    block('POST', '/api/collections/{name}/compact', 'Rewrite the log and rebuild the indexes without deleted documents.', null),
+    block('POST', '/api/collections/{name}/compact', 'Rewrite the log and rebuild the indexes without deleted documents. The server does this by itself once at least half of a collection’s entries, and a thousand of them, are deleted.', null),
+    block('POST', '/api/collections/{name}/recover', 'With {"as": "new-name"}: load what can be read of the log that was cut off after a damaged record, as a new collection. The collection it came from is not changed.', null),
     block('GET', '/api/collections', 'List collections with their size, memory use and graph shape. Also: GET /api/collections/{name}, /facets and /map.', null),
     block('DELETE', '/api/collections/{name}', 'Delete a collection and its files.', null),
     block('POST', '/api/collections/{name}/verify', 'Check a collection against its files without changing it: tables, vectors, every link in the graph, every checksum in the log, and the saved graph.', null),
@@ -967,7 +979,7 @@ function adminAudit() {
   const au = adm.data.audit;
   if (!au) return waiting('Reading the audit trail');
   const kept = au.retained;
-  const who = (a) => a.kind === 'key' ? a.name : a.kind === 'server-key' ? 'start key' : a.kind === 'open' ? 'open access' : 'unknown';
+  const who = (a) => a.kind === 'key' ? a.name : a.kind === 'server-key' ? 'start key' : a.kind === 'open' ? 'open access' : a.kind === 'automatic' ? 'the server itself' : 'unknown';
   const value = (k, v) => /bytes/.test(k) && typeof v === 'number' ? bytes(v) : Array.isArray(v) ? v.join(', ') : typeof v === 'number' ? (Number.isInteger(v) ? int(v) : String(v)) : String(v);
   const detail = (d) => Object.entries(d || {}).map(([k, v]) => k === 'error' ? h('span', { class: 'bad-text' }, sentence(String(v))) : h('span', { class: 'tag' }, `${label(k)} `, h('b', {}, value(k, v))));
   return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Admin actions'), h('span', { class: 'muted small' }, `${int(au.total)} kept${au.total > au.entries.length ? `, latest ${int(au.entries.length)} shown` : ''}`)),

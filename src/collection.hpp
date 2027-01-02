@@ -209,6 +209,48 @@ class Collection {
   const std::string& setAside() const { return setAside_; }
   bool loadedFromSnapshot() const { return loadedSnapshot_; }
 
+  // Every file that the end of a damaged log was copied to, at this start or
+  // an earlier one, oldest first.
+  std::vector<std::string> damagedCopies() const {
+    std::vector<std::pair<int, std::string>> found;
+    if (dir_.empty()) return {};
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir_, ec)) {
+      const std::string name = entry.path().filename().string();
+      const std::string stem = "docs.log.damaged";
+      if (name == stem) found.push_back({1, entry.path().string()});
+      else if (name.rfind(stem + "-", 0) == 0 && name.size() > stem.size() + 1 && name.size() <= stem.size() + 7 &&
+               std::all_of(name.begin() + long(stem.size()) + 1, name.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+        found.push_back({std::stoi(name.substr(stem.size() + 1)), entry.path().string()});
+    }
+    std::sort(found.begin(), found.end());
+    std::vector<std::string> paths;
+    for (auto& f : found) paths.push_back(std::move(f.second));
+    return paths;
+  }
+
+  // What a log record does, without applying it: 1 and the id of the document
+  // it writes, 2 and the id of the one it deletes, or 0 for anything else.
+  static int describe(std::string_view payload, std::string& id) {
+    Reader r{payload};
+    const uint8_t op = r.u8();
+    if (op != 1 && op != 2) return 0;
+    id = std::string(r.str());
+    return r.ok ? op : 0;
+  }
+
+  // Compacts when deleted entries are at least half of what is held, and at
+  // least a thousand: below that the space is not worth making writers wait
+  // for. Returns how many entries were dropped.
+  size_t compactIfDue() {
+    {
+      auto lk = reading();
+      if (closed_ || dead_ < kCompactAtLeast || dead_ < liveCount_) return 0;
+    }
+    return compact();
+  }
+  static constexpr size_t kCompactAtLeast = 1000;
+
   size_t count() const { auto lk = reading(); return liveCount_; }
 
   // Adds or replaces documents. The whole batch is validated before any of it
@@ -668,6 +710,9 @@ class Collection {
     out["recovered_from_snapshot"] = loadedSnapshot_;
     out["torn_bytes_dropped"] = tornBytes_;
     out["damaged_log_copy"] = setAside_.empty() ? json() : json(fs::path(setAside_).filename().string());
+    json copies = json::array();
+    for (const std::string& path : damagedCopies()) copies.push_back(fs::path(path).filename().string());
+    out["damaged_log_copies"] = std::move(copies);
     return out;
   }
 

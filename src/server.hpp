@@ -37,7 +37,7 @@ struct Refused : std::runtime_error { using std::runtime_error::runtime_error; }
 // writes another log than the primary's.
 inline bool changesData(std::string_view route) {
   for (const char* r : {"POST /api/collections", "DELETE /api/collections/{name}", "POST /api/collections/{name}/docs", "POST /api/collections/{name}/docs/delete",
-                        "PATCH /api/collections/{name}/docs/{id}", "DELETE /api/collections/{name}/docs/{id}", "POST /api/collections/{name}/compact",
+                        "PATCH /api/collections/{name}/docs/{id}", "DELETE /api/collections/{name}/docs/{id}", "POST /api/collections/{name}/compact", "POST /api/collections/{name}/recover",
                         "POST /api/admin/snapshots/{name}/restore"})
     if (route == r) return true;
   return false;
@@ -499,6 +499,27 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
       const json after = figures();
       detail = {{"dropped", dropped}, {"documents", c->count()}, {"log_bytes_before", before["log_bytes"]}, {"log_bytes_after", after["log_bytes"]}};
       return json{{"dropped", dropped}, {"count", c->count()}, {"before", before}, {"after", after}, {"took_ms", ms}};
+    });
+  }));
+
+  // What followed a damaged record in the log was kept in a file at the start
+  // that found it. This loads what can be read of it as a collection of its own.
+  svr.Post(one + "/recover", api("POST /api/collections/{name}/recover", [&db, admin, body, audited](const Request& req, Response& res) {
+    const std::string name = req.matches[1];
+    const json b = body(req);
+    if (!b.is_object() || !b.contains("as") || !b["as"].is_string()) throw std::invalid_argument("send {\"as\": \"<new collection name>\"}");
+    refuseUnknown(b, "a recovery", {"as"});
+    const std::string as = b["as"].get<std::string>();
+    return audited(req, "collection.recover", validName(name) ? name : "(refused name)", [&](json& detail) {
+      detail = {{"as", validName(as) ? as : "(refused name)"}};
+      json report;
+      auto c = admin->snapshots.recover(db, name, as, report);
+      detail["documents"] = c->count();
+      detail["skipped_bytes"] = report["skipped_bytes"];
+      json out = c->stats();
+      out["recovery"] = std::move(report);
+      res.status = 201;
+      return out;
     });
   }));
 

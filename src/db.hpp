@@ -271,6 +271,14 @@ class Database {
   }
 
   void checkpointAll() { for (auto& c : list()) c->checkpoint(); }
+  // Compacts every collection that has become mostly deleted entries, and
+  // tells `done(name, dropped, documents)` about each.
+  void compactDue(const std::function<void(const std::string&, size_t, size_t)>& done) {
+    for (auto& c : list()) {
+      const size_t dropped = c->compactIfDue();
+      if (dropped) done(c->config().name, dropped, c->count());
+    }
+  }
   // Saves every graph that changed. Returns the names of those it could not save.
   std::vector<std::string> flushAll() {
     std::vector<std::string> failed;

@@ -1809,6 +1809,118 @@ void testVerify() {
   fs::remove_all(root);
 }
 
+// What followed a damaged record is kept in a file. It can be read back, into a
+// collection of its own and never over the one it came from.
+void testRecoverDamagedLog() {
+  const std::string dir = tempDir("recover");
+  Config cfg;
+  cfg.name = "articles"; cfg.dim = 32;
+  auto doc = [](int n) { return json{{"id", "a" + std::to_string(n)}, {"text", "article number " + std::to_string(n) + " about storage engines"}, {"meta", {{"n", n}}}}; };
+  {
+    Database db(dir);
+    auto c = db.create(cfg);
+    for (int n = 1; n <= 6; ++n) c->upsert(json::array({doc(n)}));
+    CHECK(c->remove("a2"));
+    c->upsert(json::array({doc(7)}));
+    CHECK(c->stats()["damaged_log_copies"].empty());
+  }
+  const std::string log = dir + "/articles/docs.log";
+  std::vector<uint64_t> ends;
+  Wal::scan(log, [&](std::string_view, uint64_t end) { ends.push_back(end); });
+  CHECK(ends.size() == 8);
+  // One byte inside the second record: the write of a2.
+  { std::fstream f(log, std::ios::in | std::ios::out | std::ios::binary); f.seekp(std::streamoff(ends[0] + 20)); f.put('\x7f'); }
+  const uint64_t lost = ends[1] - ends[0];
+  for (int start = 0; start < 2; ++start) {
+    // The second time round the server has been restarted since the damage was found, and the file is still offered.
+    Database db(dir);
+    Admin admin(dir);
+    auto c = db.get("articles");
+    CHECK(c->count() == 1 && c->get("a1") && !c->get("a3"));
+    CHECK((start == 0) == !c->setAside().empty());
+    CHECK(c->stats()["damaged_log_copies"] == json::array({"docs.log.damaged"}));
+    const std::string as = start == 0 ? "rescued" : "rescued-again";
+    json report;
+    auto r = admin.snapshots.recover(db, "articles", as, report);
+    // Six of the seven records in the copy can be read: four writes, the deletion of a2, and a7.
+    CHECK(report["recovered_from"] == "articles" && report["records"] == 6 && report["skipped_bytes"] == lost && report["records_not_understood"] == 0);
+    CHECK(report["bytes"] == ends[7] - ends[0] && report["files"].size() == 1 && report["files"][0]["name"] == "docs.log.damaged");
+    CHECK(report["documents"] == 5 && r->count() == 5 && r->config().name == as && r->config().dim == 32);
+    for (int n = 3; n <= 7; ++n) CHECK(r->get("a" + std::to_string(n)) && (*r->get("a" + std::to_string(n)))["meta"]["n"] == n);
+    CHECK(!r->get("a1") && !r->get("a2"));
+    // The copy deletes a2 and does not hold it: said, so that nobody takes its absence for a loss.
+    CHECK(report["deletions_of_other_documents"]["count"] == 1 && report["deletions_of_other_documents"]["ids"] == json::array({"a2"}));
+    CHECK(r->search({{"text", "article number 5"}, {"k", 1}})["hits"][0]["id"] == "a5");
+    CHECK(r->verify()["ok"] == true);
+    // The collection it came from is as it was, and so is the file.
+    CHECK(c->count() == 1 && fs::file_size(dir + "/articles/docs.log.damaged") == ends[7] - ends[0]);
+    CHECK_THROWS(admin.snapshots.recover(db, "articles", as, report));          // the name is taken
+    CHECK_THROWS(admin.snapshots.recover(db, "articles", "../elsewhere", report));
+    CHECK_THROWS(admin.snapshots.recover(db, "nowhere", "x", report));
+    CHECK_THROWS(admin.snapshots.recover(db, as, "y", report));                 // nothing was ever cut from this one
+    CHECK(!db.find("x") && !db.find("y") && !fs::exists(dir + "/.quarry/snapshots/.staging/x"));
+  }
+  {
+    // It opens again as any collection does.
+    Database db(dir);
+    CHECK(db.get("rescued")->count() == 5 && db.get("rescued-again")->count() == 5 && db.get("articles")->count() == 1);
+  }
+
+  // A copy that is rubbish from end to end gives an empty collection and says how much it passed over.
+  const std::string noise = dir + "/noise.bin";
+  { std::ofstream f(noise, std::ios::binary); for (int i = 0; i < 5000; ++i) f.put(char(i * 131 + 7)); }
+  size_t seen = 0;
+  const Wal::Salvage nothing = Wal::salvage(noise, [&](std::string_view) { ++seen; });
+  CHECK(seen == 0 && nothing.records == 0 && nothing.skipped == 5000 && nothing.bytes == 5000);
+  // Records with rubbish before, between and after them are all found, in order.
+  const std::string mixed = dir + "/mixed.log";
+  { Wal w; w.open(mixed, [](std::string_view, uint64_t) {}); w.append("first"); w.append("second"); w.sync(); }
+  std::string whole;
+  { std::ifstream f(mixed, std::ios::binary); whole.assign(std::istreambuf_iterator<char>(f), {}); }
+  { std::ofstream f(mixed, std::ios::binary); f << "junk" << whole.substr(0, 13) << "more junk" << whole.substr(13) << "\x01\x02"; }
+  std::vector<std::string> got;
+  const Wal::Salvage found = Wal::salvage(mixed, [&](std::string_view p) { got.emplace_back(p); });
+  CHECK(got == (std::vector<std::string>{"first", "second"}) && found.records == 2 && found.skipped == 4 + 9 + 2);
+  CHECK_THROWS(Wal::salvage(dir + "/no-such-file", [](std::string_view) {}));
+  fs::remove_all(dir);
+}
+
+// Deleted entries keep their space until a compaction. One is started when they
+// are at least half of what a collection holds, and not for a handful.
+void testCompactsWhenMostlyDeleted() {
+  Config cfg;
+  cfg.name = "churn"; cfg.dim = 32;
+  Database db("");
+  auto c = db.create(cfg);
+  json docs = json::array();
+  for (int n = 0; n < 2400; ++n) docs.push_back({{"id", "d" + std::to_string(n)}, {"text", "note " + std::to_string(n) + " on a subject " + std::to_string(n % 37)}});
+  c->upsert(docs);
+  std::vector<std::string> told;
+  auto due = [&] { told.clear(); db.compactDue([&](const std::string& name, size_t dropped, size_t left) { told.push_back(name + " " + std::to_string(dropped) + " " + std::to_string(left)); }); return told; };
+  for (int n = 0; n < 999; ++n) c->remove("d" + std::to_string(n));
+  CHECK(c->compactIfDue() == 0 && due().empty());
+  // A thousand deleted, and still fewer than the documents that are left.
+  for (int n = 999; n < 1199; ++n) c->remove("d" + std::to_string(n));
+  CHECK(c->compactIfDue() == 0 && due().empty() && c->stats()["deleted"] == 1199);
+  c->remove("d1199");
+  const json before = c->search({{"text", "note 2000 on a subject"}, {"k", 10}, {"mode", "keyword"}});
+  CHECK(due() == (std::vector<std::string>{"churn 1200 1200"}));
+  CHECK(c->count() == 1200 && c->stats()["deleted"] == 0 && c->stats()["graph_nodes"] == 1200);
+  CHECK(ids(c->search({{"text", "note 2000 on a subject"}, {"k", 10}, {"mode", "keyword"}})) == ids(before));
+  CHECK(due().empty() && c->compactIfDue() == 0);
+  // A small collection is left alone however much of it is deleted.
+  Config small = cfg;
+  small.name = "small";
+  auto s = db.create(small);
+  s->upsert(json::array({{{"id", "x"}, {"text", "one"}}, {{"id", "y"}, {"text", "two"}}}));
+  s->remove("x"); s->remove("y");
+  CHECK(due().empty() && s->stats()["deleted"] == 2);
+  // Updating a document leaves its old entry behind as a delete does, so a collection that is only ever updated is compacted too.
+  for (int round = 0; round < 2; ++round)
+    for (int n = 1200; n < 2400; ++n) c->upsert(json::array({{{"id", "d" + std::to_string(n)}, {"text", "rewritten " + std::to_string(round) + " note " + std::to_string(n)}}}));
+  CHECK(c->stats()["deleted"] == 2400 && due() == (std::vector<std::string>{"churn 2400 1200"}) && c->count() == 1200);
+}
+
 void testSnapshots() {
   // Names that could reach outside the snapshots folder are never accepted.
   for (const char* bad : {"", ".", "..", "../x", "..\\x", "a/b", "/etc/passwd", "a..b", "x.y", "~", "UPPER", "a b", "a%2fb", "caf\xc3\xa9", "a\nb"})
@@ -4538,6 +4650,8 @@ int main(int argc, char** argv) {
     {"quantised collections: API, benchmark, snapshots and damaged files", testQuantisedFiles},
     {"quantised searches go on while the log is replaced", testQuantisedDuringCompaction},
     {"hybrid: a keyword hit the graph walked past is still measured", testHybridAfterGraphMiss},
+    {"damaged log: what was cut off is read back into a collection of its own", testRecoverDamagedLog},
+    {"compaction starts by itself once most of a collection is deleted", testCompactsWhenMostlyDeleted},
     {"embedding model: text finds documents by meaning", testSemanticSearch},
     {"embedding model: batches, cache and what is never sent", testEmbeddingBatches},
     {"embedding model: every way the endpoint can fail", testEmbeddingFailures},

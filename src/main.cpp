@@ -58,6 +58,10 @@ const char* kHelp =
     "  --primary-ca <file>\n"
     "                   trust this certificate (PEM) for the primary, in place of\n"
     "                   the authorities this machine trusts\n"
+    "  --no-auto-compact\n"
+    "                   leave deleted entries where they are until a compaction is\n"
+    "                   asked for. Otherwise a collection is compacted when at least\n"
+    "                   half of its entries, and a thousand of them, are deleted\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -98,7 +102,7 @@ struct Args {
 int serve(Args& a) {
   int port = 7700;
   std::string host = "127.0.0.1", data = "quarry-data", key;
-  bool demoMode = false, memory = false;
+  bool demoMode = false, memory = false, autoCompact = true;
   size_t demoSize = 12000;
   AuditLimits audit;
   EmbedPolicy embeds;
@@ -136,6 +140,7 @@ int serve(Args& a) {
     else if (f == "--tls-cert") certificate = a.filled(f);
     else if (f == "--tls-key") certificateKey = a.filled(f);
     else if (f == "--demo") demoMode = true;
+    else if (f == "--no-auto-compact") autoCompact = false;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
   }
@@ -283,6 +288,17 @@ int serve(Args& a) {
       catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save the graphs: %s\n", e.what()); }
       try { admin->saveStats(); }
       catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not save request timings and slow queries: %s\n", e.what()); }
+      // A replica gets its compactions from the primary, in the log it copies.
+      if (autoCompact && !replica) {
+        try {
+          db->compactDue([&](const std::string& name, size_t dropped, size_t documents) {
+            std::printf("compacted '%s' by itself: %zu deleted entries dropped, %zu documents kept\n", name.c_str(), dropped, documents);
+            Caller automatic;
+            automatic.kind = "automatic";
+            admin->audit.record(automatic, "", "collection.compact", name, json{{"dropped", dropped}, {"documents", documents}, {"automatic", true}}, true);
+          });
+        } catch (const std::exception& e) { std::fprintf(stderr, "quarry: could not compact: %s\n", e.what()); }
+      }
     }
   });
 
