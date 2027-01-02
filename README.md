@@ -230,6 +230,8 @@ QUARRY_PRIMARY_KEY=<key> quarry serve --replica-of 10.0.0.5:7700 --data ./replic
 
 **Data directory.** A replica deletes and replaces collections to match its primary, so it refuses to start on a directory that holds collections of its own. To turn a replica into an ordinary server, for example because the primary is lost, stop it and start it on the same directory without `--replica-of`. It then has every write it had copied, takes new ones, and cannot be made to follow again with that directory. Nothing does this by itself: there is no automatic failover.
 
+A replica is not a backup. What is deleted on the primary is deleted here a moment later, and a primary started on an empty directory empties its replicas too. [Snapshots](#snapshots) are for that, and one taken on a replica stays there whatever the primary does.
+
 A collection that [calls an embedding model](#calling-an-embedding-model) has the replica call it for the text of a query, so the replica must be able to reach that address and may need its own `--embed-host`.
 
 ## Administration
