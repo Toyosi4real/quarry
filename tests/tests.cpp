@@ -1402,7 +1402,13 @@ std::pair<size_t, uint64_t> auditFiles(const std::string& dir) {
 struct Program {
   pid_t pid = -1;
   int port = 0;
-  explicit Program(const std::string& dir) {
+  explicit Program(const std::string& dir, const std::vector<std::string>& more = {}, int wanted = 0,
+                   const std::vector<std::pair<std::string, std::string>>& environment = {}) {
+    std::vector<std::string> args = {"quarry", "serve", "--port", std::to_string(wanted), "--data", dir};
+    args.insert(args.end(), more.begin(), more.end());
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
     int out[2];
     if (::pipe(out) != 0) throw std::runtime_error("no pipe");
     pid = ::fork();
@@ -1410,7 +1416,9 @@ struct Program {
       ::dup2(out[1], 1);
       ::close(out[0]); ::close(out[1]);
       ::unsetenv("QUARRY_KEY");
-      ::execl(QUARRY_BINARY, "quarry", "serve", "--port", "0", "--data", dir.c_str(), static_cast<char*>(nullptr));
+      if (!environment.empty()) ::dup2(1, 2);   // a replica says on its error output that the primary is away
+      for (const auto& [name, value] : environment) ::setenv(name.c_str(), value.c_str(), 1);
+      ::execv(QUARRY_BINARY, argv.data());
       ::_exit(127);
     }
     ::close(out[1]);
@@ -3736,10 +3744,359 @@ void testEmbeddingPolicy() {
   CHECK(named.get("k")->stats().dump().find("secret") == std::string::npos);
 }
 
+// Waits for something that happens in its own time. Generous, as a sanitizer
+// makes everything many times slower; it returns as soon as it is so.
+bool eventually(const std::function<bool()>& so, int seconds = 60) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (std::chrono::steady_clock::now() < end) {
+    if (so()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return so();
+}
+
+// Calls a server with a key and keeps the answer as JSON.
+struct Api {
+  httplib::Client cli;
+  int status = 0;
+  Api(int port, const std::string& key) : cli("127.0.0.1", port) {
+    cli.set_read_timeout(60);
+    if (!key.empty()) cli.set_bearer_token_auth(key);
+  }
+  json take(const httplib::Result& r) {
+    status = r ? r->status : 0;
+    return r ? json::parse(r->body, nullptr, false) : json();
+  }
+  json get(const std::string& path) { return take(cli.Get(path)); }
+  json post(const std::string& path, const json& b) { return take(cli.Post(path, b.dump(), "application/json")); }
+  json patch(const std::string& path, const json& b) { return take(cli.Patch(path, b.dump(), "application/json")); }
+  json del(const std::string& path) { return take(cli.Delete(path)); }
+  // Every document with its vector, in order of id.
+  json everything(const std::string& name) {
+    json all = json::array();
+    std::string after;
+    for (;;) {
+      json page = get("/api/collections/" + name + "/docs?limit=1000&vector=true&after=" + after);
+      if (status != 200) return json();
+      for (json& d : page["docs"]) all.push_back(std::move(d));
+      if (page["next"].is_null()) return all;
+      after = page["next"];
+    }
+  }
+};
+
 json products(size_t from, size_t to) {
   json docs = json::array();
   for (size_t i = from; i < to; ++i) docs.push_back(demo::product(i));
   return docs;
+}
+
+const std::vector<std::string> kPrimaryArgs = {"--key", "primary-key"};
+std::vector<std::string> replicaArgs(int port) { return {"--replica-of", "127.0.0.1:" + std::to_string(port), "--key", "replica-key"}; }
+const std::vector<std::pair<std::string, std::string>> kReplicaEnv = {{"QUARRY_PRIMARY_KEY", "primary-key"}};
+
+// Whether the replica holds exactly what the primary holds, as far as a client can tell.
+bool sameContents(Api& a, Api& b, const std::string& name) {
+  const json x = a.everything(name), y = b.everything(name);
+  return !x.is_null() && x == y;
+}
+
+// Two servers with data directories and ports of their own.
+void testReplicaFollows() {
+  const std::string dir = tempDir("primary"), copy = tempDir("replica");
+  Program primary(dir, kPrimaryArgs);
+  Api p(primary.port, "primary-key");
+  p.post("/api/collections", {{"name", "before"}, {"dim", 64}});
+  p.post("/api/collections/before/docs", {{"docs", products(0, 1500)}});
+  p.post("/api/collections", {{"name", "small"}, {"dim", 32}, {"quantisation", "int8"}});
+  p.post("/api/collections/small/docs", {{"docs", sampleDocs()}});
+  p.post("/api/collections", {{"name", "empty"}, {"dim", 8}, {"embedder", "none"}});
+  CHECK(p.status == 201);
+
+  Program replica(copy, replicaArgs(primary.port), 0, kReplicaEnv);
+  CHECK(replica.port > 0);
+  Api r(replica.port, "replica-key");
+  CHECK(eventually([&] { return r.get("/api/replication")["behind_ms"].is_number(); }));
+  CHECK(sameContents(p, r, "before") && sameContents(p, r, "small") && r.get("/api/collections/empty")["count"] == 0);
+
+  // The same questions get the same answers, to the last digit of each score.
+  auto sameAnswers = [&](const std::string& name) {
+    for (json q : {json{{"text", "quiet mechanical keyboard"}}, json{{"text", "wireless headphones"}, {"mode", "keyword"}}, json{{"text", "walnut desk"}, {"mode", "vector"}},
+                   json{{"text", "lamp"}, {"exact", true}, {"k", 50}}, json{{"text", "speaker"}, {"filter", {{"price", {{"lt", 200}}}}}}}) {
+      const json x = p.post("/api/collections/" + name + "/search", q), y = r.post("/api/collections/" + name + "/search", q);
+      if (!x.contains("hits") || x["hits"].empty() || x["hits"] != y["hits"] || x["total"] != y["total"]) return false;
+    }
+    return true;
+  };
+  CHECK(sameAnswers("before") && sameAnswers("small"));
+
+  // Every kind of write arrives.
+  p.post("/api/collections/before/docs", {{"docs", products(1500, 1700)}});
+  p.patch("/api/collections/before/docs/sku-000010", {{"meta", {{"price", 1.25}, {"sale", true}}}});
+  p.del("/api/collections/before/docs/sku-000011");
+  p.post("/api/collections/before/docs/delete", {{"ids", {"sku-000012", "sku-000013"}}});
+  p.post("/api/collections", {{"name", "after"}, {"dim", 48}, {"metric", "l2"}});
+  p.post("/api/collections/after/docs", {{"docs", sampleDocs()}});
+  p.del("/api/collections/empty");
+  CHECK(p.status == 200);
+  CHECK(eventually([&] { return sameContents(p, r, "before") && sameContents(p, r, "after") && (r.get("/api/collections/empty"), r.status == 404); }));
+  CHECK(r.get("/api/collections/before")["count"] == 1697 && sameAnswers("before") && sameAnswers("after"));
+  CHECK(r.get("/api/collections/before/docs/sku-000010")["meta"]["price"] == 1.25);
+  // Deleted and made again with other settings, between two looks or not.
+  p.del("/api/collections/after");
+  p.post("/api/collections", {{"name", "after"}, {"dim", 16}});
+  p.post("/api/collections/after/docs", {{"docs", products(0, 3)}});
+  CHECK(eventually([&] { return r.get("/api/collections/after")["dim"] == 16 && sameContents(p, r, "after"); }));
+
+  // Writes are refused, with the address to send them to, and nothing changes.
+  const json held = r.everything("before");
+  const std::string where = "http://127.0.0.1:" + std::to_string(primary.port);
+  auto refused = [&](const json& answer) { return r.status == 403 && answer["error"].get<std::string>().find("read replica") != std::string::npos && answer["error"].get<std::string>().find(where) != std::string::npos; };
+  CHECK(refused(r.post("/api/collections", {{"name", "mine"}})));
+  CHECK(refused(r.del("/api/collections/before")));
+  CHECK(refused(r.post("/api/collections/before/docs", {{"docs", sampleDocs()}})));
+  CHECK(refused(r.post("/api/collections/before/docs/delete", {{"ids", {"sku-000001"}}})));
+  CHECK(refused(r.patch("/api/collections/before/docs/sku-000001", {{"meta", {{"price", 1}}}})));
+  CHECK(refused(r.del("/api/collections/before/docs/sku-000001")));
+  CHECK(refused(r.post("/api/collections/before/compact", json::object())));
+  CHECK(r.post("/api/admin/snapshots", {{"collection", "before"}, {"name", "s"}})["name"] == "s");
+  CHECK(refused(r.post("/api/admin/snapshots/s/restore", {{"as", "other"}})));
+  CHECK(r.everything("before") == held && r.get("/api/collections")["collections"].size() == 3);
+  // What changes no documents works as on any server.
+  CHECK(r.post("/api/collections/before/verify", json::object())["status"] == "ok" && r.post("/api/collections/small/verify", json::object())["status"] == "ok");
+  CHECK(r.post("/api/collections/before/bench", {{"queries", 20}})["runs"].size() == 6);
+
+  // The replica has keys of its own; the primary's is not one of them.
+  Api stranger(replica.port, ""), wrong(replica.port, "primary-key");
+  CHECK((stranger.post("/api/collections", {{"name", "x"}}), stranger.status == 401) && (wrong.get("/api/collections"), wrong.status == 401));
+  CHECK(stranger.get("/api/meta")["replica"] == true && p.get("/api/meta")["replica"] == false);
+  const json status = r.get("/api/admin/status")["replication"];
+  CHECK(status["role"] == "replica" && status["primary"] == where && status["connected"] == true && status["error"].is_null() && status["collections"].size() == 3);
+  CHECK(status.dump().find("primary-key") == std::string::npos && p.get("/api/replication") == (json{{"role", "primary"}}));
+
+  // With the primary gone it goes on answering, and says that it is cut off.
+  primary.stop(SIGKILL);
+  CHECK(eventually([&] { const json s = r.get("/api/replication"); return s["connected"] == false && s["error"].is_string() && s["behind_ms"] > 300; }));
+  CHECK(r.post("/api/collections/before/search", {{"text", "keyboard"}})["hits"].size() == 10);
+  const int ended = replica.stop(SIGTERM);
+  CHECK(WIFEXITED(ended) && WEXITSTATUS(ended) == 0);
+  fs::remove_all(dir);
+  fs::remove_all(copy);
+}
+
+void testReplicaCatchesUp() {
+  const std::string dir = tempDir("primary"), copy = tempDir("replica");
+  Program primary(dir, kPrimaryArgs);
+  Api p(primary.port, "primary-key");
+  p.post("/api/collections", {{"name", "shop"}, {"dim", 32}});
+  p.post("/api/collections/shop/docs", {{"docs", products(0, 400)}});
+  auto copies = [](Api& r) { return r.get("/api/replication")["collections"][0]["full_copies"].get<int>(); };
+  auto upToDate = [&](Api& r) { return eventually([&] { return r.get("/api/replication")["behind_ms"].is_number() && sameContents(p, r, "shop"); }); };
+  {
+    Program replica(copy, replicaArgs(primary.port), 0, kReplicaEnv);
+    Api r(replica.port, "replica-key");
+    CHECK(upToDate(r) && copies(r) == 1);
+    replica.stop(SIGKILL);
+  }
+  // Written while it was away, and the end of its own log cut short as it was
+  // killed: it takes up where its log ends, without copying everything again.
+  p.post("/api/collections/shop/docs", {{"docs", products(400, 700)}});
+  p.del("/api/collections/shop/docs/sku-000005");
+  fs::resize_file(copy + "/shop/docs.log", fs::file_size(copy + "/shop/docs.log") - 7);
+  {
+    Program replica(copy, replicaArgs(primary.port), 0, kReplicaEnv);
+    Api r(replica.port, "replica-key");
+    CHECK(upToDate(r) && copies(r) == 0 && r.get("/api/collections/shop")["count"] == 699);
+    CHECK(slurp(dir + "/shop/docs.log") == slurp(copy + "/shop/docs.log"));
+    replica.stop(SIGTERM);
+  }
+  // Compacted while it was away: what it has is no longer the beginning of the
+  // primary's log, so it is too far behind to go on and copies the whole.
+  p.post("/api/collections/shop/docs/delete", {{"filter", {{"price", {{"lt", 100}}}}}});
+  CHECK(p.post("/api/collections/shop/compact", json::object())["dropped"].get<int>() > 1);
+  {
+    Program replica(copy, replicaArgs(primary.port), 0, kReplicaEnv);
+    Api r(replica.port, "replica-key");
+    CHECK(upToDate(r) && copies(r) == 1);
+    CHECK(r.post("/api/collections/shop/verify", json::object())["status"] == "ok");
+
+    // Compacted under its eyes: the old copy answers until the new one is whole.
+    const size_t before = p.get("/api/collections/shop")["count"];
+    std::atomic<bool> done{false};
+    std::atomic<int> bad{0}, asked{0};
+    std::thread searching([&] {
+      Api s(replica.port, "replica-key");
+      while (!done) {
+        const json a = s.post("/api/collections/shop/search", {{"text", "desk lamp"}, {"exact", true}});
+        if (s.status != 200 || a["hits"].size() != 10 || a["total"].get<size_t>() + 20 < before) ++bad;
+        ++asked;
+      }
+    });
+    for (int i = 0; i < 3; ++i) {
+      const std::string gone = p.get("/api/collections/shop/docs?limit=1")["docs"][0]["id"];
+      p.del("/api/collections/shop/docs/" + gone);
+      p.post("/api/collections/shop/compact", json::object());
+      CHECK(eventually([&] { return copies(r) == 2 + i; }) && upToDate(r));
+    }
+    done = true;
+    searching.join();
+    CHECK(bad == 0 && asked > 0);
+    CHECK(!fs::exists(copy + "/.quarry/incoming-shop") && !fs::exists(copy + "/.quarry/dropped-shop"));
+  }
+  fs::remove_all(dir);
+  fs::remove_all(copy);
+}
+
+void testReplicaAfterPrimaryCrash() {
+  const std::string dir = tempDir("primary"), copy = tempDir("replica"), log = dir + "/shop/docs.log";
+  auto primary = std::make_unique<Program>(dir, kPrimaryArgs);
+  const int port = primary->port;
+  auto restart = [&] { primary.reset(); primary = std::make_unique<Program>(dir, kPrimaryArgs, port); return primary->port == port; };
+  Api p(port, "primary-key");
+  p.post("/api/collections", {{"name", "shop"}, {"dim", 32}});
+  p.post("/api/collections/shop/docs", {{"docs", products(0, 50)}});
+  Program replica(copy, replicaArgs(port), 0, kReplicaEnv);
+  Api r(replica.port, "replica-key");
+  auto same = [&] { return eventually([&] { return sameContents(p, r, "shop"); }); };
+  CHECK(same());
+
+  // Killed in the middle of writing, several times. Whatever the primary has
+  // afterwards the replica has, and that includes all it had acknowledged.
+  size_t next = 50;
+  for (int run = 0; run < 4; ++run) {
+    std::atomic<size_t> acknowledged{next};
+    std::thread writing([&] {
+      Api w(port, "primary-key");
+      for (size_t i = next;; i += 5) {
+        w.post("/api/collections/shop/docs", {{"docs", products(i, i + 5)}});
+        if (w.status != 200) return;
+        acknowledged = i + 5;
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150 + 60 * run));
+    primary->stop(SIGKILL);
+    writing.join();
+    CHECK(restart() && same());
+    for (size_t i = 0; i < acknowledged; ++i)
+      if (r.get("/api/collections/shop/docs/" + demo::product(i)["id"].get<std::string>()), r.status != 200) { CHECK(!"an acknowledged document is missing"); break; }
+    next = acknowledged;
+  }
+
+  // The primary comes back without the last documents, as after losing power
+  // with a disk that had not written what it said it had.
+  p.post("/api/collections/shop/docs", {{"docs", json::array({{{"id", "lost"}, {"text", "this one will be lost"}}})}});
+  CHECK(eventually([&] { return r.get("/api/collections/shop/docs/lost"), r.status == 200; }));
+  auto loseEnd = [&] {
+    uint64_t start = 0, end = 0;
+    primary->stop(SIGKILL);
+    Wal::scan(log, [&](std::string_view, uint64_t at) { start = end; end = at; });
+    fs::resize_file(log, start);
+  };
+  loseEnd();
+  CHECK(restart());
+  CHECK(eventually([&] { return r.get("/api/collections/shop/docs/lost"), r.status == 404; }) && same());
+
+  // The same, and by the time the replica looks again its log is as long as
+  // before, or longer, with other documents in it.
+  p.post("/api/collections/shop/docs", {{"docs", json::array({{{"id", "lost"}, {"text", "this one will be lost"}}})}});
+  CHECK(eventually([&] { return r.get("/api/collections/shop/docs/lost"), r.status == 200; }));
+  loseEnd();
+  {
+    Database db(dir);
+    db.get("shop")->upsert(json::array({{{"id", "kept"}, {"text", "this one was kept"}}}));
+    db.get("shop")->upsert(products(5000, 5020));
+  }
+  CHECK(restart());
+  CHECK(eventually([&] { return r.get("/api/collections/shop/docs/kept"), r.status == 200; }) && same());
+  CHECK((r.get("/api/collections/shop/docs/lost"), r.status == 404) && r.post("/api/collections/shop/verify", json::object())["status"] == "ok");
+
+  // A collection that the primary can no longer load was not deleted there.
+  primary->stop(SIGTERM);
+  const std::string settings = slurp(dir + "/shop/config.json");
+  { std::ofstream f(dir + "/shop/config.json"); f << "{"; }
+  CHECK(restart() && (p.get("/api/collections/shop"), p.status == 404));
+  CHECK(eventually([&] { return r.get("/api/replication")["connected"] == true; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  CHECK((r.get("/api/collections/shop/docs/kept"), r.status == 200));
+  primary.reset();
+  replica.stop(SIGKILL);
+  fs::remove_all(dir);
+  fs::remove_all(copy);
+}
+
+// Who may follow, and which data directory may become a copy.
+void testReplicaAccess() {
+  const std::string dir = tempDir("primary"), copy = tempDir("replica");
+  {
+    Database db(dir);
+    Admin admin(dir);
+    db.create(Database::parseConfig({{"name", "c"}, {"dim", 16}}))->upsert(sampleDocs());
+    const uint32_t settings = settingsChecksum(db.get("c")->config());
+    const std::string log = "/api/admin/replication/c/log?from=0&crc=0&settings=" + std::to_string(settings);
+    ServerOptions opt;
+    opt.admin = &admin;
+    Running srv(db, opt);
+    Api open(srv.port, "");
+    // Without a key anyone could ask, so nobody is answered.
+    for (const std::string& path : {std::string("/api/admin/replication"), log}) CHECK(open.get(path)["error"].get<std::string>().find("has no key") != std::string::npos && open.status == 403);
+    const auto [w, writeKey] = admin.keys.create("replica", Role::Write, false);
+    const auto [o, readKey] = admin.keys.create("reader", Role::Read, false);
+    Api reader(srv.port, readKey), good(srv.port, writeKey);
+    for (const std::string& path : {std::string("/api/admin/replication"), log}) {
+      CHECK((open.get(path), open.status == 401) && (reader.get(path), reader.status == 403));
+      good.take(good.cli.Get(path));
+      CHECK(good.status == 200);
+    }
+    const auto whole = good.cli.Get(log);
+    CHECK(whole && whole->body == slurp(dir + "/c/docs.log") && whole->get_header_value("X-Quarry-Log-Bytes") == std::to_string(whole->body.size()));
+    const std::string tail = "&settings=" + std::to_string(settings);
+    const std::string n = std::to_string(whole->body.size()), crc = std::to_string(crc32(whole->body.data(), whole->body.size()));
+    const auto end = good.cli.Get("/api/admin/replication/c/log?from=" + n + "&crc=" + crc + tail);
+    CHECK(end && end->status == 200 && end->body.empty());
+    for (const std::string& query : {"from=" + n + "&crc=1" + tail, "from=99999999&crc=" + crc + tail, std::string("from=0&crc=5") + tail, std::string("from=0&crc=0&settings=1")})
+      CHECK((good.get("/api/admin/replication/c/log?" + query), good.status == 409));
+    for (const char* query : {"", "from=-1&crc=0&settings=0", "from=0&crc=4294967296&settings=0", "from=x&crc=0&settings=0", "from=0&crc=0&settings=0&wait=1"})
+      CHECK((good.get(std::string("/api/admin/replication/c/log?") + query), good.status == 400));
+    CHECK((good.get("/api/admin/replication/none/log?from=0&crc=0&settings=0"), good.status == 404));
+    CHECK(reader.get("/api/replication") == (json{{"role", "primary"}}) && reader.status == 200);
+
+    // A replica with a key that will not do says so, and has nothing.
+    for (const auto& [key, reason] : {std::pair<std::string, std::string>{"wrong", "does not accept the key"}, {readKey, "read-only"}}) {
+      Database mine(tempDir("refused"));
+      PrimaryAddress at = PrimaryAddress::parse("127.0.0.1:" + std::to_string(srv.port));
+      at.key = key;
+      Replica replica(mine, at);
+      replica.start();
+      CHECK(eventually([&] { const json s = replica.status(); return s["error"].is_string() && s["error"].get<std::string>().find(reason) != std::string::npos; }));
+      const json s = replica.status();
+      CHECK(s["connected"] == false && s["behind_ms"].is_null() && mine.list().empty() && s.dump().find(key + "\"") == std::string::npos);
+      replica.stop();
+      fs::remove_all(mine.dir());
+    }
+  }
+
+  CHECK(PrimaryAddress::parse("http://Example.com:80/").url() == "http://example.com:80" && PrimaryAddress::parse("[::1]:7700").url() == "http://[::1]:7700");
+  for (const char* bad : {"", "host", "https://host:1", "host:0", "host:port", "[::1]", "::1", "host:1/path", "user@host:1"}) CHECK_THROWS(PrimaryAddress::parse(bad));
+
+  // A directory with collections of its own is never taken over.
+  const PrimaryAddress at = PrimaryAddress::parse("127.0.0.1:1");
+  {
+    Database own(dir);
+    CHECK_THROWS(Replica::claim(own, at));
+    CHECK(own.get("c")->count() == 5 && !Replica::release(own));
+  }
+  {
+    Database fresh(copy);
+    Replica::claim(fresh, at);
+    fresh.create(Database::parseConfig({{"name", "copied"}, {"dim", 16}}));
+    Replica::claim(fresh, at);   // started again
+    // Started as an ordinary server it keeps its data and takes writes, and
+    // from then on it is not for following any more.
+    CHECK(Replica::release(fresh) && !Replica::release(fresh));
+    CHECK_THROWS(Replica::claim(fresh, at));
+  }
+  fs::remove_all(dir);
+  fs::remove_all(copy);
 }
 
 // Reading a log in parts, and what a follower does not accept.
@@ -3796,6 +4153,9 @@ void testLogParts() {
 }
 
 int main(int argc, char** argv) {
+  // Some tests kill a server that a client here is talking to, whose next write
+  // then fails. That is an error to look at, not a reason to end.
+  std::signal(SIGPIPE, SIG_IGN);
   const std::string only = argc > 1 ? argv[1] : "";   // run the tests whose name contains this
   std::vector<std::pair<const char*, std::function<void()>>> tests = {
     {"distance functions", testVecmath},
@@ -3886,6 +4246,10 @@ int main(int argc, char** argv) {
     {"embedding model: batches, cache and what is never sent", testEmbeddingBatches},
     {"embedding model: every way the endpoint can fail", testEmbeddingFailures},
     {"embedding model: who may be called and who gets the key", testEmbeddingPolicy},
+    {"replica: follows every kind of write, answers the same and refuses writes", testReplicaFollows},
+    {"replica: catches up after a stop, copies in full when too far behind", testReplicaCatchesUp},
+    {"replica: agrees with a primary that was killed or lost data", testReplicaAfterPrimaryCrash},
+    {"replica: who may follow, and into which directory", testReplicaAccess},
     {"replica: a log read in parts is the same log", testLogParts},
   };
   size_t ran = 0;

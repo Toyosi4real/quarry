@@ -43,6 +43,11 @@ const char* kHelp =
     "                   let collections call an embedding model there (http); may be\n"
     "                   repeated. Without it only this machine may be called. The key\n"
     "                   in QUARRY_EMBED_KEY is sent to the hosts named here only\n"
+    "  --replica-of <host:port>\n"
+    "                   follow the server there (its primary): hold a copy of all its\n"
+    "                   collections, keep up with it, answer searches and take no\n"
+    "                   writes. Needs a read-write key of the primary in\n"
+    "                   QUARRY_PRIMARY_KEY and a data directory of its own\n"
     "  --demo           load a sample product catalogue if none exists\n"
     "  --demo-size <n>  products in the sample catalogue (default 12000)\n"
     "\n"
@@ -87,6 +92,7 @@ int serve(Args& a) {
   size_t demoSize = 12000;
   AuditLimits audit;
   EmbedPolicy embeds;
+  std::optional<PrimaryAddress> primary;
   while (a.more()) {
     std::string f = a.next();
     if (f == "--help" || f == "-h") { std::fputs(kHelp, stdout); return 0; }
@@ -110,6 +116,11 @@ int serve(Args& a) {
       if (!Endpoint::parsePlace(place, e)) { std::fprintf(stderr, "quarry: --embed-host must be a host and port such as 10.0.0.5:8080, got '%s'\n", place.c_str()); return 2; }
       embeds.places.push_back(e.place());
     }
+    else if (f == "--replica-of") {
+      const std::string where = a.filled(f);
+      try { primary = PrimaryAddress::parse(where); }
+      catch (const std::invalid_argument& e) { std::fprintf(stderr, "quarry: --replica-of %s\n", e.what()); return 2; }
+    }
     else if (f == "--demo") demoMode = true;
     else if (f == "--demo-size") demoSize = size_t(a.number(f, 100, 1000000));
     else { std::fprintf(stderr, "quarry: unknown option '%s' (see quarry --help)\n", f.c_str()); return 2; }
@@ -127,11 +138,29 @@ int serve(Args& a) {
     if (embeds.places.empty()) std::fprintf(stderr, "quarry: QUARRY_EMBED_KEY is set but not used: name the endpoint it is for with --embed-host\n");
   }
 
+  if (primary) {
+    if (memory) { std::fprintf(stderr, "quarry: a replica keeps its copy on disk, so --replica-of cannot be used with --memory\n"); return 2; }
+    if (demoMode) { std::fprintf(stderr, "quarry: a replica holds only what its primary holds, so --replica-of cannot be used with --demo\n"); return 2; }
+    const char* theirs = std::getenv("QUARRY_PRIMARY_KEY");
+    primary->key = theirs ? theirs : "";
+    if (primary->key.empty() || primary->key.find_first_of("\r\n") != std::string::npos) {
+      std::fprintf(stderr, "quarry: --replica-of needs a read-write key of the primary, on a single line, in QUARRY_PRIMARY_KEY\n");
+      return 2;
+    }
+  }
+
   std::unique_ptr<Database> db;
   try {
     db = std::make_unique<Database>(memory ? std::string() : data, embeds);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "quarry: cannot open %s: %s\n", data.c_str(), e.what());
+    return 1;
+  }
+  try {
+    if (primary) Replica::claim(*db, *primary);
+    else if (Replica::release(*db)) std::printf("the data in %s was a replica's copy; from now on it is this server's own and takes writes\n", data.c_str());
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "quarry: %s\n", e.what());
     return 1;
   }
   for (auto& c : db->list()) {
@@ -162,6 +191,9 @@ int serve(Args& a) {
   opt.demo = demoMode;
   opt.demoTarget = &demoTarget;
   opt.version = QUARRY_VERSION;
+  std::unique_ptr<Replica> replica;
+  if (primary) replica = std::make_unique<Replica>(*db, *primary);
+  opt.replica = replica.get();
   httplib::Server svr;
   buildServer(svr, *db, opt);
 
@@ -227,11 +259,16 @@ int serve(Args& a) {
   if (const size_t n = admin->keys.size()) std::printf("the API requires one of %zu stored key%s\n", n, n == 1 ? "" : "s");
   if (key.empty() && admin->keys.size() == 0 && !opt.localOnly)
     std::printf("warning: no key is set, so anyone who can reach %s can read, change and delete everything; start with --key or make a key on the Admin page\n", host.c_str());
+  if (replica) {
+    std::printf("following %s; writes are refused here\n", replica->primary().c_str());
+    replica->start();
+  }
   std::fflush(stdout);
   svr.listen_after_bind();
 
   stopRequested = true;
   watcher.join();
+  if (replica) replica->stop();
   saver.join();
   if (loader.joinable()) loader.join();
   try { admin->saveStats(); }

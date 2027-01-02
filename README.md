@@ -24,6 +24,7 @@ Every product that puts a language model on top of private data needs retrieval:
 - **API keys with roles**: read-only keys that can search and fetch, read-write keys that can also index, delete and manage. A key is shown once and stored only as a hash. With no keys the server is open; with one, every call needs a key.
 - **Integrity checks**: one call reads a collection back (every link in the graph, every checksum in the log, the saved graph) and says what, if anything, is wrong.
 - **Snapshots**: a full copy of a collection taken while it keeps answering searches, restored later under a new name.
+- **Read replicas**: a second server can follow the first, keep a copy of all its collections and answer searches from it, a fraction of a second behind. See [Read replicas](#read-replicas).
 - **Server status and a slow query log**: uptime, memory, data size, request counts and timing percentiles for every route, and the slowest recent searches with the plan that answered them. Counts, timings and slow searches are kept across restarts.
 - **Audit trail**: every admin action, who did it and whether it worked, kept across restarts in files that never outgrow the size you set.
 - **Built-in benchmark**: accuracy against an exact scan, and query time, at several effort settings, on the collection you have loaded.
@@ -47,7 +48,7 @@ Open http://127.0.0.1:7700. `--demo` loads a generated catalogue of 12,000 produ
 quarry serve [--port 7700] [--host 127.0.0.1] [--data ./quarry-data]
              [--memory] [--key <secret>] [--demo] [--demo-size <n>]
              [--audit-size <megabytes>] [--audit-files <n>]
-             [--embed-host <host:port>]
+             [--embed-host <host:port>] [--replica-of <host:port>]
 quarry bench [--n 50000] [--dim 128] [--k 10] [--quantisation int8]
 ```
 
@@ -136,6 +137,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `POST /api/collections/{name}/compact` | Reclaim space from deletes; reports documents, entries and sizes before and after |
 | `POST /api/collections/{name}/verify` | Check the collection against its files, changing nothing |
 | `POST /api/collections/{name}/snapshot` | Save the graph now |
+| `GET /api/replication` | Whether this server is a primary or a replica; for a replica, what it follows and how far behind it is |
 | `GET` `POST /api/admin/keys` | List keys; create one with `name` and `role` (`read` or `write`) |
 | `DELETE /api/admin/keys/{id}` | Revoke a key |
 | `GET` `POST /api/admin/snapshots` | List snapshots; take one of `collection`, optionally with a `name` |
@@ -145,6 +147,7 @@ In the console, every result has a "Why this result?" panel showing the same bre
 | `GET` `DELETE /api/admin/slow` | The slowest recent searches; clear them |
 | `GET` `POST /api/admin/settings` | Read or set `slow_query_ms` |
 | `GET /api/admin/audit?limit=100` | Admin actions, newest first, and the period and disk space the kept ones cover (`retained`) |
+| `GET /api/admin/replication`, `GET /api/admin/replication/{name}/log` | What a replica reads: the collections, and the log of one from a given place |
 
 Errors are `{"error": "..."}` with status 400, 401, 403, 404, 405, 409, 413, 429, 500 or 502 (the embedding model could not be reached or gave no usable answer).
 
@@ -203,6 +206,31 @@ Vectors are most of the memory a collection takes. With `"quantisation": "int8"`
 - The benchmark of such a collection, in the console and the API, gives the accuracy of the same graph walked by full vectors beside its own.
 
 It is set when the collection is created, like the other settings. The full vectors need a file to be in, so a server started with `--memory` refuses it.
+
+## Read replicas
+
+A replica is a second Quarry server that holds a copy of every collection of a first one, its primary, and keeps up with it. It answers searches and takes no writes, so reads can be spread over machines, and there is a copy when the primary is down.
+
+```bash
+# The primary needs a key. This one is given at the start; one made on the Admin page does as well.
+QUARRY_KEY=<key> quarry serve --host 10.0.0.5 --data ./primary
+
+# On another machine, or on this one with another --port.
+QUARRY_PRIMARY_KEY=<key> quarry serve --replica-of 10.0.0.5:7700 --data ./replica
+```
+
+- **How it follows**: about five times a second it asks the primary for what is new in the log of each collection and applies those records in the same order, so its `docs.log` is the primary's byte for byte. Collections created and deleted on the primary come and go here too. The primary gives out only what has reached its disk.
+- **What a reader gets**: eventual consistency. Each collection is as the primary's was a moment ago, never a mixture or a different order of writes, but a write acknowledged by the primary may not be here yet. A program that must read what it has just written should read from the primary. Two collections may be at slightly different moments.
+- **How far behind**: `GET /api/replication` has `behind_ms`. Every write the primary had acknowledged that long ago is here. It grows while the primary cannot be reached or there is much to catch up with, and is `null` until the replica has caught up once since it started. Between two servers on one Apple M4, writing one document at a time to a collection of 3,000, a write could be read from the replica after 124 ms (median of 300; 95th percentile 201 ms, longest 210 ms). Across a network, or while many documents are written, it takes longer. A benchmark run on the replica holds it up until it is done.
+- **Writes** are answered with `403` and the address of the primary. So is compaction, which the replica gets from the primary, and restoring a snapshot. Searching, fetching, verifying, benchmarks and taking snapshots work as usual.
+- **After a stop** the replica carries on from the end of its own log. With each request it says how long that is and gives a CRC-32 checksum of all of it, and the primary answers only if its own log begins the same way. If it does not, the replica copies that collection from the start. That happens when the primary has compacted it, or has come back from a crash without the end of its log. Until the copy is complete the old one goes on answering, which for that time takes memory and disk for both.
+- **Same results**: keyword searches, exact scans and filters give what the primary gives. The graph is built here from the same documents in the same order. One that the primary loaded from a saved file and then added to may have other links, so an approximate search may now and then differ in a hit, as it may after a restart.
+
+**Keys.** The replica sends the key in `QUARRY_PRIMARY_KEY` with every request, as `Authorization: Bearer`, and the primary checks it as it does any other. It must be a read-write key, as a log holds deleted documents until it is compacted, and a read-only key may not see those. A primary without any key gives its logs to nobody. The key and the documents travel unencrypted, and nothing proves to the replica that it is talking to the right server, so keep the two on a private network or put a tunnel between them. Keys are not copied: the replica has its own, and is open until it is given one.
+
+**Data directory.** A replica deletes and replaces collections to match its primary, so it refuses to start on a directory that holds collections of its own. To turn a replica into an ordinary server, for example because the primary is lost, stop it and start it on the same directory without `--replica-of`. It then has every write it had copied, takes new ones, and cannot be made to follow again with that directory. Nothing does this by itself: there is no automatic failover.
+
+A collection that [calls an embedding model](#calling-an-embedding-model) has the replica call it for the text of a query, so the replica must be able to reach that address and may need its own `--embed-host`.
 
 ## Administration
 
@@ -303,6 +331,7 @@ src/
   collection.hpp  ties the above together: query planning, fusion, explanations, compaction, integrity checks
   db.hpp          collections on disk
   admin.hpp       API keys, audit trail, snapshots, request timings, slow query log
+  replica.hpp     following another server and copying its logs
   server.hpp      HTTP API, access control and the embedded console
   main.cpp        command line
 ui/               console (plain HTML, CSS and JavaScript, compiled into the binary)
@@ -327,13 +356,13 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQUARRY_SANITIZE=add
 cmake --build build-asan && ctest --test-dir build-asan --output-on-failure
 ```
 
-They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, a stand-in embedding model that finds documents sharing no word with the query and fails in every way the client handles, facets, the collection map, and the HTTP API's status codes. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
+They cover distance functions, graph accuracy against brute force, BM25 ranking, filters, hybrid fusion, explanations whose parts add up to the reported score in every mode and plan, log recovery from torn and corrupted tails, snapshot restore, compaction that leaves every result exactly as it was, quantised collections that give the same exact results as full ones through writes, compaction and restarts, a stand-in embedding model that finds documents sharing no word with the query and fails in every way the client handles, facets, the collection map, and the HTTP API's status codes. For replicas: separate servers on ports and data directories of their own, where every kind of write arrives and is refused when sent to the replica, searches give the same scores, a replica that was killed catches up, one left behind by a compaction copies everything while it goes on answering, and a primary killed while writing, or back without the end of its log, ends up with a replica that agrees with it. For administration: SHA-256 against published vectors, keys kept only as hashes, 401 and 403 on every kind of route for each role, integrity checks that find a flipped byte in the log or the graph file, snapshots that restore to identical answers and refuse damaged files and unsafe names, request counts and a slow query log that are still there after the server is stopped and started again, and an audit trail that survives a restart and a torn write and stays under its size limit through thousands of entries.
 
 ## Limits
 
 - **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, [have a model called](#calling-an-embedding-model), or compute embeddings yourself and send them as `vector`.
 - **Calling a model has not been tried with a real provider**, only with a stand-in, and works over plain `http://` only.
-- One process, one machine, everything in memory. No replication or sharding.
+- Each server holds everything in memory. No sharding. [Replicas](#read-replicas) spread reads, not writes, run a little behind, and do not take over by themselves when the primary fails.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Keys are sent in clear text; put TLS in front of the server for anything beyond a private network. Until the first key is made, anyone who can reach the server can make it.
 - 8-bit quantisation shrinks the vectors only. The graph, texts and metadata stay in memory as they are, and adding a document still writes its full vector to the log.

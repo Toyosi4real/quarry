@@ -53,9 +53,10 @@ class Database {
     }
     fs::create_directories(dir_ + "/.quarry");
     lock_ = std::make_unique<DirectoryLock>(dir_ + "/.quarry/lock");
-    std::vector<fs::path> dropped;   // left by a deletion that was interrupted
+    std::vector<fs::path> dropped;   // left by a deletion, or a copy of a primary's collection, that was interrupted
     for (const auto& entry : fs::directory_iterator(dir_ + "/.quarry"))
-      if (entry.path().filename().string().rfind("dropped-", 0) == 0) dropped.push_back(entry.path());
+      for (const char* kind : {"dropped-", "incoming-"})
+        if (entry.path().filename().string().rfind(kind, 0) == 0) dropped.push_back(entry.path());
     for (const auto& path : dropped) { std::error_code ec; fs::remove_all(path, ec); }
     for (const auto& entry : fs::directory_iterator(dir_)) {
       if (!entry.is_directory()) continue;
@@ -185,6 +186,40 @@ class Database {
     held_.erase(cfg.name);
     collections_[cfg.name] = c;
     return c;
+  }
+
+  // Starts an empty collection out of sight, to be filled and then put in place
+  // with install(). Left behind, it is removed at the next start.
+  std::shared_ptr<Collection> stage(const Config& cfg) {
+    const std::string path = dir_ + "/.quarry/incoming-" + cfg.name;
+    fs::remove_all(path);
+    fs::create_directories(path);
+    writeFileAtomically(path + "/config.json", cfg.toJson().dump(2) + "\n");
+    return std::make_shared<Collection>(cfg, path, embeds_);
+  }
+
+  // Removes the files of a staged collection that is not wanted after all.
+  void unstage(const std::string& name) {
+    std::error_code ec;
+    fs::remove_all(dir_ + "/.quarry/incoming-" + name, ec);
+  }
+
+  // Puts a staged collection where it belongs, in place of the one of that name
+  // if there is one. That one answers until the moment they change places, and
+  // requests that still hold it can finish.
+  void install(const std::shared_ptr<Collection>& staged) {
+    const std::string name = staged->config().name, path = dir_ + "/" + name, aside = dir_ + "/.quarry/dropped-" + name;
+    if (const auto old = find(name)) old->close();
+    fs::remove_all(aside);
+    if (fs::exists(path)) fs::rename(path, aside);
+    staged->moveTo(path);
+    syncDirectory(dir_);
+    {
+      std::lock_guard lk(mu_);
+      collections_[name] = staged;
+    }
+    std::error_code ec;
+    fs::remove_all(aside, ec);
   }
 
   std::shared_ptr<Collection> find(const std::string& name) const {

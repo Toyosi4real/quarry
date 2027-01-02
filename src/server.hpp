@@ -10,6 +10,7 @@
 #include <httplib.h>
 
 #include "admin.hpp"
+#include "replica.hpp"
 
 namespace quarry {
 
@@ -25,9 +26,22 @@ struct ServerOptions {
   bool demo = false;
   std::atomic<size_t>* demoTarget = nullptr;
   std::string version;
+  const Replica* replica = nullptr;      // set when this server follows a primary, and takes no writes of its own
 };
 
 struct TooBusy : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Refused : std::runtime_error { using std::runtime_error::runtime_error; };
+
+// The calls that change documents or collections, which a replica does not
+// take: what it holds is what its primary holds. Compaction is one, as it
+// writes another log than the primary's.
+inline bool changesData(std::string_view route) {
+  for (const char* r : {"POST /api/collections", "DELETE /api/collections/{name}", "POST /api/collections/{name}/docs", "POST /api/collections/{name}/docs/delete",
+                        "PATCH /api/collections/{name}/docs/{id}", "DELETE /api/collections/{name}/docs/{id}", "POST /api/collections/{name}/compact",
+                        "POST /api/admin/snapshots/{name}/restore"})
+    if (route == r) return true;
+  return false;
+}
 
 // How deeply lists and objects are nested in a JSON text, found by counting
 // brackets outside strings. Copying, comparing and writing a JSON value all
@@ -139,12 +153,16 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   };
 
   // Every API handler returns JSON; errors become a status and {"error": "..."}.
-  // `route` names it in the request counts, with the time each call took.
+  // `route` names it in the request counts, with the time each call took. One
+  // that answers with something else than JSON returns kAnswered.
+  const json kAnswered(json::value_t::discarded);
+  const Replica* replica = opt.replica;
   auto routes = std::make_shared<std::vector<std::string>>();
-  auto api = [fail, admin, routes](const char* route, std::function<json(const Request&, Response&)> fn) {
+  auto api = [fail, admin, routes, replica](const char* route, std::function<json(const Request&, Response&)> fn) {
     routes->push_back(route);
     RouteStats* stats = &admin->metrics.route(route);
-    return [fn, fail, stats](const Request& req, Response& res) {
+    const bool refused = replica && changesData(route);
+    return [fn, fail, stats, refused, replica](const Request& req, Response& res) {
       const auto t0 = std::chrono::steady_clock::now();
       struct Timed {
         RouteStats* stats; const Response& res; std::chrono::steady_clock::time_point t0;
@@ -153,11 +171,13 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
         }
       } timed{stats, res, t0};
       try {
+        if (refused) throw Refused("this server is a read replica and takes no changes; send them to its primary at " + replica->primary());
         json out = fn(req, res);
-        res.set_content(out.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
+        if (!out.is_discarded()) res.set_content(out.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
       } catch (const NotFound& e) { fail(res, 404, e.what());
       } catch (const Conflict& e) { fail(res, 409, e.what());
       } catch (const TooBusy& e) { fail(res, 429, e.what());
+      } catch (const Refused& e) { fail(res, 403, e.what());
       } catch (const EmbedFailed& e) { fail(res, 502, e.what());
       } catch (const std::invalid_argument& e) { fail(res, 400, e.what());
       } catch (const json::parse_error& e) { fail(res, 400, "the request body is not valid JSON: " + whereJsonBroke(e.what()));
@@ -336,7 +356,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     const Caller who = identify(req);
     return json{{"name", "quarry"}, {"version", version}, {"demo", demo},
                 {"demo_target", demoTarget ? demoTarget->load() : 0}, {"needs_key", enforced()}, {"uptime_s", up},
-                {"role", who.role == Role::None ? json() : json(roleName(who.role))},
+                {"role", who.role == Role::None ? json() : json(roleName(who.role))}, {"replica", replica != nullptr},
                 {"key", who.kind == "key" ? json{{"id", who.id}, {"name", who.name}} : json()}};
   }));
 
@@ -503,6 +523,47 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
     });
   }));
 
+  // ---- replication ----
+
+  // Any key may ask how fresh the answers of this server are.
+  svr.Get("/api/replication", api("GET /api/replication", [replica](const Request&, Response&) {
+    return replica ? replica->status() : json{{"role", "primary"}};
+  }));
+
+  // What a replica reads. A log holds deleted documents until it is compacted,
+  // so a read-only key is not enough, and a server that asks nobody for a key
+  // does not hand its logs out at all.
+  auto forReplicas = [enforced] {
+    if (!enforced()) throw Refused("this server has no key, and only gives its logs to replicas that send one; start it with --key or make a key on the Admin page");
+  };
+
+  svr.Get("/api/admin/replication", api("GET /api/admin/replication", [&db, forReplicas](const Request&, Response&) {
+    forReplicas();
+    json out = {{"collections", json::array()}, {"unavailable", json::array()}};
+    for (const auto& c : db.list()) out["collections"].push_back(c->config().toJson());
+    for (const auto& [folder, reason] : db.skipped()) out["unavailable"].push_back(folder);
+    return out;
+  }));
+
+  svr.Get("/api/admin/replication/([^/]+)/log", api("GET /api/admin/replication/{name}/log", [&db, onlyParams, forReplicas, kAnswered](const Request& req, Response& res) {
+    forReplicas();
+    onlyParams(req, {"from", "crc", "settings"});
+    auto number = [&req](const char* name, uint64_t most) {
+      const std::string s = req.get_param_value(name);
+      if (s.empty() || s.size() > 19 || s.find_first_not_of("0123456789") != std::string::npos || std::stoull(s) > most)
+        throw std::invalid_argument(std::string("'") + name + "' must be a whole number from 0 to " + std::to_string(most));
+      return std::stoull(s);
+    };
+    const Collection::Place from{number("from", uint64_t(std::numeric_limits<int64_t>::max())), uint32_t(number("crc", UINT32_MAX))};
+    const auto c = db.get(req.matches[1]);
+    if (number("settings", UINT32_MAX) != settingsChecksum(c->config())) throw Conflict("the settings of this collection are not the ones given");
+    Collection::LogPart part = c->logAfter(from, Replica::kPart);
+    if (!part.follows) throw Conflict("the log does not begin with the " + std::to_string(from.bytes) + " bytes described; read it from the start");
+    res.set_header("X-Quarry-Log-Bytes", std::to_string(part.logBytes));
+    res.set_content(std::move(part.records), "application/octet-stream");
+    return kAnswered;
+  }));
+
   // ---- administration: keys and the audit trail ----
 
   const bool startKey = !key.empty();
@@ -607,7 +668,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
   // ---- administration: status, slow queries, settings ----
 
   const std::string dataDir = db.dir();
-  svr.Get("/api/admin/status", api("GET /api/admin/status", [&db, admin, enforced, startKey, version, dataDir](const Request&, Response&) {
+  svr.Get("/api/admin/status", api("GET /api/admin/status", [&db, admin, enforced, startKey, version, dataDir, replica](const Request&, Response&) {
     const auto up = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
     uint64_t engine = 0, documents = 0, deleted = 0;
     size_t collections = 0;
@@ -624,6 +685,7 @@ inline void buildServer(httplib::Server& svr, Database& db, const ServerOptions&
                 {"data", {{"persistent", !dataDir.empty()}, {"dir", dataDir}, {"bytes", directoryBytes(dataDir)},
                           {"snapshots_bytes", directoryBytes(admin->snapshots.dir())}, {"snapshots", admin->snapshots.list().size()}}},
                 {"collections", {{"count", collections}, {"documents", documents}, {"deleted", deleted}}},
+                {"replication", replica ? replica->status() : json{{"role", "primary"}}},
                 {"requests", admin->metrics.toJson()},
                 {"access", {{"enforced", enforced()}, {"keys", admin->keys.size()}, {"read_keys", admin->keys.count(Role::Read)},
                             {"write_keys", admin->keys.count(Role::Write)}, {"server_key", startKey}}},
