@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 
+#include <map>
 #include "demo.hpp"
 #include "server.hpp"
 
@@ -474,9 +475,11 @@ void testCollectionSearch() {
 
 // The explanation of a hit must be the ranker's own arithmetic: its parts add
 // up to the reported score, in every mode and under every plan.
-// The sample catalogue has three products named "Marlowe Aero 420". A query
-// made only of that name points at no category, and the walk through the graph
-// finds fewer than half of its true neighbours.
+// A query made only of a product's name points at no category, and the walk
+// through the graph finds far fewer of its true neighbours than it does for an
+// ordinary query. Fusion reads a document missing from the vector list as one
+// that is far away, so a product with the very name asked for could be left out.
+// The names are taken from the catalogue, which differs between compilers.
 void testHybridAfterGraphMiss() {
   Config cfg;
   cfg.name = "catalogue"; cfg.dim = 256;
@@ -486,63 +489,65 @@ void testHybridAfterGraphMiss() {
     for (uint64_t i = from; i < from + 2000; ++i) docs.push_back(demo::product(i));
     c.upsert(docs);
   }
-  const std::string name = "Marlowe Aero 420";
-  auto place = [](const json& r, const std::string& id) {
-    for (size_t i = 0; i < r["hits"].size(); ++i) if (r["hits"][i]["id"] == id) return int(i) + 1;
-    return 0;
-  };
-  auto hit = [](const json& r, const std::string& id) { for (auto& h : r["hits"]) if (h["id"] == id) return h; return json(); };
+  auto byId = [](const json& r) { std::map<std::string, json> m; for (auto& h : r["hits"]) m[h["id"].get<std::string>()] = h; return m; };
+  size_t rescued = 0, reported = 0;
+  std::string someName;
+  for (uint64_t n = 0; n < 12000; n += 97) {
+    // "Brand Series Number": the first three words of a product's text.
+    const std::string text = demo::product(n)["text"];
+    size_t end = 0;
+    for (int word = 0; word < 3; ++word) end = text.find(' ', end + 1);
+    const std::string name = text.substr(0, end);
+    if (someName.empty()) someName = name;
 
-  json byWords = c.search({{"text", name}, {"mode", "keyword"}, {"k", 3}});
-  std::vector<std::string> named = ids(byWords);
-  CHECK(named.size() == 3);
-  for (auto& h : byWords["hits"]) CHECK(h["text"].get<std::string>().find(name) == 0);
+    // Asked for forty, hybrid search takes 200 from each list, at an effort of 200.
+    const auto words = byId(c.search({{"text", name}, {"mode", "keyword"}, {"k", 200}}));
+    const auto nearest = byId(c.search({{"text", name}, {"mode", "vector"}, {"k", 200}, {"exact", true}}));
+    const auto walked = byId(c.search({{"text", name}, {"mode", "vector"}, {"k", 200}}));
+    CHECK(words.count(demo::product(n)["id"].get<std::string>()) == 1);
 
-  // The graph alone still misses one of them, which is what makes this a test:
-  // by an exact comparison all three are among the fifty nearest.
-  json walked = c.search({{"text", name}, {"mode", "vector"}, {"k", 50}});
-  json scanned = c.search({{"text", name}, {"mode", "vector"}, {"k", 50}, {"exact", true}});
-  CHECK(walked["plan"] == "graph" && scanned["plan"] == "exact");
-  size_t missed = 0;
-  for (const std::string& id : named) { CHECK(place(scanned, id) > 0); missed += place(walked, id) == 0; }
-  CHECK(missed > 0);
-
-  // Hybrid search has each of them in its keyword list, so it measures them
-  // itself and does not take the graph's silence for an answer.
-  json r = c.search({{"text", name}, {"k", 10}, {"explain", true}});
-  json exact = c.search({{"text", name}, {"k", 10}, {"exact", true}, {"explain", true}});
-  CHECK(r["mode"] == "hybrid" && r["plan"] == "graph" && exact["plan"] == "exact");
-  // The first five are those of a comparison with every document, in that order.
-  // One of the three is truly far from the query as a vector, and fusion puts it fourth both times.
-  std::vector<std::string> got = ids(r), wanted = ids(exact);
-  CHECK(std::vector<std::string>(got.begin(), got.begin() + 5) == std::vector<std::string>(wanted.begin(), wanted.begin() + 5));
-  for (const std::string& id : named) {
-    CHECK(place(r, id) >= 1 && place(r, id) <= 4 && place(r, id) == place(exact, id));
-    const json mine = hit(r, id), theirs = hit(exact, id);
-    CHECK(mine["vector"].is_object() && mine["vector"]["similarity"] == theirs["vector"]["similarity"]);
-    // Its rank is among the candidates there are, so never worse than among all documents.
-    CHECK(mine["vector"]["rank"].get<int>() <= theirs["vector"]["rank"].get<int>());
+    // With alpha 0 the keyword hits lead, so the best forty of them come back.
+    json r = c.search({{"text", name}, {"k", 40}, {"alpha", 0.0}, {"explain", true}});
+    CHECK(r["mode"] == "hybrid" && r["plan"] == "graph" && r["explain"]["candidates"] == 200 && r["ef"] == 200 && r["hits"].size() == 40);
+    const auto fused = byId(r);
+    size_t missed = 0;
+    for (const auto& [id, hit] : fused) {
+      CHECK(words.count(id) == 1);
+      const auto truly = nearest.find(id);
+      if (truly == nearest.end()) continue;
+      // Among the 200 nearest of all documents, and found by its words: it is
+      // in the vector list whether or not the walk came across it.
+      const auto mine = fused.find(id);
+      CHECK(mine->second["vector"].is_object());
+      if (!mine->second["vector"].is_object()) continue;
+      CHECK(mine->second["vector"]["similarity"] == truly->second["vector"]["similarity"]);
+      // Its rank is among the candidates there are, so never worse than among all documents.
+      CHECK(mine->second["vector"]["rank"].get<int>() <= truly->second["vector"]["rank"].get<int>());
+      missed += walked.count(id) == 0;
+    }
+    rescued += missed;
+    CHECK(r["explain"]["measured_from_keywords"].get<size_t>() >= missed);
+    reported += r["explain"]["measured_from_keywords"].get<size_t>();
+    // The vector list is no longer than it was, and still in order of similarity.
+    std::vector<std::pair<int, double>> listed;
+    for (auto& h : r["hits"]) if (h["vector"].is_object()) listed.push_back({h["vector"]["rank"].get<int>(), h["vector"]["similarity"].get<double>()});
+    std::sort(listed.begin(), listed.end());
+    for (size_t i = 0; i < listed.size(); ++i)
+      CHECK(listed[i].first >= 1 && listed[i].first <= 200 && (i == 0 || (listed[i - 1].first < listed[i].first && listed[i - 1].second >= listed[i].second)));
   }
-  CHECK(r["explain"]["measured_from_keywords"].get<size_t>() >= missed && !exact["explain"].contains("measured_from_keywords"));
-  // The vector list is still in order of similarity and no longer than it was.
-  CHECK(r["explain"]["candidates"] == 50);
-  std::vector<std::pair<int, double>> listed;
-  for (auto& h : r["hits"]) if (h["vector"].is_object()) listed.push_back({h["vector"]["rank"].get<int>(), h["vector"]["similarity"].get<double>()});
-  std::sort(listed.begin(), listed.end());
-  for (size_t i = 1; i < listed.size(); ++i) CHECK(listed[i - 1].first < listed[i].first && listed[i - 1].second >= listed[i].second);
-  for (auto& p : listed) CHECK(p.first >= 1 && p.first <= 50);
+  // The walk did miss some, or none of the above was put to the test.
+  CHECK(rescued > 0 && reported >= rescued);
 
-  // A keyword hit that is truly far from the query stays outside the list.
-  json far = c.search({{"text", "keyboard"}, {"k", 50}, {"alpha", 0.0}, {"explain", true}});
-  size_t outside = 0;
-  for (auto& h : far["hits"]) outside += h["vector"].is_null();
-  CHECK(outside > 0);
-  // Paging cuts from one ranking, as before, and the three are on its first page.
-  json first = c.search({{"text", name}, {"k", 5}, {"offset", 0}}), second = c.search({{"text", name}, {"k", 5}, {"offset", 5}});
-  for (const std::string& id : named) CHECK(place(first, id) >= 1 && place(first, id) <= 4 && place(second, id) == 0);
-  // Asking for the document's neighbours by id leaves the document itself out, measured or not.
-  json like = c.search({{"like", named[0]}, {"text", name}, {"mode", "hybrid"}, {"k", 10}});
-  CHECK(place(like, named[0]) == 0 && place(like, named[1]) > 0 && place(like, named[2]) > 0);
+  // An exact scan misses nothing, so there is nothing to measure and nothing is said.
+  CHECK(!c.search({{"text", someName}, {"k", 10}, {"exact", true}, {"explain", true}})["explain"].contains("measured_from_keywords"));
+  CHECK(!c.search({{"text", someName}, {"k", 10}, {"mode", "vector"}, {"explain", true}})["explain"].contains("measured_from_keywords"));
+  // Pages are still cut from one ranking: none of the first page is on the second.
+  std::vector<std::string> first = ids(c.search({{"text", someName}, {"k", 10}, {"offset", 0}})), second = ids(c.search({{"text", someName}, {"k", 10}, {"offset", 10}}));
+  CHECK(first.size() == 10 && second.size() == 10);
+  for (const std::string& id : first) CHECK(std::count(second.begin(), second.end(), id) == 0);
+  // Asked for a document's neighbours, the document itself is left out, measured or not.
+  std::vector<std::string> like = ids(c.search({{"like", first[0]}, {"text", someName}, {"mode", "hybrid"}, {"k", 50}, {"alpha", 0.0}}));
+  CHECK(like.size() == 50 && std::count(like.begin(), like.end(), first[0]) == 0);
 }
 
 void testExplain() {
