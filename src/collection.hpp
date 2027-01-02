@@ -473,6 +473,7 @@ class Collection {
     std::string plan = "none";
     std::vector<Hnsw::Cand> vhits;
     std::vector<Bm25::Hit> khits;
+    size_t measured = 0;   // keyword hits the graph walked past that are in the vector list all the same
     std::vector<std::string> terms;
     if (useKeyword) terms = tokenize(text);
     // A filter that keeps only a sliver of the collection is answered by
@@ -494,6 +495,22 @@ class Collection {
       }
       if (useKeyword) { khits = bm25_.search(terms, want, allow); leaveOut(khits); }
       if (!useVector) plan = "keyword";
+      // The walk through the graph is approximate, and fusion reads a document
+      // missing from the vector list as one that is far from the query. A
+      // document the keyword list found is at hand, so it is measured and takes
+      // the place its distance earns among the candidates. The list stays as
+      // long as it was, and what the walk found is only ever pushed down by
+      // something nearer.
+      if (useVector && useKeyword && plan == "graph") {
+        std::unordered_set<uint32_t> walked;
+        for (const Hnsw::Cand& c : vhits) walked.insert(c.second);
+        std::vector<float> scratch;
+        for (const Bm25::Hit& h : khits)
+          if (!walked.count(h.second)) vhits.push_back({distance(cfg_.metric, q.data(), full(h.second, scratch), cfg_.dim), h.second});
+        std::sort(vhits.begin(), vhits.end());
+        if (vhits.size() > fetch) vhits.resize(fetch);
+        for (const Hnsw::Cand& c : vhits) measured += !walked.count(c.second);
+      }
     }
 
     // A hybrid score is the sum of two parts, one from each list, and is kept
@@ -612,6 +629,7 @@ class Collection {
       json x = {{"plan", plan}, {"reason", reason}, {"filtered", !filter.empty()}, {"matched", matched},
                 {"total", liveCount_}, {"exact_limit", exactLimit}, {"candidates", fetch}};
       if (useKeyword) x["bm25"] = {{"k1", Bm25::k1}, {"b", Bm25::b}};
+      if (useVector && useKeyword && plan == "graph") x["measured_from_keywords"] = measured;
       out["explain"] = std::move(x);
     }
     if (basis && useVector) { auto xy = project(*basis, q.data()); out["query_xy"] = {xy.first, xy.second}; }

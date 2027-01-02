@@ -307,6 +307,8 @@ Snapshot names use `a-z`, `0-9`, `-` and `_` (1 to 80 characters), the same lett
 - **Audit trail**: creating or deleting a collection, compaction, verification, graph saves, snapshots, key changes and setting changes are each appended to `.quarry/audit.log` with the time, who did it (the key's name, never its value), the details and whether it worked or was refused. The file uses the same checksummed record format as the document log and is read back on start. Searches and document writes are not recorded.
 - **Size of the audit trail**: it takes at most 20 MB, in up to 5 files; `--audit-size` (in megabytes) and `--audit-files` change that. When `audit.log` has filled its share it becomes `audit.log.1`, the one before it `audit.log.2` and so on, and the oldest file is deleted to make room. The Admin page shows the period the kept entries cover. To keep more, copy the numbered files elsewhere or raise the limit. A log from a version without a limit, or from a run with a higher one, is brought under it at the next start by dropping the oldest entries.
 
+Hybrid search takes the best 50 of each list, or five times `k` if that is more, and ranks a document by its place in both. The vector list comes from a walk through a graph, which is approximate and can pass a near document by. Fusion would read that as the document being far away. So a document the keyword list found and the walk did not is compared with the query directly and takes the place its distance earns. On the sample catalogue, "Marlowe Aero 420" names three products; the walk finds two, and the third, fourth nearest of 12,000, used to be missing from the first ten results. It is now second, as it is with `"exact": true`. A document that neither the walk nor the keywords found is still not in the results, and a rank in the vector list is a rank among the candidates, which can be better than its rank among all documents.
+
 ## Measured
 
 On an Apple M4, one core, release build.
@@ -322,6 +324,8 @@ On an Apple M4, one core, release build.
 | 128 | 100% | 50 µs | 19,800 |
 
 On the 12,000-product sample catalogue (256 dimensions), `ef` 16 finds 99.9% of true neighbours in 11 µs against 182 µs for an exact scan. A full hybrid search through the HTTP API, with filters, takes about 0.5 to 1.5 ms.
+
+A write is acknowledged once it is on the disk. On macOS that means `F_FULLFSYNC`, which waits for the drive; `fsync` there returns while the data may still be in the drive's cache, where a power cut loses it. The wait is the cost of a write: 300 documents sent one at a time took a median of 4.1 ms each (0.17 ms with `fsync` alone), and one request with 2,000 documents took 167 ms (147 ms), as a request is flushed once. So send documents in batches. A file system that refuses the full flush gets `fsync`.
 
 With 8-bit vectors, `quarry bench --n 20000 --dim 128 --quantisation int8` indexes the same vectors twice, in full and quantised, and measures both with the same queries. Vectors take 140 bytes each in memory instead of 512, 3.66 times less. With `--n 5000 --dim 768` they take 780 instead of 3,072, 3.94 times less.
 
@@ -384,6 +388,7 @@ They cover distance functions, graph accuracy against brute force, BM25 ranking,
 - **The built-in embedder measures wording, not meaning.** It hashes words, word pairs and letter triples into a vector, so it tolerates typos ("wireles hedphones") and reordering but does not know that "laptop" and "notebook" are related. For semantic search, [have a model called](#calling-an-embedding-model), or compute embeddings yourself and send them as `vector`.
 - **Calling a model has not been tried with a real provider**, only with a stand-in, and works over plain `http://` only.
 - Each server holds everything in memory. No sharding. [Replicas](#read-replicas) spread reads, not writes, run a little behind, and do not take over by themselves when the primary fails.
+- **Durability has been tested against a killed process, not a power cut.** The tests cut logs short and damage them by hand; nobody has pulled the plug on a machine. On Linux the flush is `fsync`, and the Linux build is compiled and tested by CI only.
 - Writes to a collection are serialised. Searches run at the same time as each other and as a write, and one made during a large batch sees the documents added so far.
 - Without `--tls-cert` keys are sent in clear text; use [HTTPS](#https) for anything beyond a private network. Calls to an embedding model are plain HTTP either way. Until the first key is made, anyone who can reach the server can make it.
 - 8-bit quantisation shrinks the vectors only. The graph, texts and metadata stay in memory as they are, and adding a document still writes its full vector to the log.
