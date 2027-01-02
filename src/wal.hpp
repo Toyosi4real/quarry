@@ -68,13 +68,26 @@ inline bool fileChecksum(const std::string& path, uint64_t& bytes, uint32_t& crc
   return ok;
 }
 
+// Asks for what was written to be on the disk itself. On macOS fsync() hands
+// the data to the drive and returns while it may still sit in the drive's own
+// cache, where a power cut loses it; F_FULLFSYNC waits for the drive. Some file
+// systems (network shares, some external disks) refuse that request, and for
+// those fsync() is the most there is.
+inline bool flushToDisk(int fd) {
+#ifdef __APPLE__
+  if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+  if (errno == EBADF || errno == EIO) return false;
+#endif
+  return ::fsync(fd) == 0;
+}
+
 // Makes a file created in, renamed into or removed from a folder stay that way
 // after a power cut: flushing the file alone does not flush its name. Best
 // effort, as some file systems do not support it.
 inline void syncDirectory(const std::string& dir) {
   const int fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
-  ::fsync(fd);
+  flushToDisk(fd);
   ::close(fd);
 }
 inline std::string parentOf(const std::string& path) {
@@ -86,7 +99,7 @@ inline std::string parentOf(const std::string& path) {
 inline bool syncFile(const std::string& path) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  const bool ok = ::fsync(fd) == 0;
+  const bool ok = flushToDisk(fd);
   ::close(fd);
   return ok;
 }
@@ -104,7 +117,7 @@ inline void writeFileAtomically(const std::string& path, const std::string& cont
     if (n > 0) done += size_t(n);
     else ok = n < 0 && errno == EINTR;
   }
-  ok = ok && ::fsync(fd) == 0;
+  ok = ok && flushToDisk(fd);
   if (fd >= 0) ok = ::close(fd) == 0 && ok;
   if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
     const std::string why = std::strerror(errno);
@@ -265,7 +278,7 @@ class Wal {
       if (n < 0) { if (errno == EINTR) continue; rollback("log write failed: "); }
       done += size_t(n);
     }
-    if (::fsync(fd_) != 0) rollback("log could not be flushed to disk: ");
+    if (!flushToDisk(fd_)) rollback("log could not be flushed to disk: ");
     size_ += pending_.size();
     pending_.clear();
   }
